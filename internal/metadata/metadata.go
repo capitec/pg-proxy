@@ -1,0 +1,823 @@
+package metadata
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"pgproxy/internal/config"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// Column represents a table column
+type Column struct {
+	Name       string
+	DataType   string
+	IsNullable bool
+	Default    *string
+	Position   int
+}
+
+// Table represents a database table
+type Table struct {
+	Schema  string
+	Name    string
+	Columns []Column
+}
+
+// Index represents a database index
+type Index struct {
+	Schema     string
+	Table      string
+	Name       string
+	Columns    []string
+	IsUnique   bool
+	IsPrimary  bool
+	Definition string
+}
+
+// TableStats represents table statistics
+type TableStats struct {
+	Schema          string
+	Table           string
+	RowEstimate     int64
+	TotalBytes      int64
+	IndexBytes      int64
+	DeadTuples      int64
+	LastVacuum      *string
+	LastAnalyze     *string
+	LastAutoVacuum  *string
+	LastAutoAnalyze *string
+}
+
+// ColumnStats represents column statistics
+type ColumnStats struct {
+	Schema          string
+	Table           string
+	Column          string
+	NullFraction    float64
+	DistinctValues  float64
+	MostCommonVals  []string
+	MostCommonFreqs []float64
+}
+
+// PGSetting represents a PostgreSQL configuration setting
+type PGSetting struct {
+	Name    string
+	Value   string
+	Unit    *string
+	Context string
+}
+
+// Cache holds all preloaded metadata
+type Cache struct {
+	mu sync.RWMutex
+	db *sql.DB
+
+	Tables      map[string]*Table       // key: "schema.table"
+	Indexes     map[string][]*Index     // key: "schema.table" -> indexes
+	TableStats  map[string]*TableStats  // key: "schema.table"
+	ColumnStats map[string]*ColumnStats // key: "schema.table.column"
+	Settings    map[string]*PGSetting   // key: setting name
+
+	// Valkey caching support
+	valkeyClient redis.UniversalClient
+	dbName       string
+	cacheTTL     time.Duration
+
+	// Refresh tracking (loadedAt is read/written under mu)
+	loadedAt   time.Time
+	refreshing atomic.Bool // prevents concurrent background refreshes
+}
+
+// CacheOptions holds optional configuration for metadata cache
+type CacheOptions struct {
+	ValkeyClient redis.UniversalClient // Optional Valkey client for persistence
+	DatabaseName string                // Database name for cache keys
+	CacheTTL     time.Duration         // TTL for cached data (default: 1 hour)
+}
+
+// NewCache creates a new metadata cache and loads all metadata
+func NewCache(ctx context.Context, db *sql.DB) (*Cache, error) {
+	return NewCacheWithOptions(ctx, db, nil)
+}
+
+// NewCacheWithOptions creates a new metadata cache with optional Valkey support
+func NewCacheWithOptions(ctx context.Context, db *sql.DB, opts *CacheOptions) (*Cache, error) {
+	c := &Cache{
+		db:          db,
+		Tables:      make(map[string]*Table),
+		Indexes:     make(map[string][]*Index),
+		TableStats:  make(map[string]*TableStats),
+		ColumnStats: make(map[string]*ColumnStats),
+		Settings:    make(map[string]*PGSetting),
+		cacheTTL:    config.DefaultMetadataCacheTTL,
+	}
+
+	// Configure Valkey if provided
+	if opts != nil {
+		c.valkeyClient = opts.ValkeyClient
+		c.dbName = opts.DatabaseName
+		// Always use opts.CacheTTL (including 0 to disable caching)
+		c.cacheTTL = opts.CacheTTL
+	}
+
+	// If no database name provided but Valkey is configured, query the actual connected database
+	if c.valkeyClient != nil && c.dbName == "" {
+		actualDB, err := queryCurrentDatabase(ctx, db)
+		if err == nil {
+			c.dbName = actualDB
+			slog.Debug("detected actual connected database for caching", "database", actualDB)
+		} else {
+			slog.Debug("could not detect connected database", "error", err)
+		}
+	}
+
+	// Try to load from Valkey first
+	if c.valkeyClient != nil && c.dbName != "" {
+		if err := c.loadFromValkey(ctx); err == nil {
+			c.loadedAt = time.Now()
+			slog.Info("agent metadata loaded from Valkey cache",
+				"database", c.dbName,
+				"tables", len(c.Tables),
+				"indexes", c.countIndexes(),
+			)
+			return c, nil
+		}
+		slog.Debug("Valkey cache miss for agent metadata, loading from database")
+	}
+
+	// Load from database
+	if err := c.Reload(ctx); err != nil {
+		return nil, err
+	}
+
+	// Save to Valkey for next time
+	if c.valkeyClient != nil && c.dbName != "" {
+		slog.Debug("attempting to save metadata to Valkey",
+			"database", c.dbName,
+			"tables", len(c.Tables),
+		)
+		if err := c.saveToValkey(ctx); err != nil {
+			slog.Warn("failed to cache agent metadata to Valkey",
+				"database", c.dbName,
+				"error", err,
+			)
+		} else {
+			slog.Info("successfully saved metadata to Valkey",
+				"database", c.dbName,
+				"tables", len(c.Tables),
+			)
+		}
+	} else {
+		slog.Debug("not saving to Valkey",
+			"valkey_client_nil", c.valkeyClient == nil,
+			"dbName_empty", c.dbName == "",
+		)
+	}
+
+	return c, nil
+}
+
+// Reload refreshes all metadata from the database
+func (c *Cache) Reload(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	slog.Debug("loading metadata from PostgreSQL")
+
+	if err := c.loadTables(ctx); err != nil {
+		return fmt.Errorf("loading tables: %w", err)
+	}
+
+	if err := c.loadIndexes(ctx); err != nil {
+		return fmt.Errorf("loading indexes: %w", err)
+	}
+
+	if err := c.loadTableStats(ctx); err != nil {
+		return fmt.Errorf("loading table stats: %w", err)
+	}
+
+	if err := c.loadColumnStats(ctx); err != nil {
+		return fmt.Errorf("loading column stats: %w", err)
+	}
+
+	if err := c.loadSettings(ctx); err != nil {
+		return fmt.Errorf("loading settings: %w", err)
+	}
+
+	c.loadedAt = time.Now()
+
+	slog.Info("metadata loaded",
+		"tables", len(c.Tables),
+		"indexes", c.countIndexes(),
+		"settings", len(c.Settings))
+
+	return nil
+}
+
+// isStale returns true when the full TTL has elapsed — the cache must be refreshed
+// before use (synchronous refresh required).
+func (c *Cache) isStale(ttl time.Duration) bool {
+	if ttl <= 0 {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.loadedAt.IsZero() && time.Since(c.loadedAt) >= ttl
+}
+
+// needsRefresh returns true when more than 80% of the TTL has elapsed — a background
+// refresh should be triggered while the cache is still served to callers.
+func (c *Cache) needsRefresh(ttl time.Duration) bool {
+	if ttl <= 0 {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.loadedAt.IsZero() && time.Since(c.loadedAt) > time.Duration(float64(ttl)*0.8)
+}
+
+// Refresh reloads metadata from PostgreSQL and updates the Valkey cache.
+// loadedAt is updated inside Reload (under c.mu) on success.
+func (c *Cache) Refresh(ctx context.Context) error {
+	if err := c.Reload(ctx); err != nil {
+		return fmt.Errorf("metadata reload failed: %w", err)
+	}
+	if c.valkeyClient != nil && c.dbName != "" {
+		if err := c.saveToValkey(ctx); err != nil {
+			// Non-fatal: in-memory cache is fresh even if Valkey write fails
+			slog.Warn("failed to update Valkey after metadata refresh",
+				"database", c.dbName,
+				"error", err,
+			)
+		}
+	}
+	return nil
+}
+
+func (c *Cache) countIndexes() int {
+	count := 0
+	for _, idxs := range c.Indexes {
+		count += len(idxs)
+	}
+	return count
+}
+
+func (c *Cache) loadTables(ctx context.Context) error {
+	query := `
+		SELECT
+			table_schema,
+			table_name,
+			column_name,
+			data_type,
+			is_nullable,
+			column_default,
+			ordinal_position
+		FROM information_schema.columns
+		WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+		ORDER BY table_schema, table_name, ordinal_position
+	`
+
+	rows, err := c.db.QueryContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			slog.Warn("failed to close rows", "error", err)
+		}
+	}()
+
+	c.Tables = make(map[string]*Table)
+
+	for rows.Next() {
+		// Check for context cancellation during iteration
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		var schema, tableName, colName, dataType, isNullable string
+		var colDefault *string
+		var position int
+
+		if err := rows.Scan(&schema, &tableName, &colName, &dataType, &isNullable, &colDefault, &position); err != nil {
+			return err
+		}
+
+		key := schema + "." + tableName
+		table, exists := c.Tables[key]
+		if !exists {
+			table = &Table{Schema: schema, Name: tableName}
+			c.Tables[key] = table
+		}
+
+		table.Columns = append(table.Columns, Column{
+			Name:       colName,
+			DataType:   dataType,
+			IsNullable: isNullable == "YES",
+			Default:    colDefault,
+			Position:   position,
+		})
+	}
+
+	return rows.Err()
+}
+
+func (c *Cache) loadIndexes(ctx context.Context) error {
+	query := `
+		SELECT
+			schemaname,
+			tablename,
+			indexname,
+			indexdef
+		FROM pg_indexes
+		WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+		ORDER BY schemaname, tablename, indexname
+	`
+
+	rows, err := c.db.QueryContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			slog.Warn("failed to close rows", "error", err)
+		}
+	}()
+
+	c.Indexes = make(map[string][]*Index)
+
+	for rows.Next() {
+		// Check for context cancellation during iteration
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		var schema, tableName, indexName, indexDef string
+		if err := rows.Scan(&schema, &tableName, &indexName, &indexDef); err != nil {
+			return err
+		}
+
+		key := schema + "." + tableName
+		idx := &Index{
+			Schema:     schema,
+			Table:      tableName,
+			Name:       indexName,
+			Definition: indexDef,
+			IsUnique:   strings.Contains(indexDef, "UNIQUE"),
+			IsPrimary:  strings.HasSuffix(indexName, "_pkey"),
+			Columns:    parseIndexColumns(indexDef),
+		}
+
+		c.Indexes[key] = append(c.Indexes[key], idx)
+	}
+
+	return rows.Err()
+}
+
+func parseIndexColumns(indexDef string) []string {
+	// Extract columns from "CREATE INDEX ... ON table (col1, col2)"
+	start := strings.LastIndex(indexDef, "(")
+	end := strings.LastIndex(indexDef, ")")
+	if start == -1 || end == -1 || end <= start {
+		return nil
+	}
+
+	colsPart := indexDef[start+1 : end]
+	parts := strings.Split(colsPart, ",")
+	cols := make([]string, 0, len(parts))
+	for _, p := range parts {
+		col := strings.TrimSpace(p)
+		// Remove any ASC/DESC or other modifiers
+		if spaceIdx := strings.Index(col, " "); spaceIdx != -1 {
+			col = col[:spaceIdx]
+		}
+		cols = append(cols, col)
+	}
+	return cols
+}
+
+func (c *Cache) loadTableStats(ctx context.Context) error {
+	query := `
+		SELECT
+			schemaname,
+			relname,
+			n_live_tup,
+			n_dead_tup,
+			last_vacuum::text,
+			last_analyze::text,
+			last_autovacuum::text,
+			last_autoanalyze::text
+		FROM pg_stat_user_tables
+	`
+
+	rows, err := c.db.QueryContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			slog.Warn("failed to close rows", "error", err)
+		}
+	}()
+
+	c.TableStats = make(map[string]*TableStats)
+
+	for rows.Next() {
+		// Check for context cancellation during iteration
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		var schema, tableName string
+		var liveTup, deadTup int64
+		var lastVacuum, lastAnalyze, lastAutoVacuum, lastAutoAnalyze *string
+
+		if err := rows.Scan(&schema, &tableName, &liveTup, &deadTup,
+			&lastVacuum, &lastAnalyze, &lastAutoVacuum, &lastAutoAnalyze); err != nil {
+			return err
+		}
+
+		key := schema + "." + tableName
+		c.TableStats[key] = &TableStats{
+			Schema:          schema,
+			Table:           tableName,
+			RowEstimate:     liveTup,
+			DeadTuples:      deadTup,
+			LastVacuum:      lastVacuum,
+			LastAnalyze:     lastAnalyze,
+			LastAutoVacuum:  lastAutoVacuum,
+			LastAutoAnalyze: lastAutoAnalyze,
+		}
+	}
+
+	// Get table sizes
+	sizeQuery := `
+		SELECT
+			schemaname,
+			tablename,
+			pg_total_relation_size(schemaname || '.' || tablename) as total_bytes,
+			pg_indexes_size(schemaname || '.' || tablename) as index_bytes
+		FROM pg_tables
+		WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+	`
+
+	sizeRows, err := c.db.QueryContext(ctx, sizeQuery)
+	if err != nil {
+		// Not fatal, just log
+		slog.Warn("could not load table sizes", "error", err)
+		return rows.Err()
+	}
+	defer func() {
+		if err := sizeRows.Close(); err != nil {
+			slog.Warn("failed to close size rows", "error", err)
+		}
+	}()
+
+	for sizeRows.Next() {
+		// Check for context cancellation during iteration
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		var schema, tableName string
+		var totalBytes, indexBytes int64
+
+		if err := sizeRows.Scan(&schema, &tableName, &totalBytes, &indexBytes); err != nil {
+			continue
+		}
+
+		key := schema + "." + tableName
+		if stats, ok := c.TableStats[key]; ok {
+			stats.TotalBytes = totalBytes
+			stats.IndexBytes = indexBytes
+		}
+	}
+
+	return rows.Err()
+}
+
+func (c *Cache) loadColumnStats(ctx context.Context) error {
+	query := `
+		SELECT
+			schemaname,
+			tablename,
+			attname,
+			null_frac,
+			n_distinct,
+			most_common_vals::text,
+			most_common_freqs::text
+		FROM pg_stats
+		WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+	`
+
+	rows, err := c.db.QueryContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			slog.Warn("failed to close rows", "error", err)
+		}
+	}()
+
+	c.ColumnStats = make(map[string]*ColumnStats)
+
+	for rows.Next() {
+		// Check for context cancellation during iteration
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		var schema, tableName, colName string
+		var nullFrac, nDistinct float64
+		var commonVals, commonFreqs *string
+
+		if err := rows.Scan(&schema, &tableName, &colName, &nullFrac, &nDistinct, &commonVals, &commonFreqs); err != nil {
+			return err
+		}
+
+		key := schema + "." + tableName + "." + colName
+		c.ColumnStats[key] = &ColumnStats{
+			Schema:         schema,
+			Table:          tableName,
+			Column:         colName,
+			NullFraction:   nullFrac,
+			DistinctValues: nDistinct,
+			// TODO: parse commonVals and commonFreqs arrays if needed
+		}
+	}
+
+	return rows.Err()
+}
+
+func (c *Cache) loadSettings(ctx context.Context) error {
+	query := `
+		SELECT name, setting, unit, context
+		FROM pg_settings
+		WHERE name IN (
+			'work_mem',
+			'effective_cache_size',
+			'random_page_cost',
+			'seq_page_cost',
+			'cpu_tuple_cost',
+			'cpu_index_tuple_cost',
+			'cpu_operator_cost',
+			'parallel_tuple_cost',
+			'parallel_setup_cost',
+			'max_parallel_workers_per_gather',
+			'enable_seqscan',
+			'enable_indexscan',
+			'enable_bitmapscan',
+			'enable_hashjoin',
+			'enable_mergejoin',
+			'enable_nestloop'
+		)
+	`
+
+	rows, err := c.db.QueryContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			slog.Warn("failed to close rows", "error", err)
+		}
+	}()
+
+	c.Settings = make(map[string]*PGSetting)
+
+	for rows.Next() {
+		// Check for context cancellation during iteration
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		var name, value, context string
+		var unit *string
+
+		if err := rows.Scan(&name, &value, &unit, &context); err != nil {
+			return err
+		}
+
+		c.Settings[name] = &PGSetting{
+			Name:    name,
+			Value:   value,
+			Unit:    unit,
+			Context: context,
+		}
+	}
+
+	return rows.Err()
+}
+
+// GetTable returns a table by schema.table key
+func (c *Cache) GetTable(key string) *Table {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Tables[key]
+}
+
+// GetIndexes returns indexes for a table
+func (c *Cache) GetIndexes(tableKey string) []*Index {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Indexes[tableKey]
+}
+
+// GetTableStats returns stats for a table
+func (c *Cache) GetTableStats(tableKey string) *TableStats {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.TableStats[tableKey]
+}
+
+// GetColumnStats returns stats for a column
+func (c *Cache) GetColumnStats(columnKey string) *ColumnStats {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ColumnStats[columnKey]
+}
+
+// GetAllTables returns all tables
+func (c *Cache) GetAllTables() []*Table {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	tables := make([]*Table, 0, len(c.Tables))
+	for _, t := range c.Tables {
+		tables = append(tables, t)
+	}
+	return tables
+}
+
+// GetAllSettings returns all cached settings
+func (c *Cache) GetAllSettings() map[string]*PGSetting {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	// Return a copy
+	result := make(map[string]*PGSetting, len(c.Settings))
+	for k, v := range c.Settings {
+		result[k] = v
+	}
+	return result
+}
+
+// GetDB returns the database connection associated with this cache
+// This is the connection to the specific database that this cache represents
+func (c *Cache) GetDB() *sql.DB {
+	return c.db
+}
+
+// GetDatabaseName returns the database name this cache is for
+func (c *Cache) GetDatabaseName() string {
+	return c.dbName
+}
+
+// cacheData is the serializable representation of Cache for Valkey storage
+type cacheData struct {
+	Tables      map[string]*Table       `json:"tables"`
+	Indexes     map[string][]*Index     `json:"indexes"`
+	TableStats  map[string]*TableStats  `json:"table_stats"`
+	ColumnStats map[string]*ColumnStats `json:"column_stats"`
+	Settings    map[string]*PGSetting   `json:"settings"`
+	CachedAt    time.Time               `json:"cached_at"`
+}
+
+// loadFromValkey attempts to load metadata from Valkey cache
+func (c *Cache) loadFromValkey(ctx context.Context) error {
+	if c.valkeyClient == nil || c.dbName == "" {
+		return fmt.Errorf("valkey not configured")
+	}
+
+	key := fmt.Sprintf("pgproxy:agent-metadata:%s", c.dbName)
+
+	slog.Debug("attempting to load metadata from Valkey",
+		"database", c.dbName,
+		"key", key,
+	)
+
+	data, err := c.valkeyClient.Get(ctx, key).Bytes()
+	if err == redis.Nil {
+		slog.Debug("Valkey cache miss", "database", c.dbName, "key", key)
+		return fmt.Errorf("cache miss")
+	}
+	if err != nil {
+		slog.Warn("Valkey get failed", "database", c.dbName, "key", key, "error", err)
+		return fmt.Errorf("valkey get failed: %w", err)
+	}
+
+	slog.Debug("Valkey data retrieved",
+		"database", c.dbName,
+		"size_bytes", len(data),
+	)
+
+	var cached cacheData
+	if err := json.Unmarshal(data, &cached); err != nil {
+		return fmt.Errorf("failed to unmarshal cached data: %w", err)
+	}
+
+	// Restore to cache
+	c.Tables = cached.Tables
+	c.Indexes = cached.Indexes
+	c.TableStats = cached.TableStats
+	c.ColumnStats = cached.ColumnStats
+	c.Settings = cached.Settings
+
+	slog.Debug("agent metadata cache hit",
+		"database", c.dbName,
+		"cached_at", cached.CachedAt,
+		"age", time.Since(cached.CachedAt),
+	)
+
+	return nil
+}
+
+// saveToValkey saves metadata to Valkey cache
+func (c *Cache) saveToValkey(ctx context.Context) error {
+	if c.valkeyClient == nil || c.dbName == "" {
+		return fmt.Errorf("valkey not configured")
+	}
+
+	data := cacheData{
+		Tables:      c.Tables,
+		Indexes:     c.Indexes,
+		TableStats:  c.TableStats,
+		ColumnStats: c.ColumnStats,
+		Settings:    c.Settings,
+		CachedAt:    time.Now(),
+	}
+
+	jsonData, err := json.Marshal(data)
+	if err != nil {
+		return fmt.Errorf("failed to marshal cache data: %w", err)
+	}
+
+	key := fmt.Sprintf("pgproxy:agent-metadata:%s", c.dbName)
+
+	slog.Info("writing metadata to Valkey",
+		"database", c.dbName,
+		"key", key,
+		"size_bytes", len(jsonData),
+		"ttl", c.cacheTTL,
+	)
+
+	if err := c.valkeyClient.Set(ctx, key, jsonData, c.cacheTTL).Err(); err != nil {
+		return fmt.Errorf("valkey set failed: %w", err)
+	}
+
+	slog.Info("agent metadata successfully written to Valkey",
+		"database", c.dbName,
+		"key", key,
+		"tables", len(c.Tables),
+		"indexes", c.countIndexes(),
+	)
+
+	return nil
+}
+
+// InvalidateValkey removes the cached metadata from Valkey
+// Call this after DDL operations (CREATE/DROP TABLE, ALTER TABLE, etc.)
+func (c *Cache) InvalidateValkey(ctx context.Context) error {
+	if c.valkeyClient == nil || c.dbName == "" {
+		return nil // Nothing to invalidate
+	}
+
+	key := fmt.Sprintf("pgproxy:agent-metadata:%s", c.dbName)
+	if err := c.valkeyClient.Del(ctx, key).Err(); err != nil {
+		return fmt.Errorf("valkey del failed: %w", err)
+	}
+
+	slog.Info("agent metadata cache invalidated", "database", c.dbName)
+	return nil
+}
+
+// queryCurrentDatabase queries PostgreSQL to get the actual connected database name
+// This is used when database name is not provided in configuration
+func queryCurrentDatabase(ctx context.Context, db *sql.DB) (string, error) {
+	var dbName string
+	err := db.QueryRowContext(ctx, "SELECT current_database()").Scan(&dbName)
+	if err != nil {
+		return "", fmt.Errorf("failed to query current database: %w", err)
+	}
+	return dbName, nil
+}

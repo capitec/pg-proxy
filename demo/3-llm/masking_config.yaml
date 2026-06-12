@@ -1,0 +1,39 @@
+# Minimal Masking Config for LLM Demo
+# Only defines products - users/orders will trigger LLM analysis
+
+tables:
+  # Products - no sensitive data (known table)
+  - schema: public
+    name: products
+    columns:
+      - name: id
+        sensitive: false
+      - name: name
+        sensitive: false
+      - name: description
+        sensitive: false
+      - name: price
+        sensitive: false
+      - name: stock_quantity
+        sensitive: false
+      - name: category_id
+        sensitive: false
+      - name: created_at
+        sensitive: false
+
+  # Categories - no sensitive data (known table)
+  - schema: public
+    name: categories
+    columns:
+      - name: id
+        sensitive: false
+      - name: name
+        sensitive: false
+      - name: description
+        sensitive: false
+
+# NOTE: users, orders, order_items NOT defined - will trigger LLM!
+
+settings:
+  # Use LLM for unknown tables (this is the key setting)
+  unknown_table_behavior: llm_inference

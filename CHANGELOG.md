@@ -1,0 +1,117 @@
+# Changelog
+
+All notable changes to PGProxy are documented here.
+Versioning follows [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`.
+Docker image tags take the form `VERSION-BUILDNUMBER` (e.g. `1.3.0-42`).
+
+---
+
+## [1.5.0] - 2026-06-10
+
+### Security (Internal Pentest PGP-2026-06)
+
+- **IPT-001+017** — Removed `analyze=true` from the `explain_query` agent tool. `EXPLAIN` now runs inside an aborted `BEGIN READ ONLY` transaction with a 5-second statement timeout, preventing pre-decision execution of attacker SQL via `EXPLAIN ANALYZE`.
+- **IPT-002** — RDS IAM path now defaults to `sslmode=verify-full` instead of `require`. Add `PG_BACKEND_CA_PATH` to supply a custom CA bundle (e.g. AWS RDS CA).
+- **IPT-003+008+011** — JWT `exp` claim is now mandatory; tokens without `exp` are rejected. Added ±60-second clock-skew leeway. Session cache lifetime capped at 5 minutes regardless of `exp` to bound IdP-side revocation latency.
+- **IPT-005** — All external HTTP reads (OIDC discovery, JWKS, LLM gateway) now use `io.LimitReader` (1 MiB for OIDC/JWKS, 8 MiB for LLM) to prevent memory exhaustion via hostile upstream.
+- **IPT-006** — `PG_BACKEND_URL` is now required; the `testuser:testpass` default is removed. Startup warnings emitted for each disabled security feature (OIDC, TLS, masking, insecure sslmode).
+- **IPT-007** — `QueryFilter` now fails closed: any invalid regex pattern aborts startup instead of being silently skipped.
+- **IPT-009** — JWT email/upn claims are sanitised (NUL and control bytes stripped, truncated to 62 bytes) before injection into `application_name` to prevent startup parameter injection.
+- **IPT-010** — Startup warning emitted when `OIDC_AUTH=true` but `OIDC_ALLOWED_DATABASES` is unset.
+- **IPT-012** — Per-IP token-bucket rate limiter on new connections. Default: 60/min per IP, burst 5. Configurable via `MAX_CONNS_PER_IP_PER_MIN` (0 = disabled).
+- **IPT-013** — Default `maxMessageSize` lowered from 100 MiB to 4 MiB. Configurable via `MAX_MESSAGE_SIZE_MB`.
+- **IPT-014** — Fixed `docker-compose.yml`: renamed `REAL_PG_URL`→`PG_BACKEND_URL` and `REPORTER_PG_URL`→`REPORTER_DB_URL`; bound all Postgres/Valkey ports to `127.0.0.1`.
+- **IPT-015** — Dockerfile now uses explicit `COPY` paths (no `COPY . .`); `.dockerignore` expanded to exclude certs, keys, `.env*`, PDFs, test directories, and secrets.
+- **IPT-016** — Reporter stores query fingerprint by default instead of raw SQL. Set `STORE_RAW_QUERY=true` to opt in to full query text storage.
+- **IPT-018** — MD5 password authentication rejected by default; set `ALLOW_MD5_AUTH=true` to permit it.
+- **IPT-019** — Masking parser failure now blocks the query (fail-closed) instead of forwarding the original unmasked query.
+- **IPT-020** — `InsecureSkipVerify` comment in Valkey TLS config replaced with auditable `VALKEY_TLS_SKIP_VERIFY=true` env var (default `false`).
+
+### Changed
+- README config table updated: `PG_BACKEND_URL` marked required, `MASKING_ENABLED` default corrected to `false`, new security env vars documented.
+
+---
+
+## [1.4.2] - 2026-05-15
+
+### Fixed
+- **RDS IAM token expiry** — all three `*sql.DB` pools (backend, reporter, metrics) were opened with a one-shot IAM token baked into the DSN. Any new physical connection opened after the 15-minute token lifetime failed with `PAM authentication failed`. Fixed by adding `pgauth.OpenDB`, which uses `stdlib.OptionBeforeConnect` to regenerate the RDS IAM token on every new physical connection. `mustConnectDB`, `initReporter`, and `initMetricsReporter` all now use `pgauth.OpenDB`. Redshift IAM is unaffected — it uses 1-hour temporary credentials and a different auth flow.
+
+---
+
+## [1.4.1] - 2026-04-24
+
+### Changed
+- **Dependency updates** — bumped all direct and transitive dependencies to latest:
+  - `jackc/pgx/v5` v5.5.4 → v5.9.2 (SCRAM-SHA-256-PLUS support, OAuth auth, PostgreSQL protocol 3.2, SQL injection fix GHSA-j88v-2chj-qfwx)
+  - `golang.org/x/crypto` v0.45.0 → v0.50.0
+  - `pganalyze/pg_query_go/v6` v6.1.0 → v6.2.2
+  - `lib/pq` v1.10.9 → v1.12.3
+  - `redis/go-redis/v9` v9.17.1 → v9.18.0
+  - `golang-jwt/jwt/v5` v5.3.0 → v5.3.1
+  - `alicebob/miniredis/v2` v2.35.0 → v2.37.0
+  - AWS SDK v2 modules (`aws-sdk-go-v2`, `config`, `credentials`, `feature/rds/auth`, `service/bedrockruntime`, `service/redshift`, `service/sts`, `smithy-go`) all updated to latest patch/minor versions
+- **Go toolchain** — upgraded to Go 1.26 (`go.mod`, Dockerfile, CI pipeline)
+
+---
+
+## [1.4.0] - 2026-04-14
+
+### Changed
+- **Portkey LLM gateway** — replaced direct AWS Bedrock calls with Portkey's HTTP gateway (`internal/agent/portkey.go`). `PortkeyClient` implements the existing `Converser` interface, so no agent logic changed.
+  - `createHeaders()` sets `x-portkey-metadata: {"_user": "mcp-experiments"}` on every request alongside `x-portkey-api-key` and `x-portkey-virtual-key` (both optional).
+  - Default gateway: `https://ai.portky.prd-plspla.asgard.capi/` (override with `PORTKEY_BASE_URL`).
+  - Model ID continues to be read from `BEDROCK_MODEL_ID`; AWS Bedrock SDK is retained for IAM auth on RDS/Valkey.
+  - New env vars: `PORTKEY_BASE_URL`, `PORTKEY_API_KEY`, `PORTKEY_VIRTUAL_KEY`.
+
+### Fixed
+- **TLS `user_canceled` no longer logged as an error** — TLS alert 90 (`user_canceled`) is the standard way clients signal an intentional TLS close. It is now treated identically to `io.EOF`: the connection close reason is logged as `"client closed connection"` (or `"server closed connection"`) rather than `"client read error: remote error: tls: user canceled"`. Applied to all four read paths across both proxy modes.
+
+---
+
+## [1.3.0] - 2026-04-07
+
+### Added
+- **TCP keepalives** on all client-facing and backend connections — idle time 2 min, probe interval 30 s, count 9 — prevents silent drops by NAT gateways and load balancers. Uses `net.ListenConfig` / `net.Dialer` with `net.KeepAliveConfig` (Go 1.23+). Fixes missing keepalive on SSL fallback path.
+- **Metadata cache TTL refresh** — in-memory and Valkey metadata caches now self-renew: synchronous refresh when the full TTL has elapsed; background refresh when >80 % of TTL remains. Prevents the agent from querying against permanently stale schema data across long-lived proxy processes.
+
+### Fixed
+- Stale note in `CLAUDE.md` claiming `cmd/pgproxy/main.go` did not exist (it is fully implemented).
+
+---
+
+## [1.2.0] - 2026-03-28
+
+### Added
+- **Health check endpoints** (`/health`, `/ready`) on a configurable HTTP port (`HEALTH_CHECK_ADDR`, default `:8080`) for Kubernetes liveness and readiness probes. Readiness probe pings the backend database.
+- **Structured audit logging** — all query decisions, authentication events, and masking operations emit structured `slog` fields. Reporter supports PostgreSQL (`query_issues` table), log, or disabled backends. Separate `query_metrics` table tracks per-query LLM, backend, and total latency.
+- **Query performance metrics** — `LLMLatencyMs`, `BackendLatencyMs`, `TotalLatencyMs`, `QueryStatus` recorded per query via `MetricsReporter` interface.
+
+---
+
+## [1.1.0] - 2026-03-14
+
+### Added
+- **JWT / OIDC authentication** — validates client JWT tokens via OIDC discovery; supports Keycloak and Azure Entra ID (via `OIDC_ISSUER_OVERRIDE`). Extracts identity from `email`, `upn`, `preferred_username`, or `sub` claims. Role-based access control via `OIDC_ALLOWED_ROLES`. JWT user email injected into `application_name` for database-level audit trail.
+- **RDS / Aurora IAM authentication** (`PG_IAM_AUTH=true`) — generates RDS auth tokens via AWS SDK with automatic 15-minute refresh. Supports cross-account STS role assumption.
+- **ElastiCache / Valkey IAM authentication** (`VALKEY_IAM_AUTH=true`) — AWS SigV4 token generation with automatic refresh and cross-account role assumption.
+- **Redshift IDP / browser-based authentication** — `AuthenticationReqIDP` (type 14) passed through unmodified via two-phase raw-byte proxying.
+- **Client TLS enforcement** (`REQUIRE_CLIENT_TLS=true`) — rejects non-TLS client connections. Filters `SCRAM-SHA-256-PLUS` from advertised mechanisms when the proxy terminates TLS, and rewrites SASL channel-binding attributes accordingly.
+- **Graceful shutdown** — SIGTERM / SIGINT caught; health server drained before proxy listener closes.
+
+---
+
+## [1.0.0] - 2026-02-20
+
+### Added
+- **Three proxy modes**: blocking (reject bad queries), non-blocking (log and pass through), shunt (route bad queries to a slow/penalty node).
+- **AI query analysis** via Claude on AWS Bedrock — agentic loop with schema, index, stats, and EXPLAIN tools. 60-second timeout with fail-open design.
+- **Query approval cache** (Valkey / Redis) — fingerprint-based with configurable TTL, prevents repeated LLM calls for identical query patterns.
+- **AST-based data masking** — configurable rules (full, partial, email, hash) applied via `pg_query_go` rewriter. Auto-generation of masking config via AI schema analysis.
+- **Multi-database metadata cache** — per-database PostgreSQL catalog cache (tables, indexes, stats, settings) stored in Valkey. Lazy-loaded on first connection, pre-warmed in background.
+- **Issue reporter** — query decisions written to `query_issues` table in a dedicated PostgreSQL reporter database, or logged to stdout.
+- **Query filter** — regex/prefix patterns that bypass LLM analysis entirely.
+- **Connection limits and auth timeout** — max 1000 concurrent connections, 30-second auth phase timeout.
+- **Redshift support** — separate agent implementation using Redshift system catalogs (`stv_*`, `svv_*`, `svl_*`).
+- **Load testing tool** (`cmd/loadgen`) and Valkey IAM token utility (`cmd/valkey-token`).
+- **Full BDD integration test suite** using godog / Cucumber with mock Bedrock service.

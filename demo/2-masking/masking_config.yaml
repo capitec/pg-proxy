@@ -1,0 +1,101 @@
+# Demo Masking Configuration
+# Only defines a subset of tables - to show config-based masking
+
+tables:
+  # Users table - mask email
+  - schema: public
+    name: users
+    columns:
+      - name: id
+        sensitive: false
+      - name: username
+        sensitive: false
+      - name: email
+        sensitive: true
+        mask_type: email
+      - name: created_at
+        sensitive: false
+
+  # Orders table - mask amounts
+  - schema: public
+    name: orders
+    columns:
+      - name: id
+        sensitive: false
+      - name: user_id
+        sensitive: false
+      - name: status
+        sensitive: false
+      - name: total_amount
+        sensitive: true
+        mask_type: full
+      - name: created_at
+        sensitive: false
+      - name: shipped_at
+        sensitive: false
+
+  # Products - no sensitive data
+  - schema: public
+    name: products
+    columns:
+      - name: id
+        sensitive: false
+      - name: name
+        sensitive: false
+      - name: description
+        sensitive: false
+      - name: price
+        sensitive: false
+      - name: stock_quantity
+        sensitive: false
+      - name: category_id
+        sensitive: false
+      - name: created_at
+        sensitive: false
+
+  # Categories - no sensitive data
+  - schema: public
+    name: categories
+    columns:
+      - name: id
+        sensitive: false
+      - name: name
+        sensitive: false
+      - name: description
+        sensitive: false
+
+  # Views
+  - schema: public
+    name: user_emails
+    is_view: true
+    columns:
+      - name: id
+        sensitive: false
+      - name: username
+        sensitive: false
+      - name: email
+        sensitive: true
+        mask_type: email
+
+  - schema: public
+    name: order_summary
+    is_view: true
+    columns:
+      - name: order_id
+        sensitive: false
+      - name: username
+        sensitive: false
+      - name: email
+        sensitive: true
+        mask_type: email
+      - name: total_amount
+        sensitive: true
+        mask_type: full
+      - name: status
+        sensitive: false
+      - name: created_at
+        sensitive: false
+
+settings:
+  # Block queries on tables not defined above
+  unknown_table_behavior: block

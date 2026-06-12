@@ -1,0 +1,34 @@
+# Binaries
+/pgproxy
+/loadgen
+/valkey-token
+*.exe
+
+# Test result logs
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+.claude-flow
+.claude
+.omc
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+DPE-Data Estate Redshift SQL Client IDE's-301125-180604.pdf
+
+# Certificates (keep local, don't commit)
+certs/
+
+# Coverage files
+coverage/
+.coverage/
+*.out
+covcounters.*
+covmeta.*

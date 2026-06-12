@@ -1,0 +1,523 @@
+package cache
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"pgproxy/internal/config"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/redis/go-redis/v9"
+)
+
+// ValkeyApprovalCache implements ApprovalCache using Valkey/Redis
+type ValkeyApprovalCache struct {
+	client      redis.UniversalClient // Supports both standalone and cluster modes
+	keyPrefix   string
+	clusterMode bool
+}
+
+// ValkeyConfig holds configuration for Valkey connection
+type ValkeyConfig struct {
+	URL         string // redis://host:port or redis://user:pass@host:port (for cluster: comma-separated list)
+	KeyPrefix   string // Prefix for all keys (default: "pgproxy:")
+	ClusterMode bool   // Enable cluster mode (handles MOVED redirects automatically)
+
+	// IAM Authentication (for AWS ElastiCache)
+	IAMAuth     bool           // Enable IAM authentication
+	IAMUsername string         // IAM username for authentication
+	CacheName   string         // ElastiCache cluster name for IAM token generation (e.g., "afs1-122610477409-pgproxy-npr")
+	AWSConfig   *config.Config // Full config for AWS credentials and role assumption
+
+	// TLSSkipVerify disables TLS certificate verification for the Valkey connection.
+	// Only for development with self-signed certificates. Never set in production.
+	// Configured via VALKEY_TLS_SKIP_VERIFY=true.
+	TLSSkipVerify bool
+}
+
+// NewValkeyApprovalCache creates a new Valkey-backed approval cache
+func NewValkeyApprovalCache(ctx context.Context, cfg ValkeyConfig) (*ValkeyApprovalCache, error) {
+	var client redis.UniversalClient
+	var err error
+
+	if cfg.IAMAuth {
+		// Use IAM authentication for ElastiCache
+		client, err = createIAMAuthClient(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+	} else if cfg.ClusterMode {
+		// Use cluster mode (handles MOVED redirects automatically)
+		client, err = createClusterClient(cfg)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Use standard password-based authentication (standalone mode)
+		opts, err := redis.ParseURL(cfg.URL)
+		if err != nil {
+			return nil, fmt.Errorf("invalid valkey URL: %w", err)
+		}
+		client = redis.NewClient(opts)
+	}
+
+	// Test connection
+	if err := client.Ping(ctx).Err(); err != nil {
+		return nil, fmt.Errorf("failed to connect to valkey: %w", err)
+	}
+
+	prefix := cfg.KeyPrefix
+	if prefix == "" {
+		prefix = "pgproxy:"
+	}
+
+	slog.Info("valkey cache initialized",
+		"iam_auth", cfg.IAMAuth,
+		"cluster_mode", cfg.ClusterMode,
+		"key_prefix", prefix,
+	)
+
+	return &ValkeyApprovalCache{
+		client:      client,
+		keyPrefix:   prefix,
+		clusterMode: cfg.ClusterMode,
+	}, nil
+}
+
+// createClusterClient creates a Redis cluster client for handling MOVED redirects
+func createClusterClient(cfg ValkeyConfig) (redis.UniversalClient, error) {
+	// Parse cluster endpoints (comma-separated or single URL)
+	urls := strings.Split(cfg.URL, ",")
+	addrs := make([]string, 0, len(urls))
+
+	for _, urlStr := range urls {
+		parsedURL, err := url.Parse(strings.TrimSpace(urlStr))
+		if err != nil {
+			return nil, fmt.Errorf("invalid valkey cluster URL %s: %w", urlStr, err)
+		}
+
+		host := parsedURL.Hostname()
+		port := parsedURL.Port()
+		if port == "" {
+			port = "6379"
+		}
+		addrs = append(addrs, host+":"+port)
+	}
+
+	// Extract credentials from first URL
+	firstURL, err := url.Parse(strings.TrimSpace(urls[0]))
+	if err != nil {
+		return nil, fmt.Errorf("invalid valkey URL: %w", err)
+	}
+
+	var username, password string
+	if firstURL.User != nil {
+		username = firstURL.User.Username()
+		password, _ = firstURL.User.Password()
+	}
+
+	opts := &redis.ClusterOptions{
+		Addrs:    addrs,
+		Username: username,
+		Password: password,
+
+		// Cluster-specific settings
+		MaxRedirects:   8, // Maximum MOVED/ASK redirects to follow
+		ReadOnly:       false,
+		RouteByLatency: false,
+		RouteRandomly:  false,
+	}
+
+	client := redis.NewClusterClient(opts)
+
+	slog.Info("valkey cluster client created",
+		"addrs", addrs,
+		"max_redirects", opts.MaxRedirects,
+	)
+
+	return client, nil
+}
+
+// createIAMAuthClient creates a Redis client with IAM authentication for ElastiCache
+func createIAMAuthClient(ctx context.Context, cfg ValkeyConfig) (redis.UniversalClient, error) {
+	if cfg.AWSConfig == nil {
+		return nil, fmt.Errorf("AWSConfig is required for IAM authentication")
+	}
+	if cfg.IAMUsername == "" {
+		return nil, fmt.Errorf("IAMUsername is required for IAM authentication")
+	}
+	if cfg.CacheName == "" {
+		return nil, fmt.Errorf("CacheName is required for IAM authentication")
+	}
+
+	// Parse the Valkey URL to extract host and port
+	parsedURL, err := url.Parse(cfg.URL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid valkey URL: %w", err)
+	}
+
+	host := parsedURL.Hostname()
+	port := parsedURL.Port()
+	if port == "" {
+		port = "6379"
+	}
+
+	// Use Valkey-specific AWS region for token generation
+	valkeyRegion := cfg.AWSConfig.ValkeyAWSRegion
+
+	// Load AWS configuration with Valkey region
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(valkeyRegion))
+	if err != nil {
+		return nil, fmt.Errorf("failed to load AWS config: %w", err)
+	}
+
+	// If role assumption is configured for Valkey, set up credentials provider
+	if cfg.AWSConfig.ValkeyAssumeRoleARN != "" {
+		slog.Info("configuring AWS role assumption for Valkey",
+			"role_arn", cfg.AWSConfig.ValkeyAssumeRoleARN,
+			"region", valkeyRegion,
+			"session_name", cfg.AWSConfig.ValkeyAssumeRoleSessionName,
+			"duration_seconds", cfg.AWSConfig.ValkeyAssumeRoleDuration,
+			"has_external_id", cfg.AWSConfig.ValkeyAssumeRoleExternalID != "",
+		)
+
+		// Create STS client with base credentials
+		stsClient := sts.NewFromConfig(awsCfg)
+
+		// Create assume role provider with automatic refresh
+		provider := stscreds.NewAssumeRoleProvider(stsClient, cfg.AWSConfig.ValkeyAssumeRoleARN,
+			func(o *stscreds.AssumeRoleOptions) {
+				o.RoleSessionName = cfg.AWSConfig.ValkeyAssumeRoleSessionName
+				o.Duration = time.Duration(cfg.AWSConfig.ValkeyAssumeRoleDuration) * time.Second
+				if cfg.AWSConfig.ValkeyAssumeRoleExternalID != "" {
+					o.ExternalID = aws.String(cfg.AWSConfig.ValkeyAssumeRoleExternalID)
+				}
+			})
+
+		// Reload config with assumed role credentials (keep Valkey region)
+		awsCfg, err = awsconfig.LoadDefaultConfig(ctx,
+			awsconfig.WithRegion(valkeyRegion),
+			awsconfig.WithCredentialsProvider(provider),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to assume role %s: %w", cfg.AWSConfig.ValkeyAssumeRoleARN, err)
+		}
+
+		slog.Info("successfully assumed AWS role for Valkey",
+			"role_arn", cfg.AWSConfig.ValkeyAssumeRoleARN,
+			"region", valkeyRegion,
+			"session_name", cfg.AWSConfig.ValkeyAssumeRoleSessionName,
+		)
+	}
+
+	// Generate IAM auth token
+	authToken, err := generateElastiCacheIAMToken(ctx, awsCfg, host, port, cfg.IAMUsername, cfg.CacheName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate IAM auth token: %w", err)
+	}
+
+	// Create Redis client with IAM auth token as password
+	// IAM auth requires TLS
+	opts := &redis.Options{
+		Addr:     host + ":" + port,
+		Username: cfg.IAMUsername,
+		Password: authToken,
+		TLSConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: cfg.TLSSkipVerify, //nolint:gosec // auditable via VALKEY_TLS_SKIP_VERIFY config
+		},
+	}
+
+	// Use CredentialsProvider for automatic token refresh
+	opts.CredentialsProvider = func() (username string, password string) {
+		// Generate a fresh token on each call
+		token, err := generateElastiCacheIAMToken(context.Background(), awsCfg, host, port, cfg.IAMUsername, cfg.CacheName)
+		if err != nil {
+			slog.Error("failed to refresh IAM auth token", "error", err)
+			return cfg.IAMUsername, authToken // Fallback to last known good token
+		}
+		return cfg.IAMUsername, token
+	}
+
+	var client redis.UniversalClient
+
+	// Support both cluster and standalone modes with IAM auth
+	if cfg.ClusterMode {
+		// Parse cluster endpoints for IAM cluster mode
+		urls := strings.Split(cfg.URL, ",")
+		addrs := make([]string, 0, len(urls))
+
+		for _, urlStr := range urls {
+			parsedURL, err := url.Parse(strings.TrimSpace(urlStr))
+			if err != nil {
+				return nil, fmt.Errorf("invalid valkey cluster URL %s: %w", urlStr, err)
+			}
+			clusterHost := parsedURL.Hostname()
+			clusterPort := parsedURL.Port()
+			if clusterPort == "" {
+				clusterPort = "6379"
+			}
+			addrs = append(addrs, clusterHost+":"+clusterPort)
+		}
+
+		clusterOpts := &redis.ClusterOptions{
+			Addrs:        addrs,
+			Username:     opts.Username,
+			Password:     opts.Password,
+			TLSConfig:    opts.TLSConfig,
+			MaxRedirects: 8,
+		}
+
+		// Use cluster credentials provider
+		clusterOpts.CredentialsProvider = func() (username string, password string) {
+			token, err := generateElastiCacheIAMToken(context.Background(), awsCfg, host, port, cfg.IAMUsername, cfg.CacheName)
+			if err != nil {
+				slog.Error("failed to refresh IAM auth token for cluster", "error", err)
+				return cfg.IAMUsername, opts.Password
+			}
+			return cfg.IAMUsername, token
+		}
+
+		client = redis.NewClusterClient(clusterOpts)
+
+		slog.Info("valkey IAM cluster authentication configured",
+			"addrs", addrs,
+			"username", cfg.IAMUsername,
+			"region", cfg.AWSConfig.ValkeyAWSRegion,
+			"assumed_role", cfg.AWSConfig.ValkeyAssumeRoleARN != "",
+		)
+	} else {
+		// Standalone mode
+		client = redis.NewClient(opts)
+
+		slog.Info("valkey IAM authentication configured",
+			"host", host,
+			"port", port,
+			"username", cfg.IAMUsername,
+			"region", cfg.AWSConfig.ValkeyAWSRegion,
+			"assumed_role", cfg.AWSConfig.ValkeyAssumeRoleARN != "",
+		)
+	}
+
+	return client, nil
+}
+
+// generateElastiCacheIAMToken generates an IAM authentication token for ElastiCache/Valkey
+// The token is a signed request valid for 15 minutes using AWS Signature Version 4
+func generateElastiCacheIAMToken(ctx context.Context, awsCfg aws.Config, host, port, username, cacheName string) (string, error) {
+	// Get AWS credentials
+	creds, err := awsCfg.Credentials.Retrieve(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to retrieve AWS credentials: %w", err)
+	}
+
+	// ElastiCache IAM auth uses a presigned URL approach
+	// We need to sign a request: GET /?Action=connect&User={username}
+	// Use the cache name (cluster identifier) as the endpoint for IAM token generation
+	endpoint := fmt.Sprintf("http://%s/", cacheName)
+
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to create request: %w", err)
+	}
+
+	// Add query parameters for ElastiCache IAM auth
+	query := req.URL.Query()
+	query.Set("Action", "connect")
+	query.Set("User", username)
+
+	// Set expiration to 15 minutes (900 seconds)
+	query.Set("X-Amz-Expires", "900")
+	req.URL.RawQuery = query.Encode()
+
+	// Add required host header for signing (use cache name as host)
+	req.Host = cacheName
+	req.Header.Set("Host", cacheName)
+
+	// Create signer and sign the request
+	signer := v4.NewSigner()
+
+	// Sign with presigned URL
+	// payloadHash is the SHA-256 of empty string for GET requests with no body
+	signedURI, _, err := signer.PresignHTTP(ctx, creds, req, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "elasticache", awsCfg.Region, time.Now())
+	if err != nil {
+		return "", fmt.Errorf("failed to sign request: %w", err)
+	}
+
+	// Extract the query string as the token
+	// The token format is: {hostname}?Action=connect&User={username}&X-Amz-Algorithm=...&X-Amz-Signature=...
+	// Remove the http:// scheme and extract just the host + query string
+	token := strings.TrimPrefix(signedURI, "http://")
+
+	slog.Debug("generateElastiCacheIAMToken",
+		"host", host,
+		"port", port,
+		"username", username,
+		"cache_name", cacheName,
+		"region", awsCfg.Region,
+		"has_session_token", creds.SessionToken != "",
+	)
+
+	return token, nil
+}
+
+func (vc *ValkeyApprovalCache) key(fingerprint string) string {
+	return vc.keyPrefix + "approval:" + fingerprint
+}
+
+func (vc *ValkeyApprovalCache) statsKey() string {
+	return vc.keyPrefix + "stats"
+}
+
+// Get retrieves an approval decision by query fingerprint
+func (vc *ValkeyApprovalCache) Get(ctx context.Context, fingerprint string) (*ApprovedQuery, error) {
+	data, err := vc.client.Get(ctx, vc.key(fingerprint)).Bytes()
+	if err == redis.Nil {
+		// Cache miss - increment miss counter
+		vc.client.HIncrBy(ctx, vc.statsKey(), "misses", 1)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("valkey get failed: %w", err)
+	}
+
+	var approval ApprovedQuery
+	if err := json.Unmarshal(data, &approval); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal approval: %w", err)
+	}
+
+	// Increment hit counters (non-critical, log errors but don't fail)
+	pipe := vc.client.Pipeline()
+	pipe.HIncrBy(ctx, vc.statsKey(), "hits", 1)
+	pipe.HIncrBy(ctx, vc.key(fingerprint)+":hits", "count", 1)
+	if _, err := pipe.Exec(ctx); err != nil {
+		slog.Debug("failed to update cache hit stats", "error", err)
+	}
+
+	return &approval, nil
+}
+
+// Set stores an approval decision
+func (vc *ValkeyApprovalCache) Set(ctx context.Context, fingerprint string, approval *ApprovedQuery, ttl time.Duration) error {
+	data, err := json.Marshal(approval)
+	if err != nil {
+		return fmt.Errorf("failed to marshal approval: %w", err)
+	}
+
+	if err := vc.client.Set(ctx, vc.key(fingerprint), data, ttl).Err(); err != nil {
+		return fmt.Errorf("valkey set failed: %w", err)
+	}
+
+	// Increment total queries and approved/rejected/shunted counters (non-critical, log errors but don't fail)
+	pipe := vc.client.Pipeline()
+	pipe.HIncrBy(ctx, vc.statsKey(), "total", 1)
+	switch approval.Status {
+	case StatusApproved:
+		pipe.HIncrBy(ctx, vc.statsKey(), "approved", 1)
+	case StatusRejected:
+		pipe.HIncrBy(ctx, vc.statsKey(), "rejected", 1)
+	}
+	if approval.Shunted {
+		pipe.HIncrBy(ctx, vc.statsKey(), "shunted", 1)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		slog.Debug("failed to update cache stats", "error", err)
+	}
+
+	return nil
+}
+
+// Exists checks if a fingerprint exists in the cache
+func (vc *ValkeyApprovalCache) Exists(ctx context.Context, fingerprint string) (bool, error) {
+	exists, err := vc.client.Exists(ctx, vc.key(fingerprint)).Result()
+	if err != nil {
+		return false, fmt.Errorf("valkey exists failed: %w", err)
+	}
+	return exists > 0, nil
+}
+
+// Delete removes a fingerprint from the cache
+func (vc *ValkeyApprovalCache) Delete(ctx context.Context, fingerprint string) error {
+	if err := vc.client.Del(ctx, vc.key(fingerprint)).Err(); err != nil {
+		return fmt.Errorf("valkey del failed: %w", err)
+	}
+	return nil
+}
+
+// Stats returns cache statistics
+func (vc *ValkeyApprovalCache) Stats(ctx context.Context) (*ApprovalCacheStats, error) {
+	data, err := vc.client.HGetAll(ctx, vc.statsKey()).Result()
+	if err != nil {
+		return nil, fmt.Errorf("valkey hgetall failed: %w", err)
+	}
+
+	stats := &ApprovalCacheStats{}
+
+	if v, ok := data["total"]; ok {
+		_, _ = fmt.Sscanf(v, "%d", &stats.TotalQueries)
+	}
+	if v, ok := data["approved"]; ok {
+		_, _ = fmt.Sscanf(v, "%d", &stats.ApprovedQueries)
+	}
+	if v, ok := data["rejected"]; ok {
+		_, _ = fmt.Sscanf(v, "%d", &stats.RejectedQueries)
+	}
+	if v, ok := data["hits"]; ok {
+		_, _ = fmt.Sscanf(v, "%d", &stats.HitCount)
+	}
+	if v, ok := data["misses"]; ok {
+		_, _ = fmt.Sscanf(v, "%d", &stats.MissCount)
+	}
+	if v, ok := data["shunted"]; ok {
+		_, _ = fmt.Sscanf(v, "%d", &stats.ShuntedQueries)
+	}
+
+	return stats, nil
+}
+
+// FlushAll clears the entire cache (only pgproxy keys)
+func (vc *ValkeyApprovalCache) FlushAll(ctx context.Context) error {
+	// Find all keys with our prefix
+	var cursor uint64
+	for {
+		keys, nextCursor, err := vc.client.Scan(ctx, cursor, vc.keyPrefix+"*", 100).Result()
+		if err != nil {
+			return fmt.Errorf("valkey scan failed: %w", err)
+		}
+
+		if len(keys) > 0 {
+			if err := vc.client.Del(ctx, keys...).Err(); err != nil {
+				return fmt.Errorf("valkey del failed: %w", err)
+			}
+		}
+
+		cursor = nextCursor
+		if cursor == 0 {
+			break
+		}
+	}
+
+	return nil
+}
+
+// Close closes the Valkey connection
+func (vc *ValkeyApprovalCache) Close() error {
+	return vc.client.Close()
+}
+
+// Client returns the underlying Redis client for reuse
+// This allows other components to share the same Valkey connection
+func (vc *ValkeyApprovalCache) Client() redis.UniversalClient {
+	return vc.client
+}
