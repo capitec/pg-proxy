@@ -2,14 +2,14 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [main, develop]
   pull_request:
-    branches: [ main, develop ]
+    branches: [main, develop]
   workflow_dispatch:
 
 env:
-  GO_VERSION: '1.26'
-  LINT_VERSION: '2.11.4'
+  GO_VERSION: "1.26"
+  LINT_VERSION: "2.11.4"
   DOCKER_IMAGE: ${{ github.repository_owner }}/pgproxy
 
 jobs:
@@ -42,7 +42,7 @@ jobs:
 
       - name: Run golangci-lint
         run: golangci-lint run --no-config
-  
+
   # ============================================================================
   # UNIT TESTS JOB
   # ============================================================================
@@ -74,7 +74,7 @@ jobs:
   integration-tests:
     if: ${{ github.ref_name != 'main' && github.ref_name != 'develop' }}
     name: Integration Tests
-    runs-on: ubuntu-26.04 
+    runs-on: ubuntu-26.04
     services:
       postgres-fast:
         image: postgres:16
@@ -173,148 +173,62 @@ jobs:
   # ============================================================================
   # BUILD JOB
   # ============================================================================
-  # build-arm64:
-  #   name: Build ARM64 binary
-  #   runs-on: ubuntu-26.04-arm
-  #   needs: [lint, unit-tests]
-  #   steps:
-  #     - name: Checkout code
-  #       uses: actions/checkout@v6
-
-  #     - name: Set up Go
-  #       uses: actions/setup-go@v6.4.0
-  #       with:
-  #         go-version: ${{ env.GO_VERSION }}
-  #         cache: true
-
-  #     - name: Install build tools
-  #       run: |
-  #         sudo apt update
-  #         sudo apt install --assume-yes build-essential
-
-  #     - name: Build binary
-  #       run: go build -o pgproxy-linux-arm64 ./cmd/pgproxy
-
-  #     - name: Upload build artifacts
-  #       uses: actions/upload-artifact@v7.0.1
-  #       with:
-  #         name: binaries-linux-arm64
-  #         path: |
-  #           pgproxy-linux-arm64
-  #         retention-days: 7
-
-  # build-amd64:
-  #   name: Build x86_64 binary
-  #   runs-on: ubuntu-26.04
-  #   needs: [lint, unit-tests]
-  #   steps:
-  #     - name: Checkout code
-  #       uses: actions/checkout@v6
-
-  #     - name: Set up Go
-  #       uses: actions/setup-go@v6.4.0
-  #       with:
-  #         go-version: ${{ env.GO_VERSION }}
-  #         cache: true
-
-  #     - name: Install build tools
-  #       run: |
-  #         sudo apt update
-  #         sudo apt install --assume-yes build-essential
-
-  #     - name: Build binary
-  #       run: go build -o pgproxy-linux-amd64 ./cmd/pgproxy
-
-  #     - name: Upload build artifacts
-  #       uses: actions/upload-artifact@v7.0.1
-  #       with:
-  #         name: binaries-linux-amd64
-  #         path: |
-  #           pgproxy-linux-amd64
-  #         retention-days: 7
-
-  # ============================================================================
-  # DOCKER BUILD JOB
-  # ============================================================================
-  docker-build:
-    name: Build Docker Image
-    runs-on: ubuntu-26.04
-    needs: [unit-tests, integration-tests]
-    if: ${{ always() && !cancelled() && (github.ref_name == 'main' || github.ref_name == 'develop' || success()) }}
+  build-arm64:
+    name: Build ARM64 binary
+    runs-on: ubuntu-26.04-arm
+    needs: [lint, unit-tests]
     steps:
-      - name: Install JFrog
-        id: install-jf
-        uses: jfrog/setup-jfrog-cli@v5
-        env:
-          JF_URL: ${{ vars.JF_URL }}
-          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
-        with:
-          version: latest
-
-      - name: Ping JFrog
-        run: jf rt ping
-
       - name: Checkout code
         uses: actions/checkout@v6
-  
-      - name: Docker Build
-        id: docker-build
-        run: |
-          SEMVER=$(cat VERSION)
-          TAG=${SEMVER}-${{ github.run_number }}
-          IMAGE=${{ vars.JF_BASE_URL }}/${{ vars.DOCKER_REPO }}/${{ vars.SERVICE_NAME }}:${TAG}
-          docker buildx build -f Dockerfile --iidfile=image-sha.txt -t ${IMAGE} .
-          echo "--------------------------------"
-          echo "${IMAGE}@$(cat image-sha.txt)"
-          echo "--------------------------------"
-          echo "IMAGE=${IMAGE}" >> "${GITHUB_OUTPUT}"
-          echo "PACKAGE_VERSION=${TAG}" >> "${GITHUB_OUTPUT}"
 
-      - name: Login to JFrog Docker Registry
-        id: docker-login
-        if: ${{ github.ref_name == 'main' || github.ref_name == 'develop' }}
-        uses: docker/login-action@v4
+      - name: Set up Go
+        uses: actions/setup-go@v6.4.0
         with:
-          registry: ${{ vars.JF_BASE_URL }}
-          username: ${{ vars.JF_ACCESS_USER }}
-          password: ${{ secrets.JF_ACCESS_TOKEN }}
-    
-      - name: JFrog Docker Push
-        id: docker-push
-        if: ${{ github.ref_name == 'main' || github.ref_name == 'develop' }}
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Install build tools
         run: |
-          jf docker push ${{ steps.docker-build.outputs.IMAGE }} --build-name ${{ vars.SERVICE_NAME }} \
-            --build-number ${{ github.run_number }} --project ${{ vars.JF_PROJECT_KEY }}
+          sudo apt update
+          sudo apt install --assume-yes build-essential
 
-      - name: JFrog Publish Docker Build Info
-        id: jf-docker-build-info
-        if: ${{ github.ref_name == 'main' || github.ref_name == 'develop' }}
-        run: jf rt build-publish ${{ vars.SERVICE_NAME }} ${{ github.run_number }} --project ${{ vars.JF_PROJECT_KEY }}
+      - name: Build binary
+        run: go build -o pgproxy-linux-arm64 ./cmd/pgproxy
 
-  # ============================================================================
-  # SECURITY SCANNING JOB (Disabled - requires pushed image)
-  # ============================================================================
-  # security-scan:
-  #   name: Security Scan
-  #   runs-on: ubuntu-latest
-  #   needs: [docker-build]
-  #   if: github.event_name != 'pull_request'
-  #   steps:
-  #     - name: Checkout code
-  #       uses: actions/checkout@v6
-  #
-  #     - name: Run Trivy vulnerability scanner
-  #       uses: aquasecurity/trivy-action@master
-  #       with:
-  #         image-ref: ${{ env.DOCKER_IMAGE }}:${{ github.sha }}
-  #         format: 'sarif'
-  #         output: 'trivy-results.sarif'
-  #
-  #     - name: Upload Trivy results to GitHub Security
-  #       uses: github/codeql-action/upload-sarif@v3
-  #       with:
-  #         sarif_file: 'trivy-results.sarif'
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: binaries-linux-arm64
+          path: |
+            pgproxy-linux-arm64
+          retention-days: 7
 
-  # ============================================================================
-  # NOTE: Deployment is handled in a separate repository
-  # ============================================================================
+  build-amd64:
+    name: Build x86_64 binary
+    runs-on: ubuntu-26.04
+    needs: [lint, unit-tests]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6.4.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Install build tools
+        run: |
+          sudo apt update
+          sudo apt install --assume-yes build-essential
+
+      - name: Build binary
+        run: go build -o pgproxy-linux-amd64 ./cmd/pgproxy
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: binaries-linux-amd64
+          path: |
+            pgproxy-linux-amd64
+          retention-days: 7
