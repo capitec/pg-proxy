@@ -17,8 +17,9 @@ var tableRefRe = regexp.MustCompile(`(?i)(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_]*
 
 // RedshiftTools provides Redshift-specific analysis tools for the agent
 type RedshiftTools struct {
-	db    *sql.DB
-	cache *metadata.RedshiftCache
+	pinnedQuery string
+	db          *sql.DB
+	cache       *metadata.RedshiftCache
 }
 
 // NewRedshiftTools creates a new RedshiftTools instance
@@ -27,6 +28,11 @@ func NewRedshiftTools(db *sql.DB, cache *metadata.RedshiftCache) *RedshiftTools 
 		db:    db,
 		cache: cache,
 	}
+}
+
+// PinQuery sets the trusted original query for this analysis session.
+func (t *RedshiftTools) PinQuery(query string) {
+	t.pinnedQuery = query
 }
 
 // GetToolDefinitions returns all available Redshift-specific tool definitions
@@ -121,6 +127,9 @@ func (t *RedshiftTools) CallTool(ctx context.Context, name string, args map[stri
 		return t.getTableStats(table)
 	case "explain_query":
 		query, _ := args["query"].(string)
+		if t.pinnedQuery != "" {
+			query = t.pinnedQuery
+		}
 		return t.explainQuery(ctx, query)
 	default:
 		return "", fmt.Errorf("unknown tool: %s", name)

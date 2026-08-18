@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"pgproxy/internal/sqlnorm"
 	"regexp"
 	"strings"
 
@@ -131,15 +132,8 @@ func normalizeInClauses(query string) string {
 // fallbackFingerprintQuery provides regex-based normalization as a fallback
 // when pg_query_go parsing fails (e.g., for PostgreSQL-specific extensions or invalid SQL).
 func fallbackFingerprintQuery(query string) string {
-	// Normalize whitespace
-	normalized := strings.TrimSpace(query)
-	normalized = whitespaceRe.ReplaceAllString(normalized, " ")
-
-	// Replace string literals with placeholder
-	normalized = stringLitRe.ReplaceAllString(normalized, "'?'")
-
-	// Replace numeric literals with placeholder
-	normalized = numericLitRe.ReplaceAllString(normalized, "?")
+	// Normalize via the shared literal normalizer (see internal/sqlnorm)
+	normalized := strings.TrimSpace(sqlnorm.NormalizeLiterals(query))
 
 	return normalized
 }

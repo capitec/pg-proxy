@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"pgproxy/internal/sqlnorm"
 
 	"pgproxy/internal/config"
 	"pgproxy/internal/metadata"
@@ -121,15 +122,20 @@ func (s *RedshiftAgent) AnalyzeQuery(ctx context.Context, database string, query
 	// Use pre-initialized tools (avoids recreation on every query)
 	toolDefs := s.tools.GetToolDefinitions()
 
+	// Pin the trusted original so explain_query runs the real text; the model
+	// only sees a literal-redacted shape (no query literals reach the LLM).
+	s.tools.PinQuery(query)
+	redacted := sqlnorm.NormalizeLiterals(query)
+
 	// Pre-fetch schema context for tables referenced in the query so the LLM has
 	// the information it needs without requiring a tool round-trip.
 	schemaCtx := s.tools.BuildSchemaContext(query)
 
 	var userMsg string
 	if schemaCtx != "" {
-		userMsg = fmt.Sprintf("Analyze this Redshift SQL query for efficiency:\n\n```sql\n%s\n```\n\n%s\nUse the available tools to run EXPLAIN or fetch additional metadata if needed. Then provide your decision as JSON.", query, schemaCtx)
+		userMsg = fmt.Sprintf("Analyze this Redshift SQL query for efficiency:\n\n```sql\n%s\n```\n\n%s\nNote: literal values are redacted as ? for privacy; explain_query runs against the real query. Use the available tools to run EXPLAIN or fetch additional metadata if needed. Then provide your decision as JSON.", redacted, schemaCtx)
 	} else {
-		userMsg = fmt.Sprintf("Analyze this Redshift SQL query for efficiency:\n\n```sql\n%s\n```\n\nUse the available tools to examine the schema, distribution keys, sort keys, and query plan. Then provide your decision as JSON.", query)
+		userMsg = fmt.Sprintf("Analyze this Redshift SQL query for efficiency:\n\n```sql\n%s\n```\n\nNote: literal values are redacted as ? for privacy; explain_query runs against the real query. Use the available tools to examine the schema, distribution keys, sort keys, and query plan. Then provide your decision as JSON.", redacted)
 	}
 
 	// Build initial message
