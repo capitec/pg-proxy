@@ -129,3 +129,64 @@ func ErrorResponsePacket(spid uint16, msgText string) *Packet {
 		Payload: payload,
 	}
 }
+
+// PRELOGIN option tokens and ENCRYPTION values (MS-TDS §2.2.6.5).
+const (
+	preloginOptionEncryption byte = 0x01
+	preloginTerminator       byte = 0xFF
+
+	// EncryptNotSup declares no encryption support.
+	EncryptNotSup byte = 0x02
+	// EncryptStrict is the TDS 8.0 strict-encryption marker.
+	EncryptStrict byte = 0x04
+)
+
+// SetPreloginEncryption rewrites the ENCRYPTION option inside a
+// PRELOGIN payload in place. Returns false if the option is absent or
+// the payload is malformed. Used by the strict-TLS path to translate
+// between a TDS 8.0 client (inside the terminated tunnel) and a
+// backend negotiating classic 7.x PRELOGIN encryption.
+func SetPreloginEncryption(payload []byte, value byte) bool {
+	i := 0
+	for i+5 <= len(payload) {
+		token := payload[i]
+		if token == preloginTerminator {
+			return false
+		}
+		offset := int(payload[i+1])<<8 | int(payload[i+2])
+		length := int(payload[i+3])<<8 | int(payload[i+4])
+		if token == preloginOptionEncryption {
+			if length < 1 || offset+1 > len(payload) {
+				return false
+			}
+			payload[offset] = value
+			return true
+		}
+		i += 5
+	}
+	return false
+}
+
+// TDS version constants as they appear in the LOGIN7 TDSVersion field.
+const (
+	VerTDS74 uint32 = 0x74000004
+	VerTDS80 uint32 = 0x08000000
+)
+
+// DowngradeLogin7Version rewrites the TDSVersion field of a LOGIN7
+// payload from 8.0 to 7.4 in place. A strict-mode (TDS 8.0) client
+// inside the terminated tunnel declares 8.0; a 7.x backend refuses it,
+// so the frontend presents the login as 7.4. Returns true if a
+// downgrade was applied.
+func DowngradeLogin7Version(payload []byte) bool {
+	// LOGIN7 fixed header: Length uint32 LE, then TDSVersion uint32 LE.
+	if len(payload) < 8 {
+		return false
+	}
+	ver := binary.LittleEndian.Uint32(payload[4:8])
+	if ver != VerTDS80 {
+		return false
+	}
+	binary.LittleEndian.PutUint32(payload[4:8], VerTDS74)
+	return true
+}

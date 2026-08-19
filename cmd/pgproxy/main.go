@@ -247,6 +247,23 @@ func main() {
 			slog.Error("TDS_LISTEN_ADDR set but TDS_BACKEND_ADDR missing; TDS frontend disabled")
 		} else {
 			tdsSrv := &tds.Server{ListenAddr: tdsListen, BackendAddr: tdsBackend}
+			if certPath := os.Getenv("TDS_TLS_CERT_PATH"); certPath != "" {
+				cert, cerr := tls.LoadX509KeyPair(certPath, os.Getenv("TDS_TLS_KEY_PATH"))
+				if cerr != nil {
+					slog.Error("TDS TLS disabled: certificate load failed", "error", cerr)
+				} else {
+					tdsSrv.TLSConfig = tds.NewTLSConfig(cert)
+					slog.Info("TDS strict TLS enabled (TDS 8.0)", "cert", certPath)
+				}
+			} else if os.Getenv("TDS_TLS_SELF_SIGNED") == "true" {
+				tlsCfg, terr := tds.SelfSignedTLSConfig("localhost", "127.0.0.1")
+				if terr != nil {
+					slog.Error("TDS TLS disabled: self-signed generation failed", "error", terr)
+				} else {
+					tdsSrv.TLSConfig = tlsCfg
+					slog.Warn("TDS strict TLS enabled with SELF-SIGNED certificate (dev only)")
+				}
+			}
 			if cfg.AnalysisEnabled {
 				tdsMode := cfg.Mode
 				if tdsMode == config.ModeShunt {

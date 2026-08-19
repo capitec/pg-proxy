@@ -2,6 +2,7 @@ package tds
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log/slog"
@@ -32,6 +33,11 @@ type Server struct {
 
 	// Decide is optional; when nil every batch passes (pure relay).
 	Decide Decider
+
+	// TLSConfig enables TDS 8.0 strict termination: clients that open
+	// with a TLS ClientHello are terminated here (ALPN tds/8.0) and
+	// speak plain TDS inside the tunnel. Legacy 7.x clients bypass it.
+	TLSConfig *tls.Config
 
 	// DialTimeout bounds the backend dial. Zero means 10s.
 	DialTimeout time.Duration
@@ -77,6 +83,7 @@ type session struct {
 	backendConn net.Conn
 	clientMu    sync.Mutex // sole guard for client-bound writes
 	client      string
+	strict      bool // client is inside a terminated TDS 8.0 TLS tunnel
 }
 
 func (sess *session) writeClient(b []byte) error {
@@ -92,10 +99,17 @@ func (sess *session) writeClientPacket(p *Packet) error {
 	return WritePacket(sess.clientConn, p)
 }
 
-func (s *Server) handleConn(ctx context.Context, clientConn net.Conn) {
+func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
+	defer rawConn.Close()
+
+	clientConn, strict, err := maybeTerminateTLS(rawConn, s.TLSConfig)
+	if err != nil {
+		slog.Error("TDS client TLS setup failed", "client", rawConn.RemoteAddr().String(), "strict", strict, "error", err)
+		return
+	}
 	defer clientConn.Close()
-	sess := &session{clientConn: clientConn, client: clientConn.RemoteAddr().String()}
-	slog.Info("TDS client connected", "client", sess.client)
+	sess := &session{clientConn: clientConn, client: rawConn.RemoteAddr().String(), strict: strict}
+	slog.Info("TDS client connected", "client", sess.client, "strict_tls", strict)
 
 	timeout := s.DialTimeout
 	if timeout == 0 {
@@ -119,6 +133,17 @@ func (s *Server) handleConn(ctx context.Context, clientConn net.Conn) {
 		})
 	}
 	defer closeAll()
+
+	// In strict mode the PRELOGIN exchange is translated synchronously
+	// before the relay loops start: the tunnel already provides
+	// encryption, so the backend is told NOT_SUP and the client is told
+	// STRICT.
+	if sess.strict {
+		if err := s.preloginExchange(sess); err != nil {
+			slog.Error("TDS strict prelogin exchange failed", "client", sess.client, "error", err)
+			return
+		}
+	}
 
 	// client -> backend: packet-aware, with SQLBatch interception.
 	go func() {
@@ -144,6 +169,31 @@ func (s *Server) handleConn(ctx context.Context, clientConn net.Conn) {
 	}
 }
 
+// preloginExchange relays one PRELOGIN round-trip, rewriting the
+// ENCRYPTION option in both directions for a strict-TLS session.
+func (s *Server) preloginExchange(sess *session) error {
+	pkt, err := ReadPacket(sess.clientConn)
+	if err != nil {
+		return fmt.Errorf("read client prelogin: %w", err)
+	}
+	if pkt.Type == PacketPrelogin {
+		if !SetPreloginEncryption(pkt.Payload, EncryptNotSup) {
+			slog.Warn("TDS strict: client PRELOGIN has no encryption option")
+		}
+	}
+	if err := WritePacket(sess.backendConn, pkt); err != nil {
+		return fmt.Errorf("forward prelogin: %w", err)
+	}
+	resp, err := ReadPacket(sess.backendConn)
+	if err != nil {
+		return fmt.Errorf("read backend prelogin response: %w", err)
+	}
+	if resp.Type == PacketTabular || resp.Type == PacketPrelogin {
+		SetPreloginEncryption(resp.Payload, EncryptStrict)
+	}
+	return sess.writeClientPacket(resp)
+}
+
 func (s *Server) clientLoop(ctx context.Context, sess *session) {
 	var batch []*Packet // accumulating SQLBatch packets until EOM
 	for {
@@ -160,6 +210,12 @@ func (s *Server) clientLoop(ctx context.Context, sess *session) {
 			"len", len(pkt.Payload),
 			"eom", pkt.EOM(),
 		)
+
+		if sess.strict && pkt.Type == PacketLogin7 {
+			if DowngradeLogin7Version(pkt.Payload) {
+				slog.Debug("TDS strict: LOGIN7 version presented to backend as 7.4", "client", sess.client)
+			}
+		}
 
 		intercept := s.Decide != nil && pkt.Type == PacketSQLBatch
 		if !intercept {
