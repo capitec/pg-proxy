@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	_ "github.com/microsoft/go-mssqldb"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -252,12 +253,24 @@ func main() {
 					slog.Warn("shunt mode not yet supported on the TDS frontend; using blocking")
 					tdsMode = config.ModeBlocking
 				}
-				tdsLLM, err := agent.NewPortkeyClient(cfg)
+				tdsLLM, err := agent.NewBedrockClient(ctx)
 				if err != nil {
-					slog.Error("TDS analysis disabled: LLM client init failed", "error", err)
+					slog.Error("TDS analysis disabled: Bedrock client init failed", "error", err)
 				} else {
+					var tsqlTools *agent.TSQLTools
+					if dsn := os.Getenv("TDS_BACKEND_DSN"); dsn != "" {
+						tdsDB, derr := sql.Open("sqlserver", dsn)
+						if derr != nil {
+							slog.Error("TDS tools disabled: backend DSN open failed", "error", derr)
+						} else {
+							tsqlTools = agent.NewTSQLTools(tdsDB)
+							slog.Info("TDS agent tools enabled (DMV + SHOWPLAN)")
+						}
+					} else {
+						slog.Warn("TDS_BACKEND_DSN not set; tsql agent runs without engine tools")
+					}
 					tsqlPipeline := pipeline.New(pipeline.Config{
-						Analyzer:        agent.NewTSQLAgent(tdsLLM),
+						Analyzer:        agent.NewTSQLAgent(tdsLLM, tsqlTools),
 						Cache:           approvalCache,
 						Mode:            tdsMode,
 						SkipAnalysis:    tds.SkipAnalysis,
