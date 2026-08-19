@@ -8,21 +8,30 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"pgproxy/internal/pipeline"
 )
 
-// Server is the milestone-2 TDS passthrough frontend: it accepts SQL
-// Server client connections, relays whole TDS packets to the backend,
-// and streams backend responses straight back to the client.
+// Decider evaluates one SQL batch and returns a verdict. Wired to
+// pipeline.Decide in production; fakes in tests.
+type Decider func(ctx context.Context, sql string) pipeline.Verdict
+
+// Server is the TDS frontend. Milestone 3: SQLBatch messages are
+// assembled, their SQL extracted, and submitted to the decision
+// pipeline; rejected batches never reach the backend and the client
+// receives a native ERROR token with the reason and suggested fix.
+// All other packet types relay untouched (login sequence, RPC and
+// transaction manager interception land in a later milestone).
 //
-// Encryption: this milestone relays the PRELOGIN exchange untouched, so
-// client and backend negotiate directly. Clients must connect with
-// encryption disabled (sqlcmd -N disable); if the peers negotiate TLS
-// the relay still works (bytes are bytes) but packet logging stops
-// making sense and milestone-3 interception will require the proxy to
-// terminate TLS itself (TDS 8.0 strict encryption is the planned path).
+// Encryption: PRELOGIN is relayed untouched; this milestone targets
+// unencrypted dev loops (sqlcmd -N disable). TLS termination is
+// scheduled with TDS 8.0 strict-encryption support.
 type Server struct {
 	ListenAddr  string
 	BackendAddr string
+
+	// Decide is optional; when nil every batch passes (pure relay).
+	Decide Decider
 
 	// DialTimeout bounds the backend dial. Zero means 10s.
 	DialTimeout time.Duration
@@ -38,7 +47,8 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		return fmt.Errorf("tds: listen %s: %w", s.ListenAddr, err)
 	}
 	s.listener = l
-	slog.Info("TDS passthrough listening", "addr", s.ListenAddr, "backend", s.BackendAddr)
+	slog.Info("TDS frontend listening", "addr", s.ListenAddr, "backend", s.BackendAddr,
+		"interception", s.Decide != nil)
 
 	go func() {
 		<-ctx.Done()
@@ -62,10 +72,30 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	}
 }
 
+type session struct {
+	clientConn  net.Conn
+	backendConn net.Conn
+	clientMu    sync.Mutex // sole guard for client-bound writes
+	client      string
+}
+
+func (sess *session) writeClient(b []byte) error {
+	sess.clientMu.Lock()
+	defer sess.clientMu.Unlock()
+	_, err := sess.clientConn.Write(b)
+	return err
+}
+
+func (sess *session) writeClientPacket(p *Packet) error {
+	sess.clientMu.Lock()
+	defer sess.clientMu.Unlock()
+	return WritePacket(sess.clientConn, p)
+}
+
 func (s *Server) handleConn(ctx context.Context, clientConn net.Conn) {
 	defer clientConn.Close()
-	client := clientConn.RemoteAddr().String()
-	slog.Info("TDS client connected", "client", client)
+	sess := &session{clientConn: clientConn, client: clientConn.RemoteAddr().String()}
+	slog.Info("TDS client connected", "client", sess.client)
 
 	timeout := s.DialTimeout
 	if timeout == 0 {
@@ -76,6 +106,7 @@ func (s *Server) handleConn(ctx context.Context, clientConn net.Conn) {
 		slog.Error("TDS backend dial failed", "backend", s.BackendAddr, "error", err)
 		return
 	}
+	sess.backendConn = backendConn
 	defer backendConn.Close()
 
 	done := make(chan struct{})
@@ -89,39 +120,18 @@ func (s *Server) handleConn(ctx context.Context, clientConn net.Conn) {
 	}
 	defer closeAll()
 
-	// client -> backend: packet-aware relay. Reading whole packets here
-	// establishes the message-boundary layer that milestone 3 uses to
-	// intercept SQLBatch/RPC.
+	// client -> backend: packet-aware, with SQLBatch interception.
 	go func() {
 		defer closeAll()
-		for {
-			pkt, err := ReadPacket(clientConn)
-			if err != nil {
-				if err != io.EOF {
-					slog.Debug("TDS client read ended", "client", client, "error", err)
-				}
-				return
-			}
-			slog.Debug("TDS client packet",
-				"client", client,
-				"type", PacketName(pkt.Type),
-				"len", len(pkt.Payload),
-				"eom", pkt.EOM(),
-			)
-			if err := WritePacket(backendConn, pkt); err != nil {
-				slog.Debug("TDS backend write failed", "error", err)
-				return
-			}
-		}
+		s.clientLoop(ctx, sess)
 	}()
 
-	// backend -> client: raw byte stream. Server responses are not
-	// inspected in passthrough mode.
+	// backend -> client: raw byte stream (responses are not inspected).
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := backendConn.Read(buf)
 		if n > 0 {
-			if _, werr := clientConn.Write(buf[:n]); werr != nil {
+			if werr := sess.writeClient(buf[:n]); werr != nil {
 				return
 			}
 		}
@@ -132,4 +142,77 @@ func (s *Server) handleConn(ctx context.Context, clientConn net.Conn) {
 			return
 		}
 	}
+}
+
+func (s *Server) clientLoop(ctx context.Context, sess *session) {
+	var batch []*Packet // accumulating SQLBatch packets until EOM
+	for {
+		pkt, err := ReadPacket(sess.clientConn)
+		if err != nil {
+			if err != io.EOF {
+				slog.Debug("TDS client read ended", "client", sess.client, "error", err)
+			}
+			return
+		}
+		slog.Debug("TDS client packet",
+			"client", sess.client,
+			"type", PacketName(pkt.Type),
+			"len", len(pkt.Payload),
+			"eom", pkt.EOM(),
+		)
+
+		intercept := s.Decide != nil && pkt.Type == PacketSQLBatch
+		if !intercept {
+			if err := WritePacket(sess.backendConn, pkt); err != nil {
+				slog.Debug("TDS backend write failed", "error", err)
+				return
+			}
+			continue
+		}
+
+		batch = append(batch, pkt)
+		if !pkt.EOM() {
+			continue
+		}
+		msg := &Message{Type: PacketSQLBatch, Packets: batch}
+		batch = nil
+		if err := s.handleBatch(ctx, sess, msg); err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) handleBatch(ctx context.Context, sess *session, msg *Message) error {
+	sql, err := SQLFromBatch(msg.Payload())
+	if err != nil {
+		// Malformed by our reading; fail open and let the backend judge.
+		slog.Warn("TDS batch parse failed, relaying unjudged", "error", err)
+		return relayAll(sess.backendConn, msg.Packets)
+	}
+
+	v := s.Decide(ctx, sql)
+	if v.Approved {
+		slog.Debug("TDS batch approved", "reason", v.Reason)
+		return relayAll(sess.backendConn, msg.Packets)
+	}
+
+	slog.Warn("TDS batch blocked", "client", sess.client, "reason", v.Reason)
+	msgText := "Query blocked by SQL Engineer: " + v.Reason
+	if v.Details != "" {
+		msgText += "\n" + v.Details
+	}
+	if v.SuggestedFix != "" {
+		msgText += "\nFix: " + v.SuggestedFix
+	}
+	spid := msg.Packets[0].SPID
+	return sess.writeClientPacket(ErrorResponsePacket(spid, msgText))
+}
+
+func relayAll(w io.Writer, pkts []*Packet) error {
+	for _, p := range pkts {
+		if err := WritePacket(w, p); err != nil {
+			return err
+		}
+	}
+	return nil
 }

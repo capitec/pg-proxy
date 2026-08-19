@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"pgproxy/internal/pipeline"
+	"pgproxy/internal/sqlnorm"
 	"pgproxy/internal/wire/tds"
 	"strings"
 	"syscall"
@@ -244,6 +246,31 @@ func main() {
 			slog.Error("TDS_LISTEN_ADDR set but TDS_BACKEND_ADDR missing; TDS frontend disabled")
 		} else {
 			tdsSrv := &tds.Server{ListenAddr: tdsListen, BackendAddr: tdsBackend}
+			if cfg.AnalysisEnabled {
+				tdsMode := cfg.Mode
+				if tdsMode == config.ModeShunt {
+					slog.Warn("shunt mode not yet supported on the TDS frontend; using blocking")
+					tdsMode = config.ModeBlocking
+				}
+				tdsLLM, err := agent.NewPortkeyClient(cfg)
+				if err != nil {
+					slog.Error("TDS analysis disabled: LLM client init failed", "error", err)
+				} else {
+					tsqlPipeline := pipeline.New(pipeline.Config{
+						Analyzer:        agent.NewTSQLAgent(tdsLLM),
+						Cache:           approvalCache,
+						Mode:            tdsMode,
+						SkipAnalysis:    tds.SkipAnalysis,
+						Fingerprint:     sqlnorm.Fingerprint,
+						AnalysisTimeout: 60 * time.Second,
+						CacheTTL:        24 * time.Hour,
+					})
+					tdsSrv.Decide = func(ctx context.Context, sql string) pipeline.Verdict {
+						return tsqlPipeline.Decide(pipeline.Statement{Database: "tsql", SQL: sql})
+					}
+					slog.Info("TDS analysis enabled", "mode", tdsMode, "persona", "tsql")
+				}
+			}
 			go func() {
 				if err := tdsSrv.ListenAndServe(ctx); err != nil {
 					errChan <- err

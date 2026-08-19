@@ -9,7 +9,12 @@
 // quality is unaffected.
 package sqlnorm
 
-import "regexp"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"regexp"
+	"strings"
+)
 
 var (
 	whitespaceRe = regexp.MustCompile(`\s+`)
@@ -30,4 +35,13 @@ func NormalizeLiterals(sql string) string {
 	s = stringLitRe.ReplaceAllString(s, "'?'")
 	s = numericLitRe.ReplaceAllString(s, "?")
 	return whitespaceRe.ReplaceAllString(s, " ")
+}
+
+// Fingerprint returns a 32-hex-char cache key for a query's shape:
+// SHA-256 over the trimmed, literal-normalized text. Used by wire
+// frontends whose dialect has no native parser-based normalizer.
+func Fingerprint(sql string) string {
+	normalized := strings.TrimSpace(NormalizeLiterals(sql))
+	sum := sha256.Sum256([]byte(normalized))
+	return hex.EncodeToString(sum[:16])
 }
