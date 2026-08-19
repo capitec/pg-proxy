@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"pgproxy/internal/wire/tds"
 	"strings"
 	"syscall"
 	"time"
@@ -139,22 +140,22 @@ func main() {
 	shuntSSLMode := parseSSLMode(cfg.ShuntNodeURL)
 
 	proxyCfg := proxy.Config{
-		ListenAddr:       cfg.ListenAddr,
-		BackendAddr:      parseBackendAddr(cfg.BackendURL),
-		BackendSSLMode:   backendSSLMode,
-		BackendUser:      backendUser,
-		BackendPassword:  backendPassword,
-		BackendDatabase:  backendDatabase,
-		ShuntAddr:        parseBackendAddr(cfg.ShuntNodeURL),
-		ShuntSSLMode:     shuntSSLMode,
-		ShuntUser:        shuntUser,
-		ShuntPassword:    shuntPassword,
-		ShuntDatabase:    shuntDatabase,
-		Mode:             cfg.Mode,
-		Analyzer:         analyzer,
-		Cache:            approvalCache,
-		Reporter:         rep,
-		MetricsReporter:  metricsRep,
+		ListenAddr:          cfg.ListenAddr,
+		BackendAddr:         parseBackendAddr(cfg.BackendURL),
+		BackendSSLMode:      backendSSLMode,
+		BackendUser:         backendUser,
+		BackendPassword:     backendPassword,
+		BackendDatabase:     backendDatabase,
+		ShuntAddr:           parseBackendAddr(cfg.ShuntNodeURL),
+		ShuntSSLMode:        shuntSSLMode,
+		ShuntUser:           shuntUser,
+		ShuntPassword:       shuntPassword,
+		ShuntDatabase:       shuntDatabase,
+		Mode:                cfg.Mode,
+		Analyzer:            analyzer,
+		Cache:               approvalCache,
+		Reporter:            rep,
+		MetricsReporter:     metricsRep,
 		TLSConfig:           tlsConfig,
 		BackendTLSConfig:    backendTLSConfig,
 		RequireClientTLS:    cfg.RequireClientTLS,
@@ -233,6 +234,23 @@ func main() {
 	go func() {
 		errChan <- p.ListenAndServe()
 	}()
+
+	// Experimental: TDS passthrough frontend (multi-protocol milestone 2,
+	// see docs/multiprotocol-design.md). Enabled only when both env vars
+	// are set, e.g. TDS_LISTEN_ADDR=:1434 TDS_BACKEND_ADDR=localhost:1433.
+	if tdsListen := os.Getenv("TDS_LISTEN_ADDR"); tdsListen != "" {
+		tdsBackend := os.Getenv("TDS_BACKEND_ADDR")
+		if tdsBackend == "" {
+			slog.Error("TDS_LISTEN_ADDR set but TDS_BACKEND_ADDR missing; TDS frontend disabled")
+		} else {
+			tdsSrv := &tds.Server{ListenAddr: tdsListen, BackendAddr: tdsBackend}
+			go func() {
+				if err := tdsSrv.ListenAndServe(ctx); err != nil {
+					errChan <- err
+				}
+			}()
+		}
+	}
 
 	// Wait for signal or error
 	select {
@@ -380,9 +398,9 @@ func initMetricsReporter(ctx context.Context, cfg *config.Config) reporter.Metri
 func initCache(ctx context.Context, cfg *config.Config) (cache.ApprovalCache, masking.MetadataCache, masking.InferredMaskingCache, redis.UniversalClient) {
 	if cfg.ValkeyURL != "" {
 		vc, err := cache.NewValkeyApprovalCache(ctx, cache.ValkeyConfig{
-			URL:         cfg.ValkeyURL,
-			KeyPrefix:   "pgproxy:",
-			ClusterMode: cfg.ValkeyClusterMode,
+			URL:           cfg.ValkeyURL,
+			KeyPrefix:     "pgproxy:",
+			ClusterMode:   cfg.ValkeyClusterMode,
 			IAMAuth:       cfg.ValkeyIAMAuth,
 			IAMUsername:   cfg.ValkeyIAMUsername,
 			CacheName:     cfg.ValkeyCacheName,
@@ -510,10 +528,10 @@ func initMasking(ctx context.Context, cfg *config.Config, db *sql.DB, metadataCa
 	svc, err := masking.NewService(ctx, db, masking.ServiceConfig{
 		Enabled:          true,
 		ConfigPath:       cfg.MaskingConfigPath,
-		Cache:            nil,                   // Query rewrite cache: nil triggers default in-memory cache (caches by query fingerprint only, not database-aware)
-		MetadataCache:    metadataCache,         // Cache table column info to avoid slow information_schema queries
-		InferenceCache:   inferenceCache,        // Cache LLM-inferred masking decisions
-		DatabaseName:     dbName,                // Masking operates on single database extracted from BackendURL
+		Cache:            nil,            // Query rewrite cache: nil triggers default in-memory cache (caches by query fingerprint only, not database-aware)
+		MetadataCache:    metadataCache,  // Cache table column info to avoid slow information_schema queries
+		InferenceCache:   inferenceCache, // Cache LLM-inferred masking decisions
+		DatabaseName:     dbName,         // Masking operates on single database extracted from BackendURL
 		MetadataCacheTTL: cfg.MetadataCacheTTL,
 	}, cfg)
 	if err != nil {
