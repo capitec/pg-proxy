@@ -15,6 +15,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"pgproxy/internal/pipeline"
 	"regexp"
 	"strings"
 	"sync"
@@ -145,9 +146,10 @@ type Proxy struct {
 	reporter         reporter.Reporter
 	metricsReporter  reporter.MetricsReporter // Optional metrics reporter for performance tracking
 	masker           QueryMasker
-	authenticator    Authenticator // Optional JWT authenticator for client connections
-	allowedDatabases []string      // Optional list of databases JWT users can access (empty = allow all)
-	queryFilter      *QueryFilter  // Optional filter to bypass analysis for certain patterns
+	authenticator    Authenticator      // Optional JWT authenticator for client connections
+	allowedDatabases []string           // Optional list of databases JWT users can access (empty = allow all)
+	queryFilter      *QueryFilter       // Optional filter to bypass analysis for certain patterns
+	pipeline         *pipeline.Pipeline // protocol-neutral decision core
 	listener         net.Listener
 	tlsConfig        *tls.Config // TLS configuration for client connections
 	requireClientTLS bool        // Require all clients to use TLS
@@ -184,34 +186,34 @@ type ipLimiterEntry struct {
 
 // Config holds the configuration for creating a new Proxy.
 type Config struct {
-	ListenAddr       string
-	BackendAddr      string
-	BackendSSLMode   string // SSL mode for backend connections
-	BackendUser      string // Username for backend authentication (used with JWT auth)
-	BackendPassword  string // Password for backend authentication (used with JWT auth)
-	BackendDatabase  string // Database for proxy's metadata connection (NOT enforced on JWT clients)
-	ShuntAddr        string // Address of shunt node for rejected queries (shunt mode only)
-	ShuntSSLMode     string // SSL mode for shunt node connections
-	ShuntUser        string // Username for shunt node authentication
-	ShuntPassword    string // Password for shunt node authentication
-	ShuntDatabase    string // Database name for shunt node
-	Mode             config.ProxyMode
-	Analyzer         agent.Agent
-	Cache            cache.ApprovalCache
-	Reporter         reporter.Reporter
-	MetricsReporter  reporter.MetricsReporter // Optional metrics reporter for performance tracking
-	Masker           QueryMasker
-	Authenticator    Authenticator // Optional JWT authenticator for client connections
-	AllowedDatabases []string      // Optional list of databases JWT users can access (empty = allow all)
-	QueryFilter      *QueryFilter  // Optional filter to bypass analysis for certain patterns
-	TLSConfig           *tls.Config // TLS configuration for client connections (optional)
-	RequireClientTLS    bool        // Require all clients to use TLS
-	BackendTLSConfig    *tls.Config // TLS configuration for backend connections (optional)
-	ShuntTLSConfig      *tls.Config // TLS configuration for shunt connections (optional)
-	MaxConnsPerIPPerMin int         // Max new connections per source IP per minute (0 = disabled)
-	MaxMessageSize      uint32      // Max PostgreSQL message size in bytes (0 = use defaultMaxMessageSize)
-	StoreRawQuery       bool        // Store raw SQL in reporter/cache (default: fingerprint only)
-	AllowMD5Auth        bool        // Allow MD5 password authentication (deprecated, default: false)
+	ListenAddr          string
+	BackendAddr         string
+	BackendSSLMode      string // SSL mode for backend connections
+	BackendUser         string // Username for backend authentication (used with JWT auth)
+	BackendPassword     string // Password for backend authentication (used with JWT auth)
+	BackendDatabase     string // Database for proxy's metadata connection (NOT enforced on JWT clients)
+	ShuntAddr           string // Address of shunt node for rejected queries (shunt mode only)
+	ShuntSSLMode        string // SSL mode for shunt node connections
+	ShuntUser           string // Username for shunt node authentication
+	ShuntPassword       string // Password for shunt node authentication
+	ShuntDatabase       string // Database name for shunt node
+	Mode                config.ProxyMode
+	Analyzer            agent.Agent
+	Cache               cache.ApprovalCache
+	Reporter            reporter.Reporter
+	MetricsReporter     reporter.MetricsReporter // Optional metrics reporter for performance tracking
+	Masker              QueryMasker
+	Authenticator       Authenticator // Optional JWT authenticator for client connections
+	AllowedDatabases    []string      // Optional list of databases JWT users can access (empty = allow all)
+	QueryFilter         *QueryFilter  // Optional filter to bypass analysis for certain patterns
+	TLSConfig           *tls.Config   // TLS configuration for client connections (optional)
+	RequireClientTLS    bool          // Require all clients to use TLS
+	BackendTLSConfig    *tls.Config   // TLS configuration for backend connections (optional)
+	ShuntTLSConfig      *tls.Config   // TLS configuration for shunt connections (optional)
+	MaxConnsPerIPPerMin int           // Max new connections per source IP per minute (0 = disabled)
+	MaxMessageSize      uint32        // Max PostgreSQL message size in bytes (0 = use defaultMaxMessageSize)
+	StoreRawQuery       bool          // Store raw SQL in reporter/cache (default: fingerprint only)
+	AllowMD5Auth        bool          // Allow MD5 password authentication (deprecated, default: false)
 }
 
 // New creates a new Proxy with the given configuration.
@@ -237,16 +239,16 @@ func New(cfg Config) *Proxy {
 		authenticator:    cfg.Authenticator,
 		allowedDatabases: cfg.AllowedDatabases,
 		queryFilter:      cfg.QueryFilter,
-		tlsConfig:           cfg.TLSConfig,
-		requireClientTLS:    cfg.RequireClientTLS,
-		backendTLSConfig:    cfg.BackendTLSConfig,
-		shuntTLSConfig:      cfg.ShuntTLSConfig,
-		maxConns:            maxConcurrentConnections,
-		ipLimiters:          make(map[string]*ipLimiterEntry),
-		maxConnsPerIPpm:     cfg.MaxConnsPerIPPerMin,
-		maxMessageSize:      cfg.MaxMessageSize,
-		storeRawQuery:       cfg.StoreRawQuery,
-		allowMD5Auth:        cfg.AllowMD5Auth,
+		tlsConfig:        cfg.TLSConfig,
+		requireClientTLS: cfg.RequireClientTLS,
+		backendTLSConfig: cfg.BackendTLSConfig,
+		shuntTLSConfig:   cfg.ShuntTLSConfig,
+		maxConns:         maxConcurrentConnections,
+		ipLimiters:       make(map[string]*ipLimiterEntry),
+		maxConnsPerIPpm:  cfg.MaxConnsPerIPPerMin,
+		maxMessageSize:   cfg.MaxMessageSize,
+		storeRawQuery:    cfg.StoreRawQuery,
+		allowMD5Auth:     cfg.AllowMD5Auth,
 	}
 }
 
@@ -2308,102 +2310,10 @@ func (p *Proxy) sendMD5PasswordMessage(conn net.Conn, user, password string, sal
 // In shunt mode: approved queries go to fast node, rejected queries are shunted.
 // database is the client's connected database for accurate metadata lookup.
 func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (approved bool, shunted bool, reason string) {
-	if p.analyzer == nil {
-		// No agent configured - all queries go to fast node
-		return true, false, "passthrough mode"
-	}
-
-	if shouldSkipAnalysis(query) {
-		// System queries go to fast node
-		return true, false, "system query"
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
-	defer cancel()
-
-	fingerprint := fingerprintQuery(query)
-
-	// Check cache first
-	if p.cache != nil {
-		cached, err := p.cache.Get(ctx, fingerprint)
-		if err != nil {
-			slog.Error("cache error", "error", err)
-		} else if cached != nil {
-			slog.Debug("cache hit (shunt)", "fingerprint", fingerprint[:8], "status", cached.Status, "shunted", cached.Shunted)
-
-			// Report for audit trail with routing info
-			routedTo := reporter.RoutedToFast
-			if cached.Shunted {
-				routedTo = reporter.RoutedToShunt
-			}
-			p.reportIssue(ctx, query, fingerprint, cached.Reason, cached.Details, "", clientIP, database, username,
-				cached.Status == cache.StatusApproved, false, true, routedTo)
-
-			if cached.Shunted {
-				return false, true, cached.Reason + " (cached, shunted)"
-			}
-			return cached.Status == cache.StatusApproved, false, cached.Reason + " (cached)"
-		}
-		slog.Debug("cache miss (shunt)", "fingerprint", fingerprint[:8])
-	}
-
-	// Analyze with agent (pass database for per-database metadata)
-	queryPreview := query
-	if len(query) > 80 {
-		queryPreview = query[:80] + "..."
-	}
-	slog.Info("analyzing query for database (shunt mode)", "database", database, "query_preview", queryPreview)
-
-	// Track LLM analysis latency (for logging only; shunt mode doesn't use separate metrics table yet)
-	llmStart := time.Now()
-	decision, err := p.analyzer.AnalyzeQuery(ctx, database, query)
-	_ = int(time.Since(llmStart).Milliseconds()) // TODO: Add metrics tracking for shunt mode
-
-	if err != nil {
-		// On error, allow query to fast node (fail-open)
-		slog.Error("agent error, routing to fast node", "database", database, "error", err)
-		return true, false, "analysis error - fail open"
-	}
-
-	// Cache the decision
-	if p.cache != nil {
-		status := cache.StatusApproved
-		shuntedFlag := false
-		if !decision.Approved {
-			status = cache.StatusRejected
-			shuntedFlag = true // In shunt mode, rejected = shunted
-		}
-		approval := &cache.ApprovedQuery{
-			Query:       query,
-			Fingerprint: fingerprint,
-			Status:      status,
-			Reason:      decision.Reason,
-			Details:     decision.Details,
-			DecidedAt:   time.Now(),
-			Shunted:     shuntedFlag,
-		}
-		if err := p.cache.Set(ctx, fingerprint, approval, approvalCacheTTL); err != nil {
-			slog.Error("cache set error", "error", err)
-		} else {
-			slog.Debug("cache set (shunt)", "fingerprint", fingerprint[:8], "status", status, "shunted", shuntedFlag)
-		}
-	}
-
-	// Report with routing info
-	routedTo := reporter.RoutedToFast
-	if !decision.Approved {
-		routedTo = reporter.RoutedToShunt
-	}
-	p.reportIssue(ctx, query, fingerprint, decision.Reason, decision.Details, decision.SuggestedFix, clientIP, database, username,
-		decision.Approved, false, false, routedTo)
-
-	if decision.Approved {
-		slog.Info("query approved (shunt mode) -> fast node", "reason", decision.Reason)
-		return true, false, decision.Reason
-	}
-
-	slog.Warn("query rejected (shunt mode) -> shunt node", "reason", decision.Reason)
-	return false, true, decision.Reason
+	v := p.decisionPipeline().DecideShunt(pipeline.Statement{
+		Database: database, SQL: query, ClientIP: clientIP, Username: username,
+	})
+	return v.Approved, v.Shunted, v.Reason
 }
 
 // analyzeQuery synchronously analyzes a query and returns whether it should be allowed.
@@ -2411,124 +2321,39 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 // In non-blocking mode, issues are logged but queries are always approved.
 // database is the client's connected database for accurate metadata lookup.
 func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, string, string, string, *int) {
-	if p.analyzer == nil {
-		// No agent configured - allow query through
-		return true, "passthrough mode", "", "", nil
+	v := p.decisionPipeline().Decide(pipeline.Statement{
+		Database: database, SQL: query, ClientIP: clientIP, Username: username,
+	})
+	return v.Approved, v.Reason, v.Details, v.SuggestedFix, v.LLMLatencyMs
+}
+
+// decisionPipeline lazily constructs the protocol-neutral decision core.
+// Callbacks bind wire-specific helpers (skip list, fingerprinting) and the
+// proxy's reporter; see internal/pipeline.
+func (p *Proxy) decisionPipeline() *pipeline.Pipeline {
+	if p.pipeline != nil {
+		return p.pipeline
 	}
-
-	if strings.TrimSpace(query) == "" {
-		slog.Debug("query skipped (empty)", "database", database)
-		return true, "empty query", "", "", nil
+	cfg := pipeline.Config{
+		Analyzer:        p.analyzer,
+		Cache:           p.cache,
+		Mode:            p.mode,
+		SkipAnalysis:    shouldSkipAnalysis,
+		Fingerprint:     fingerprintQuery,
+		AnalysisTimeout: analysisTimeout,
+		CacheTTL:        approvalCacheTTL,
+		Report: func(ctx context.Context, e pipeline.ReportEntry) {
+			p.reportIssue(ctx, e.Statement.SQL, e.Fingerprint, e.Reason, e.Details, e.SuggestedFix,
+				e.Statement.ClientIP, e.Statement.Database, e.Statement.Username,
+				e.Approved, e.WasBlocked, e.CacheHit, e.RoutedTo)
+		},
 	}
-
-	if shouldSkipAnalysis(query) {
-		slog.Debug("query skipped (system/catalog query)",
-			"database", database,
-			"query_preview", truncateForLog(query, 80),
-		)
-		return true, "system query", "", "", nil
+	// Assign the filter only when non-nil to avoid the nil-interface gotcha.
+	if p.queryFilter != nil {
+		cfg.Filter = p.queryFilter
 	}
-
-	// Check query filter - queries matching patterns bypass analysis
-	if p.queryFilter != nil && p.queryFilter.ShouldFilter(query) {
-		slog.Info("query matched filter, bypassing analysis",
-			"query_prefix", truncateForLog(query, 80))
-		return true, "matched filter pattern", "", "", nil
-	}
-
-	// Create context with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
-	defer cancel()
-
-	// Generate fingerprint for cache lookup
-	fingerprint := fingerprintQuery(query)
-
-	// Check cache first
-	if p.cache != nil {
-		cached, err := p.cache.Get(ctx, fingerprint)
-		if err != nil {
-			slog.Error("cache error", "error", err)
-		} else if cached != nil {
-			slog.Debug("cache hit", "fingerprint", fingerprint[:8], "status", cached.Status, "reason", cached.Reason)
-			approved := cached.Status == cache.StatusApproved
-
-			// Report cached result for audit trail (not in shunt mode, so no routing)
-			wasBlocked := !approved && p.mode == config.ModeBlocking
-			p.reportIssue(ctx, query, fingerprint, cached.Reason, cached.Details, "", clientIP, database, username, approved, wasBlocked, true, reporter.RoutedToNone)
-
-			// In non-blocking mode, always approve but report the issue
-			if !approved && p.mode == config.ModeNonBlocking {
-				return true, cached.Reason + " (logged, non-blocking)", cached.Details, "", nil
-			}
-			return approved, cached.Reason + " (cached)", cached.Details, "", nil
-		}
-		slog.Debug("cache miss", "fingerprint", fingerprint[:8])
-	}
-
-	// Analyze with agent (pass database for per-database metadata)
-	queryPreview := query
-	if len(query) > 80 {
-		queryPreview = query[:80] + "..."
-	}
-	slog.Info("analyzing query for database", "database", database, "query_preview", queryPreview)
-
-	// Track LLM analysis latency
-	llmStart := time.Now()
-	decision, err := p.analyzer.AnalyzeQuery(ctx, database, query)
-	llmLatencyMs := int(time.Since(llmStart).Milliseconds())
-
-	if err != nil {
-		// On error or timeout, allow query through (fail-open)
-		slog.Error("agent error, allowing query", "database", database, "error", err)
-		return true, "analysis error - fail open", "", "", &llmLatencyMs
-	}
-
-	// Cache the decision
-	if p.cache != nil {
-		status := cache.StatusApproved
-		if !decision.Approved {
-			status = cache.StatusRejected
-		}
-		approval := &cache.ApprovedQuery{
-			Query:       query,
-			Fingerprint: fingerprint,
-			Status:      status,
-			Reason:      decision.Reason,
-			Details:     decision.Details,
-			DecidedAt:   time.Now(),
-		}
-		if err := p.cache.Set(ctx, fingerprint, approval, approvalCacheTTL); err != nil {
-			slog.Error("cache set error", "error", err)
-		} else {
-			slog.Debug("cache set", "fingerprint", fingerprint[:8], "status", status)
-		}
-	}
-
-	if decision.Approved {
-		slog.Info("query approved", "reason", decision.Reason)
-		if decision.Details != "" {
-			slog.Debug("agent details", "details", decision.Details)
-		}
-	} else {
-		slog.Warn("query rejected", "reason", decision.Reason)
-		if decision.Details != "" {
-			slog.Debug("agent details", "details", decision.Details)
-		}
-		if decision.SuggestedFix != "" {
-			slog.Info("suggested fix", "fix", decision.SuggestedFix)
-		}
-	}
-
-	// Report all analysis results (best effort audit trail, not in shunt mode so no routing)
-	wasBlocked := !decision.Approved && p.mode == config.ModeBlocking
-	p.reportIssue(ctx, query, fingerprint, decision.Reason, decision.Details, decision.SuggestedFix, clientIP, database, username, decision.Approved, wasBlocked, false, reporter.RoutedToNone)
-
-	// In non-blocking mode, allow rejected queries through
-	if !decision.Approved && p.mode == config.ModeNonBlocking {
-		return true, decision.Reason + " (logged, non-blocking)", decision.Details, decision.SuggestedFix, &llmLatencyMs
-	}
-
-	return decision.Approved, decision.Reason, decision.Details, decision.SuggestedFix, &llmLatencyMs
+	p.pipeline = pipeline.New(cfg)
+	return p.pipeline
 }
 
 // prewarmMetadataCache eagerly loads and caches metadata for a database immediately after connection

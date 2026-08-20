@@ -14,6 +14,12 @@ import (
 type PostgreSQLTools struct {
 	db    *sql.DB
 	cache *metadata.Cache
+	// pinnedQuery is the trusted original SQL under analysis. When set,
+	// explain_query always runs this text, regardless of what the model
+	// supplies: the model only ever sees a literal-redacted version of the
+	// query (see internal/sqlnorm), so it cannot reproduce the original,
+	// and pinning also prevents the model from EXPLAINing arbitrary SQL.
+	pinnedQuery string
 }
 
 // NewPostgreSQLTools creates a new PostgreSQLTools instance.
@@ -24,6 +30,11 @@ func NewPostgreSQLTools(db *sql.DB, cache *metadata.Cache) (*PostgreSQLTools, er
 		db:    db,
 		cache: cache,
 	}, nil
+}
+
+// PinQuery sets the trusted original query for this analysis session.
+func (t *PostgreSQLTools) PinQuery(query string) {
+	t.pinnedQuery = query
 }
 
 // ToolDefinition represents a tool that can be called by the agent
@@ -99,7 +110,7 @@ func (t *PostgreSQLTools) GetToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "explain_query",
-			Description: "Run EXPLAIN (FORMAT JSON) on a query to get the execution plan. Never executes the query — runs inside an aborted read-only transaction.",
+			Description: "Run EXPLAIN (FORMAT JSON) on the query under analysis to get the execution plan. The proxy supplies the real query text server-side. Never executes the query.",
 			Parameters: map[string]ParameterDef{
 				"query": {
 					Type:        "string",
@@ -137,6 +148,11 @@ func (t *PostgreSQLTools) CallTool(ctx context.Context, name string, args map[st
 			return "", fmt.Errorf("no database connection available")
 		}
 		query, _ := args["query"].(string)
+		if t.pinnedQuery != "" {
+			// Literals are redacted before the model sees the query, so the
+			// model cannot supply the real text; always explain the original.
+			query = t.pinnedQuery
+		}
 		return t.explainQuery(ctx, query)
 	default:
 		return "", fmt.Errorf("unknown tool: %s", name)

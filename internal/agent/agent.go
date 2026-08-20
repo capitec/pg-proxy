@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"pgproxy/internal/sqlnorm"
 
 	"pgproxy/internal/config"
 	"pgproxy/internal/metadata"
@@ -185,11 +186,17 @@ func (s *PostgreSQLAgent) AnalyzeQuery(ctx context.Context, database string, que
 	if err != nil {
 		return nil, fmt.Errorf("failed to create PostgreSQL tools: %w", err)
 	}
+	// Pin the trusted original so explain_query runs the real text while the
+	// model only ever sees a literal-redacted shape (zero-trust: no query
+	// literals leave the proxy toward the LLM).
+	tools.PinQuery(query)
 	toolDefs := tools.GetToolDefinitions()
+
+	redacted := sqlnorm.NormalizeLiterals(query)
 
 	// Build initial message
 	messages := []ConversationMessage{
-		GetUserTextMessage(fmt.Sprintf("Analyze this SQL query for efficiency:\n\n```sql\n%s\n```\n\nUse the available tools to examine the schema, indexes, and query plan. Then provide your decision as JSON.", query)),
+		GetUserTextMessage(fmt.Sprintf("Analyze this SQL query for efficiency:\n\n```sql\n%s\n```\n\nNote: literal values have been redacted as ? or '?' for privacy; the structure is unchanged and explain_query runs against the real query. Use the available tools to examine the schema, indexes, and query plan. Then provide your decision as JSON.", redacted)),
 	}
 
 	// Agentic loop - keep calling until we get a final answer
