@@ -378,6 +378,26 @@ type Config struct {
 	// PortkeyCACertPath is the path to a custom CA certificate (PEM) used to verify
 	// TLS connections to the Portkey gateway. Leave empty to use the system CA pool.
 	PortkeyCACertPath string
+
+	// PortkeyAllowHTTP permits a plain-http PORTKEY_BASE_URL. Off by default:
+	// the API key and every prompt cross that connection. For local
+	// development only. Configured via PORTKEY_ALLOW_HTTP=true.
+	PortkeyAllowHTTP bool
+
+	// LLMSendRawQuery sends query text to the LLM verbatim. Off by default:
+	// the LLM receives the query normalized by pg_query (literals replaced
+	// by $n placeholders) and EXPLAIN output and catalog details with
+	// literals redacted. Configured via LLM_SEND_RAW_QUERY=true.
+	LLMSendRawQuery bool
+
+	// ReporterRetentionDays deletes reporter rows (query_issues and
+	// query_metrics) older than this many days, checked periodically.
+	// 0 (default) keeps everything. Configured via REPORTER_RETENTION_DAYS.
+	ReporterRetentionDays int
+
+	// ReporterDBURLSet records whether REPORTER_DB_URL was set; when it was
+	// not, ReporterDBURL holds the backend URL.
+	ReporterDBURLSet bool
 }
 
 // LoadFromEnv loads configuration from environment variables
@@ -499,6 +519,10 @@ func LoadFromEnv() (*Config, error) {
 		PortkeyUser:       getEnvOrDefault("PORTKEY_USER", "pgproxy"),
 		PortkeyModelID:    getEnvOrDefault("PORTKEY_MODEL_ID", ""),
 		PortkeyCACertPath: getEnvOrDefault("PORTKEY_CA_CERT_PATH", "asgard.capi.pem"),
+		PortkeyAllowHTTP:  env.boolean("PORTKEY_ALLOW_HTTP", false),
+		LLMSendRawQuery:   env.boolean("LLM_SEND_RAW_QUERY", false),
+		// Reporter retention
+		ReporterRetentionDays: env.integer("REPORTER_RETENTION_DAYS", 0),
 	}
 
 	if err := env.err(); err != nil {
@@ -556,8 +580,12 @@ func LoadFromEnv() (*Config, error) {
 	if cfg.BackendStartupTimeout <= 0 {
 		return nil, fmt.Errorf("invalid BACKEND_STARTUP_TIMEOUT: %s (must be positive)", cfg.BackendStartupTimeout)
 	}
+	if cfg.ReporterRetentionDays < 0 {
+		return nil, fmt.Errorf("invalid REPORTER_RETENTION_DAYS: %d (must be 0 to keep everything, or a positive number of days)", cfg.ReporterRetentionDays)
+	}
 
 	// If reporter DB URL not set, use backend URL
+	cfg.ReporterDBURLSet = cfg.ReporterDBURL != ""
 	if cfg.ReporterDBURL == "" {
 		cfg.ReporterDBURL = cfg.BackendURL
 	}

@@ -411,7 +411,7 @@ func (g *Generator) parseAnalysisResponse(table TableInfo, response string) (*Ge
 	}
 
 	if analysis.TableComment != "" {
-		config.Comments = append(config.Comments, analysis.TableComment)
+		config.Comments = append(config.Comments, singleLine(analysis.TableComment, 200))
 	}
 
 	if table.Sample == nil {
@@ -435,11 +435,16 @@ func (g *Generator) parseAnalysisResponse(table TableInfo, response string) (*Ge
 			colConfig.Sensitive = a.Sensitive
 			colConfig.Confidence = a.Confidence
 			if a.Sensitive {
+				// The mask type and its parameters are LLM output: an unknown
+				// type becomes a full mask and the reveal count is clamped.
 				colConfig.MaskType = MaskType(a.MaskType)
-				colConfig.Params = a.Params
+				if !knownMaskTypes[colConfig.MaskType] {
+					colConfig.MaskType = MaskFull
+				}
+				colConfig.Params = SanitizeMaskParams(colConfig.MaskType, a.Params)
 			}
 			if a.Confidence != "high" && a.Sensitive {
-				colConfig.Comment = fmt.Sprintf("%s CONFIDENCE - %s", strings.ToUpper(a.Confidence), a.Reason)
+				colConfig.Comment = singleLine(fmt.Sprintf("%s CONFIDENCE - %s", strings.ToUpper(a.Confidence), a.Reason), 200)
 			}
 		}
 
