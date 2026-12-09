@@ -370,3 +370,27 @@ func TestNextAcceptBackoff(t *testing.T) {
 		t.Fatalf("backoff not capped at 1s: %v", d)
 	}
 }
+
+func TestApprovalCacheKeyIsScopedToDatabase(t *testing.T) {
+	fp := fingerprintQuery("SELECT * FROM orders WHERE id = 1")
+	if approvalCacheKey("dev", fp) == approvalCacheKey("prod", fp) {
+		t.Fatal("approval cache key must differ between databases")
+	}
+	if approvalCacheKey("prod", fp) != approvalCacheKey("prod", fp) {
+		t.Fatal("approval cache key must be stable")
+	}
+	if approvalCacheKey("prod", fp) == fp {
+		t.Fatal("approval cache key must not be the bare fingerprint (old, unscoped entries)")
+	}
+}
+
+func TestStorableQueryHonoursStoreRawQuery(t *testing.T) {
+	p := New(Config{})
+	if got := p.storableQuery("SELECT * FROM t WHERE ssn = '123'", "fp"); got != "fp" {
+		t.Fatalf("raw SQL stored with STORE_RAW_QUERY off: %q", got)
+	}
+	p.storeRawQuery = true
+	if got := p.storableQuery("q", "fp"); got != "q" {
+		t.Fatalf("raw SQL not stored with STORE_RAW_QUERY on: %q", got)
+	}
+}

@@ -1804,7 +1804,8 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			}
 
 			if blocked {
-				slog.Warn("blocking query", "query", query, "reason", reason, "details", details, "hint", hint)
+				slog.Warn("blocking query", "fingerprint", fingerprintQuery(query), "reason", reason, "details", details, "hint", hint)
+				slog.Debug("blocked query text", "query", query)
 
 				// Report blocked query metrics
 				if p.metricsReporter != nil && query != "" {
@@ -1816,7 +1817,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 						metrics := &reporter.QueryMetrics{
 							Timestamp:      start,
 							Fingerprint:    fingerprintQuery(q),
-							QueryText:      q,
+							QueryText:      p.storableQuery(q, fingerprintQuery(q)),
 							Database:       database,
 							ClientIP:       clientIP,
 							LLMLatencyMs:   llm,
@@ -1887,9 +1888,10 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			// Track query execution for metrics (only for actual queries, not other messages)
 			if query != "" {
 				currentQueryMu.Lock()
+				fp := fingerprintQuery(query)
 				currentQuery = &queryExecution{
-					fingerprint:  fingerprintQuery(query),
-					queryText:    query,
+					fingerprint:  fp,
+					queryText:    p.storableQuery(query, fp),
 					clientStart:  queryStart,
 					backendSent:  time.Now(),
 					llmLatencyMs: llmLatency,
@@ -2183,7 +2185,8 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 			if query != "" {
 				// Block write queries in shunt mode
 				if isWriteQuery(query) {
-					slog.Warn("blocking write query in shunt mode", "query", query)
+					slog.Warn("blocking write query in shunt mode", "fingerprint", fingerprintQuery(query))
+					slog.Debug("blocked query text", "query", query)
 					select {
 					case clientWrites <- createShuntBlockedError("write operations not allowed"):
 					case <-done:
@@ -2199,7 +2202,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 
 				// Block transactions in shunt mode
 				if isTransactionQuery(query) {
-					slog.Warn("blocking transaction in shunt mode", "query", query)
+					slog.Warn("blocking transaction in shunt mode", "fingerprint", fingerprintQuery(query))
 					select {
 					case clientWrites <- createShuntBlockedError("transactions not allowed"):
 					case <-done:
@@ -2218,7 +2221,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 
 				if shunted {
 					// Route to shunt node
-					slog.Info("routing query to shunt node", "query", query, "reason", reason)
+					slog.Info("routing query to shunt node", "fingerprint", fingerprintQuery(query), "reason", reason)
 					sc, ss, err := getShuntConn()
 					if err != nil {
 						slog.Error("failed to get shunt connection, blocking query", "error", err)
@@ -2262,7 +2265,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				// Approved query - route to fast node
 				if !approved {
 					// This shouldn't happen in shunt mode (rejected = shunted), but handle it
-					slog.Warn("query rejected but not shunted, blocking", "query", query, "reason", reason)
+					slog.Warn("query rejected but not shunted, blocking", "fingerprint", fingerprintQuery(query), "reason", reason)
 					select {
 					case clientWrites <- createErrorResponse(reason, "", ""):
 					case <-done:
@@ -2437,14 +2440,20 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 		return true, false, "system query"
 	}
 
+	// Query filter applies in shunt mode too: matching queries go to the fast node unanalysed.
+	if p.queryFilter != nil && p.queryFilter.ShouldFilter(query) {
+		return true, false, "matched filter pattern"
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
 	defer cancel()
 
 	fingerprint := fingerprintQuery(query)
+	cacheKey := approvalCacheKey(database, fingerprint)
 
 	// Check cache first
 	if p.cache != nil {
-		cached, err := p.cache.Get(ctx, fingerprint)
+		cached, err := p.cache.Get(ctx, cacheKey)
 		if err != nil {
 			slog.Error("cache error", "error", err)
 		} else if cached != nil {
@@ -2466,12 +2475,10 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 		slog.Debug("cache miss (shunt)", "fingerprint", fingerprint[:8])
 	}
 
-	// Analyze with agent (pass database for per-database metadata)
-	queryPreview := query
-	if len(query) > 80 {
-		queryPreview = query[:80] + "..."
-	}
-	slog.Info("analyzing query for database (shunt mode)", "database", database, "query_preview", queryPreview)
+	// Analyze with agent (pass database for per-database metadata).
+	// Query text can carry customer data in literals: it is logged only at debug.
+	slog.Info("analyzing query for database (shunt mode)", "database", database, "fingerprint", fingerprint)
+	slog.Debug("analyzing query text", "query_preview", truncateForLog(query, 80))
 
 	// Track LLM analysis latency (for logging only; shunt mode doesn't use separate metrics table yet)
 	llmStart := time.Now()
@@ -2493,7 +2500,7 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 			shuntedFlag = true // In shunt mode, rejected = shunted
 		}
 		approval := &cache.ApprovedQuery{
-			Query:       query,
+			Query:       p.storableQuery(query, fingerprint),
 			Fingerprint: fingerprint,
 			Status:      status,
 			Reason:      decision.Reason,
@@ -2501,7 +2508,7 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 			DecidedAt:   time.Now(),
 			Shunted:     shuntedFlag,
 		}
-		if err := p.cache.Set(ctx, fingerprint, approval, approvalCacheTTL); err != nil {
+		if err := p.cache.Set(ctx, cacheKey, approval, approvalCacheTTL); err != nil {
 			slog.Error("cache set error", "error", err)
 		} else {
 			slog.Debug("cache set (shunt)", "fingerprint", fingerprint[:8], "status", status, "shunted", shuntedFlag)
@@ -2550,8 +2557,8 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 
 	// Check query filter - queries matching patterns bypass analysis
 	if p.queryFilter != nil && p.queryFilter.ShouldFilter(query) {
-		slog.Info("query matched filter, bypassing analysis",
-			"query_prefix", truncateForLog(query, 80))
+		slog.Info("query matched filter, bypassing analysis")
+		slog.Debug("filtered query text", "query_prefix", truncateForLog(query, 80))
 		return true, "matched filter pattern", "", "", nil
 	}
 
@@ -2559,12 +2566,15 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 	ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
 	defer cancel()
 
-	// Generate fingerprint for cache lookup
+	// Generate fingerprint for cache lookup. The cache key is scoped to the
+	// database: an approval decided against one database's tables and indexes
+	// says nothing about the same query text against another.
 	fingerprint := fingerprintQuery(query)
+	cacheKey := approvalCacheKey(database, fingerprint)
 
 	// Check cache first
 	if p.cache != nil {
-		cached, err := p.cache.Get(ctx, fingerprint)
+		cached, err := p.cache.Get(ctx, cacheKey)
 		if err != nil {
 			slog.Error("cache error", "error", err)
 		} else if cached != nil {
@@ -2584,12 +2594,10 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 		slog.Debug("cache miss", "fingerprint", fingerprint[:8])
 	}
 
-	// Analyze with agent (pass database for per-database metadata)
-	queryPreview := query
-	if len(query) > 80 {
-		queryPreview = query[:80] + "..."
-	}
-	slog.Info("analyzing query for database", "database", database, "query_preview", queryPreview)
+	// Analyze with agent (pass database for per-database metadata).
+	// Query text can carry customer data in literals: it is logged only at debug.
+	slog.Info("analyzing query for database", "database", database, "fingerprint", fingerprint)
+	slog.Debug("analyzing query text", "query_preview", truncateForLog(query, 80))
 
 	// Track LLM analysis latency
 	llmStart := time.Now()
@@ -2609,14 +2617,14 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 			status = cache.StatusRejected
 		}
 		approval := &cache.ApprovedQuery{
-			Query:       query,
+			Query:       p.storableQuery(query, fingerprint),
 			Fingerprint: fingerprint,
 			Status:      status,
 			Reason:      decision.Reason,
 			Details:     decision.Details,
 			DecidedAt:   time.Now(),
 		}
-		if err := p.cache.Set(ctx, fingerprint, approval, approvalCacheTTL); err != nil {
+		if err := p.cache.Set(ctx, cacheKey, approval, approvalCacheTTL); err != nil {
 			slog.Error("cache set error", "error", err)
 		} else {
 			slog.Debug("cache set", "fingerprint", fingerprint[:8], "status", status)
@@ -2677,6 +2685,24 @@ func (p *Proxy) prewarmMetadataCache(database string) {
 	}
 
 	slog.Debug("metadata prewarm completed", "database", database)
+}
+
+// approvalCacheKey scopes an approval to the database it was decided against.
+// The "v2" prefix keeps entries written by older versions (keyed by the bare
+// fingerprint, shared across databases) from being read.
+func approvalCacheKey(database, fingerprint string) string {
+	h := sha256.Sum256([]byte("v2\x00" + database + "\x00" + fingerprint))
+	return "v2:" + hex.EncodeToString(h[:16])
+}
+
+// storableQuery returns what may be persisted for a query (cache entries,
+// metrics): the full text only when STORE_RAW_QUERY is enabled, otherwise the
+// fingerprint, because literals can carry customer data.
+func (p *Proxy) storableQuery(query, fingerprint string) string {
+	if p.storeRawQuery {
+		return query
+	}
+	return fingerprint
 }
 
 // reportIssue logs a query analysis result to the configured reporter.
