@@ -450,13 +450,15 @@ func initAnalyzer(ctx context.Context, cfg *config.Config, db *sql.DB, valkeyCli
 				ValkeyClient: valkeyClient,
 				CacheTTL:     cfg.MetadataCacheTTL,
 				Config:       cfg,
+				MaxDatabases: cfg.MetadataMaxDatabases,
 			}
 			slog.Info("agent metadata pool enabled via Valkey (per-database caching)",
 				"ttl", cfg.MetadataCacheTTL,
 			)
 		} else {
 			poolOpts = &metadata.PoolOptions{
-				Config: cfg,
+				Config:       cfg,
+				MaxDatabases: cfg.MetadataMaxDatabases,
 			}
 			slog.Info("agent metadata pool using in-memory cache (per-database)")
 		}
