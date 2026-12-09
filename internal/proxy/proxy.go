@@ -66,6 +66,13 @@ const (
 
 	// authTimeout is the maximum time allowed for the authentication phase
 	authTimeout = 30 * time.Second
+
+	// defaultBackendDialTimeout bounds the TCP connect to a backend.
+	defaultBackendDialTimeout = 10 * time.Second
+
+	// defaultBackendStartupTimeout bounds a backend's TLS handshake, startup
+	// and authentication, up to its first ReadyForQuery.
+	defaultBackendStartupTimeout = 30 * time.Second
 )
 
 // Pre-compiled regexes for query fingerprinting
@@ -172,6 +179,10 @@ type Proxy struct {
 	allowMD5Auth                 bool
 	allowInsecureBackendPassword bool
 
+	// Backend connect and startup bounds (0 = default)
+	backendDialTimeout    time.Duration
+	backendStartupTimeout time.Duration
+
 	// Connection limiting
 	connMu      sync.Mutex
 	activeConns int
@@ -222,6 +233,8 @@ type Config struct {
 	StoreRawQuery                bool          // Store raw SQL in reporter/cache (default: fingerprint only)
 	AllowMD5Auth                 bool          // Allow MD5 password authentication (deprecated, default: false)
 	AllowInsecureBackendPassword bool          // Allow sending the backend/shunt password in cleartext without TLS
+	BackendDialTimeout           time.Duration // TCP connect timeout for backend/shunt (0 = 10s)
+	BackendStartupTimeout        time.Duration // Deadline for backend TLS, startup and auth (0 = 30s)
 }
 
 // New creates a new Proxy with the given configuration.
@@ -258,7 +271,23 @@ func New(cfg Config) *Proxy {
 		storeRawQuery:                cfg.StoreRawQuery,
 		allowMD5Auth:                 cfg.AllowMD5Auth,
 		allowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
+		backendDialTimeout:           cfg.BackendDialTimeout,
+		backendStartupTimeout:        cfg.BackendStartupTimeout,
 	}
+}
+
+func (p *Proxy) dialTimeout() time.Duration {
+	if p.backendDialTimeout <= 0 {
+		return defaultBackendDialTimeout
+	}
+	return p.backendDialTimeout
+}
+
+func (p *Proxy) startupTimeout() time.Duration {
+	if p.backendStartupTimeout <= 0 {
+		return defaultBackendStartupTimeout
+	}
+	return p.backendStartupTimeout
 }
 
 // ListenAndServe starts the proxy server and blocks until it's stopped.
@@ -493,13 +522,19 @@ func (c *prefixedConn) Read(b []byte) (int, error) {
 }
 
 // connectBackend establishes a connection to a backend PostgreSQL server with optional SSL/TLS.
+// The returned connection carries a deadline covering the TLS handshake and the
+// startup/authentication exchange that follows; the caller clears it once the
+// backend has sent ReadyForQuery.
 func (p *Proxy) connectBackend(addr, sslMode string, tlsConfig *tls.Config) (net.Conn, error) {
-	// Establish TCP connection with keepalives enabled
-	d := &net.Dialer{KeepAliveConfig: tcpKeepaliveCfg}
+	// Establish TCP connection with keepalives enabled. Without a timeout a
+	// blackholed backend pinned the client's slot for the OS connect timeout.
+	d := &net.Dialer{KeepAliveConfig: tcpKeepaliveCfg, Timeout: p.dialTimeout()}
+	deadline := time.Now().Add(p.startupTimeout())
 	conn, err := d.Dial("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to %s: %w", addr, err)
 	}
+	_ = conn.SetDeadline(deadline)
 
 	// If SSL is disabled, return plain connection
 	if sslMode == "disable" || sslMode == "" {
@@ -533,7 +568,12 @@ func (p *Proxy) connectBackend(addr, sslMode string, tlsConfig *tls.Config) (net
 		}
 		// For other modes, fall back to non-SSL
 		slog.Warn("backend does not support SSL, using plain connection", "addr", addr)
-		return d.Dial("tcp", addr)
+		plain, err := d.Dial("tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		_ = plain.SetDeadline(deadline)
+		return plain, nil
 	}
 
 	// Backend accepts SSL, upgrade connection
@@ -649,6 +689,16 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 			"roles", authSession.GetRoles(),
 		)
 	}
+	if p.authenticator == nil {
+		// Read the startup before dialling: a client that connects and stays
+		// silent must not hold a backend connection for the auth timeout.
+		var err error
+		lenBuf, startupBody, err = readClientStartup(clientConn)
+		if err != nil {
+			slog.Warn("reading client startup failed", "client", clientAddr, "error", err)
+			return
+		}
+	}
 
 	// Connect to primary (fast) backend with SSL support
 	serverConn, err := p.connectBackend(p.backendAddr, p.backendSSLMode, p.backendTLSConfig)
@@ -683,7 +733,7 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 		}
 		clientDatabase = db
 	} else {
-		db, err := p.proxyStartupPhase(clientConn, serverConn)
+		db, err := p.forwardStartupPhase(clientConn, serverConn, lenBuf, startupBody)
 		if err != nil {
 			slog.Error("startup phase failed", "client", clientAddr, "error", err)
 			return
@@ -725,23 +775,34 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 // Returns the client's requested database and any error.
 // TODO: Return username as well for better audit trail
 func (p *Proxy) proxyStartupPhase(clientConn, serverConn net.Conn) (string, error) {
+	lenBuf, startupBody, err := readClientStartup(clientConn)
+	if err != nil {
+		return "", err
+	}
+	return p.forwardStartupPhase(clientConn, serverConn, lenBuf, startupBody)
+}
+
+// readClientStartup reads and validates the client's startup message,
+// declining a (second) SSLRequest first. Nothing is sent to any backend, so a
+// client that never completes its startup costs no backend connection.
+func readClientStartup(clientConn net.Conn) (lenBuf, startupBody []byte, err error) {
 	// First, handle the startup message which has a different format (no type byte)
 	// Startup message: [int32 length][int32 protocol version][params...]
 
 	// Read startup message length
-	lenBuf := make([]byte, 4)
+	lenBuf = make([]byte, 4)
 	if _, err := io.ReadFull(clientConn, lenBuf); err != nil {
-		return "", err
+		return nil, nil, err
 	}
 	startupLen := binary.BigEndian.Uint32(lenBuf)
 	if startupLen < minStartupMessageLen || startupLen > maxStartupPacketLen {
-		return "", fmt.Errorf("invalid startup message size: %d", startupLen)
+		return nil, nil, fmt.Errorf("invalid startup message size: %d", startupLen)
 	}
 
 	// Read rest of startup message
-	startupBody := make([]byte, startupLen-4)
+	startupBody = make([]byte, startupLen-4)
 	if _, err := io.ReadFull(clientConn, startupBody); err != nil {
-		return "", err
+		return nil, nil, err
 	}
 
 	// Check if this is an SSL request (protocol version 80877103)
@@ -753,18 +814,28 @@ func (p *Proxy) proxyStartupPhase(clientConn, serverConn net.Conn) (string, erro
 
 		// Now read the real startup message
 		if _, err := io.ReadFull(clientConn, lenBuf); err != nil {
-			return "", err
+			return nil, nil, err
 		}
 		startupLen = binary.BigEndian.Uint32(lenBuf)
 		if startupLen < minStartupMessageLen || startupLen > maxStartupPacketLen {
-			return "", fmt.Errorf("invalid startup message size: %d", startupLen)
+			return nil, nil, fmt.Errorf("invalid startup message size: %d", startupLen)
 		}
 		startupBody = make([]byte, startupLen-4)
 		if _, err := io.ReadFull(clientConn, startupBody); err != nil {
-			return "", err
+			return nil, nil, err
 		}
 	}
 
+	if parseStartupParams(startupBody).ProtocolVersion == 0 {
+		return nil, nil, fmt.Errorf("failed to parse startup parameters: invalid or malformed message")
+	}
+	return lenBuf, startupBody, nil
+}
+
+// forwardStartupPhase sends a startup message already read by
+// readClientStartup to the backend and relays authentication until
+// ReadyForQuery. Returns the client's requested database.
+func (p *Proxy) forwardStartupPhase(clientConn, serverConn net.Conn, lenBuf, startupBody []byte) (string, error) {
 	// Parse startup params to extract database and username
 	params := parseStartupParams(startupBody)
 	if params.ProtocolVersion == 0 {
@@ -2139,6 +2210,8 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 			_ = conn.Close()
 			return nil, nil, fmt.Errorf("shunt node auth failed: %w", err)
 		}
+		// connectBackend's deadline covered the startup; queries run unbounded.
+		_ = conn.SetDeadline(time.Time{})
 
 		// The startup above can take a while; re-check under the same lock.
 		select {
