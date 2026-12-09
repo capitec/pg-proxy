@@ -131,65 +131,19 @@ func main() {
 	queryFilter := initQueryFilter(cfg)
 
 	// Create and start proxy
-	// Note: We only pass masker to Config if it's not nil to avoid the
-	// nil interface gotcha where a nil concrete type assigned to an interface
-	// results in a non-nil interface value.
-	backendUser, backendPassword, backendDatabase := parseCredentials(cfg.BackendURL)
-	backendSSLMode := mustParseSSLMode(cfg.BackendURL, "PG_BACKEND_URL")
-	shuntUser, shuntPassword, shuntDatabase := parseCredentials(cfg.ShuntNodeURL)
-	shuntSSLMode := mustParseSSLMode(cfg.ShuntNodeURL, "SHUNT_NODE_URL")
-	backendTLSConfig, shuntTLSConfig := initBackendTLS(cfg, backendSSLMode, shuntSSLMode)
-
-	proxyCfg := proxy.Config{
-		ListenAddr:                   cfg.ListenAddr,
-		BackendAddr:                  parseBackendAddr(cfg.BackendURL),
-		BackendSSLMode:               backendSSLMode,
-		BackendUser:                  backendUser,
-		BackendPassword:              backendPassword,
-		BackendDatabase:              backendDatabase,
-		ShuntAddr:                    parseBackendAddr(cfg.ShuntNodeURL),
-		ShuntSSLMode:                 shuntSSLMode,
-		ShuntUser:                    shuntUser,
-		ShuntPassword:                shuntPassword,
-		ShuntDatabase:                shuntDatabase,
-		Mode:                         cfg.Mode,
-		Analyzer:                     analyzer,
-		Cache:                        approvalCache,
-		Reporter:                     rep,
-		MetricsReporter:              metricsRep,
-		TLSConfig:                    tlsConfig,
-		BackendTLSConfig:             backendTLSConfig,
-		ShuntTLSConfig:               shuntTLSConfig,
-		RequireClientTLS:             cfg.RequireClientTLS,
-		MaxConnsPerIPPerMin:          cfg.MaxConnsPerIPPerMin,
-		MaxMessageSize:               uint32(cfg.MaxMessageSizeMB) * 1024 * 1024,
-		StoreRawQuery:                cfg.StoreRawQuery,
-		AllowMD5Auth:                 cfg.AllowMD5Auth,
-		AllowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
-		BackendDialTimeout:           cfg.BackendDialTimeout,
-		BackendStartupTimeout:        cfg.BackendStartupTimeout,
-		ProxyProtocolTrustedCIDRs:    cfg.ProxyProtocolTrustedCIDRs,
-		AnalysisFailClosed:           cfg.AnalysisFailureMode == config.AnalysisFailClosed,
-	}
+	proxyCfg := buildProxyConfig(cfg, proxyComponents{
+		analyzer:      analyzer,
+		approvalCache: approvalCache,
+		reporter:      rep,
+		metrics:       metricsRep,
+		masker:        masker,
+		authenticator: authenticator,
+		tlsConfig:     tlsConfig,
+		queryFilter:   queryFilter,
+	})
+	backendSSLMode, shuntSSLMode := proxyCfg.BackendSSLMode, proxyCfg.ShuntSSLMode
 	if len(cfg.ProxyProtocolTrustedCIDRs) > 0 {
 		slog.Info("PROXY protocol enabled for trusted peers", "cidrs", cfg.ProxyProtocolTrustedCIDRs)
-	}
-	if masker != nil {
-		proxyCfg.Masker = masker
-	}
-	if authenticator != nil {
-		proxyCfg.Authenticator = authenticator
-		proxyCfg.AllowedDatabases = cfg.OIDCAllowedDatabases
-		proxyCfg.Session = proxy.SessionPolicy{
-			AllowJWTWithoutTLS: cfg.AllowJWTWithoutTLS,
-			MaxSessionLifetime: cfg.MaxSessionLifetime,
-			RoleClaim:          cfg.OIDCRoleClaim,
-			RoleMap:            cfg.OIDCRoleMap,
-			AllowedPGRoles:     cfg.OIDCAllowedPGRoles,
-		}
-	}
-	if queryFilter != nil {
-		proxyCfg.QueryFilter = queryFilter
 	}
 	p := proxy.New(proxyCfg)
 
@@ -212,37 +166,7 @@ func main() {
 	}
 	slog.Info("starting proxy server", logAttrs...)
 
-	// Warn on disabled security features so operators notice misconfigurations.
-	if !cfg.AuthEnabled {
-		slog.Warn("SECURITY: JWT/OIDC authentication is disabled — all clients are trusted")
-	}
-	if cfg.AuthEnabled && len(cfg.OIDCAllowedDatabases) == 0 {
-		slog.Warn("SECURITY: OIDC_ALLOWED_DATABASES not set — JWT users can access any database the service account can reach")
-	}
-	if cfg.AuthEnabled && cfg.AllowJWTWithoutTLS {
-		slog.Warn("SECURITY: ALLOW_JWT_WITHOUT_TLS=true — clients may send their JWT over an unencrypted connection")
-	}
-	if cfg.AuthEnabled && cfg.OIDCAllowHTTPDiscovery {
-		slog.Warn("SECURITY: OIDC_ALLOW_HTTP_DISCOVERY=true — the OIDC discovery document may be fetched over plain http")
-	}
-	if cfg.AuthEnabled && cfg.OIDCRoleClaim == "" {
-		slog.Info("JWT users share the backend service role; server activity views and backend signal functions are refused (set OIDC_ROLE_CLAIM for per-user roles)")
-	}
-	if cfg.AnalysisEnabled && cfg.AnalysisFailureMode == config.AnalysisFailClosed {
-		slog.Warn("ANALYSIS_FAILURE_MODE=closed — queries are refused whenever LLM analysis fails or times out")
-	}
-	if !cfg.TLSEnabled {
-		slog.Warn("SECURITY: client TLS is disabled — connections are unencrypted")
-	}
-	if !cfg.MaskingEnabled {
-		slog.Warn("SECURITY: data masking is disabled — sensitive columns are exposed")
-	}
-	if backendSSLMode == "disable" {
-		slog.Warn("SECURITY: backend sslmode=disable — backend connection is unencrypted")
-	}
-	if backendSSLMode == "require" {
-		slog.Warn("SECURITY: backend sslmode=require — backend certificate is NOT verified")
-	}
+	logSecurityWarnings(cfg, backendSSLMode)
 
 	// Start HTTP health check server
 	healthServer := startHealthCheckServer(cfg, db)
@@ -274,6 +198,117 @@ func main() {
 			slog.Error("proxy server error", "error", err)
 			os.Exit(1)
 		}
+	}
+}
+
+// proxyComponents are the initialised parts main hands to the proxy.
+type proxyComponents struct {
+	analyzer      agent.Agent
+	approvalCache cache.ApprovalCache
+	reporter      reporter.Reporter
+	metrics       reporter.MetricsReporter
+	masker        *masking.Service
+	authenticator proxy.Authenticator
+	tlsConfig     *tls.Config
+	queryFilter   *proxy.QueryFilter
+}
+
+// buildProxyConfig turns the loaded configuration and initialised components
+// into the proxy's Config. It exits on an invalid sslmode or backend TLS
+// setting, as main did inline.
+func buildProxyConfig(cfg *config.Config, c proxyComponents) proxy.Config {
+	// Note: We only pass masker to Config if it's not nil to avoid the
+	// nil interface gotcha where a nil concrete type assigned to an interface
+	// results in a non-nil interface value.
+	backendUser, backendPassword, backendDatabase := parseCredentials(cfg.BackendURL)
+	backendSSLMode := mustParseSSLMode(cfg.BackendURL, "PG_BACKEND_URL")
+	shuntUser, shuntPassword, shuntDatabase := parseCredentials(cfg.ShuntNodeURL)
+	shuntSSLMode := mustParseSSLMode(cfg.ShuntNodeURL, "SHUNT_NODE_URL")
+	backendTLSConfig, shuntTLSConfig := initBackendTLS(cfg, backendSSLMode, shuntSSLMode)
+
+	proxyCfg := proxy.Config{
+		ListenAddr:                   cfg.ListenAddr,
+		BackendAddr:                  parseBackendAddr(cfg.BackendURL),
+		BackendSSLMode:               backendSSLMode,
+		BackendUser:                  backendUser,
+		BackendPassword:              backendPassword,
+		BackendDatabase:              backendDatabase,
+		ShuntAddr:                    parseBackendAddr(cfg.ShuntNodeURL),
+		ShuntSSLMode:                 shuntSSLMode,
+		ShuntUser:                    shuntUser,
+		ShuntPassword:                shuntPassword,
+		ShuntDatabase:                shuntDatabase,
+		Mode:                         cfg.Mode,
+		Analyzer:                     c.analyzer,
+		Cache:                        c.approvalCache,
+		Reporter:                     c.reporter,
+		MetricsReporter:              c.metrics,
+		TLSConfig:                    c.tlsConfig,
+		BackendTLSConfig:             backendTLSConfig,
+		ShuntTLSConfig:               shuntTLSConfig,
+		RequireClientTLS:             cfg.RequireClientTLS,
+		MaxConnsPerIPPerMin:          cfg.MaxConnsPerIPPerMin,
+		MaxMessageSize:               uint32(cfg.MaxMessageSizeMB) * 1024 * 1024,
+		StoreRawQuery:                cfg.StoreRawQuery,
+		AllowMD5Auth:                 cfg.AllowMD5Auth,
+		AllowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
+		BackendDialTimeout:           cfg.BackendDialTimeout,
+		BackendStartupTimeout:        cfg.BackendStartupTimeout,
+		ProxyProtocolTrustedCIDRs:    cfg.ProxyProtocolTrustedCIDRs,
+		AnalysisFailClosed:           cfg.AnalysisFailureMode == config.AnalysisFailClosed,
+	}
+	if c.masker != nil {
+		proxyCfg.Masker = c.masker
+	}
+	if c.authenticator != nil {
+		proxyCfg.Authenticator = c.authenticator
+		proxyCfg.AllowedDatabases = cfg.OIDCAllowedDatabases
+		proxyCfg.Session = proxy.SessionPolicy{
+			AllowJWTWithoutTLS: cfg.AllowJWTWithoutTLS,
+			MaxSessionLifetime: cfg.MaxSessionLifetime,
+			RoleClaim:          cfg.OIDCRoleClaim,
+			RoleMap:            cfg.OIDCRoleMap,
+			AllowedPGRoles:     cfg.OIDCAllowedPGRoles,
+		}
+	}
+	if c.queryFilter != nil {
+		proxyCfg.QueryFilter = c.queryFilter
+	}
+	return proxyCfg
+}
+
+// logSecurityWarnings logs the startup warnings for disabled or weakened
+// security settings, so operators notice misconfigurations.
+func logSecurityWarnings(cfg *config.Config, backendSSLMode string) {
+	if !cfg.AuthEnabled {
+		slog.Warn("SECURITY: JWT/OIDC authentication is disabled — all clients are trusted")
+	}
+	if cfg.AuthEnabled && len(cfg.OIDCAllowedDatabases) == 0 {
+		slog.Warn("SECURITY: OIDC_ALLOWED_DATABASES not set — JWT users can access any database the service account can reach")
+	}
+	if cfg.AuthEnabled && cfg.AllowJWTWithoutTLS {
+		slog.Warn("SECURITY: ALLOW_JWT_WITHOUT_TLS=true — clients may send their JWT over an unencrypted connection")
+	}
+	if cfg.AuthEnabled && cfg.OIDCAllowHTTPDiscovery {
+		slog.Warn("SECURITY: OIDC_ALLOW_HTTP_DISCOVERY=true — the OIDC discovery document may be fetched over plain http")
+	}
+	if cfg.AuthEnabled && cfg.OIDCRoleClaim == "" {
+		slog.Info("JWT users share the backend service role; server activity views and backend signal functions are refused (set OIDC_ROLE_CLAIM for per-user roles)")
+	}
+	if cfg.AnalysisEnabled && cfg.AnalysisFailureMode == config.AnalysisFailClosed {
+		slog.Warn("ANALYSIS_FAILURE_MODE=closed — queries are refused whenever LLM analysis fails or times out")
+	}
+	if !cfg.TLSEnabled {
+		slog.Warn("SECURITY: client TLS is disabled — connections are unencrypted")
+	}
+	if !cfg.MaskingEnabled {
+		slog.Warn("SECURITY: data masking is disabled — sensitive columns are exposed")
+	}
+	if backendSSLMode == "disable" {
+		slog.Warn("SECURITY: backend sslmode=disable — backend connection is unencrypted")
+	}
+	if backendSSLMode == "require" {
+		slog.Warn("SECURITY: backend sslmode=require — backend certificate is NOT verified")
 	}
 }
 
