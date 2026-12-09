@@ -1795,6 +1795,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer recoverSession("client writer", closeDone)
 		runClientWriter(clientConn, clientWrites, done, closeDone)
 	}()
 
@@ -1807,6 +1808,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer recoverSession("server reader", closeDone)
 		for {
 			msg, err := server.Receive()
 			if err != nil {
@@ -1833,6 +1835,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 					// Report metrics asynchronously
 					if p.metricsReporter != nil {
 						go func(qe *queryExecution, backend, total int) {
+							defer recoverSession("metrics report", nil)
 							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 							defer cancel()
 
@@ -1884,6 +1887,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer recoverSession("client reader", closeDone)
 		// After a refused Parse, the client's following Bind/Describe/Execute
 		// belong to the refused statement. They are discarded until Sync, as
 		// Postgres itself does after an error; forwarding them would run a
@@ -1974,6 +1978,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				// Report blocked query metrics
 				if p.metricsReporter != nil && query != "" {
 					go func(q string, llm *int, start time.Time) {
+						defer recoverSession("blocked metrics report", nil)
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 						defer cancel()
 
@@ -2088,6 +2093,21 @@ func runClientWriter(clientConn net.Conn, clientWrites <-chan []byte, done <-cha
 				}
 			}
 		}
+	}
+}
+
+// recoverSession is deferred at the top of every per-session goroutine. A
+// panic there would otherwise kill the whole process and every other
+// session with it; instead it is logged with its stack and, when closeDone is
+// given, only this session is ended.
+func recoverSession(goroutine string, closeDone func(string)) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	slog.Error("panic in session goroutine", "goroutine", goroutine, "panic", r, "stack", string(debug.Stack()))
+	if closeDone != nil {
+		closeDone("internal error: panic in " + goroutine)
 	}
 }
 
@@ -2229,6 +2249,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer recoverSession("shunt reader", closeDone)
 			for {
 				msg, err := reader.Receive()
 				if err != nil {
@@ -2275,6 +2296,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer recoverSession("client writer", closeDone)
 		runClientWriter(clientConn, clientWrites, done, closeDone)
 	}()
 
@@ -2286,6 +2308,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer recoverSession("fast server reader", closeDone)
 		for {
 			msg, err := fastServer.Receive()
 			if err != nil {
@@ -2317,6 +2340,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer recoverSession("client reader", closeDone)
 		// See proxyQueryPhase: after a refused Parse, discard until Sync.
 		skipUntilSync := false
 		refuse := func(msg pgproto3.FrontendMessage, errResp []byte) bool {
