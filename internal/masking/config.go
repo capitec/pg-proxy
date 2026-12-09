@@ -3,6 +3,7 @@ package masking
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
 
@@ -136,6 +137,21 @@ func (c *MaskingConfig) validate() error {
 			if col.Sensitive && col.MaskType == "" {
 				return fmt.Errorf("column %s.%s is marked sensitive but has no mask_type", key, col.Name)
 			}
+
+			// An out-of-range reveal parameter is clamped when the mask is
+			// generated. It is not rejected here: a config error disables
+			// masking entirely, which is worse than a clamped mask.
+			if problem := invalidRevealParam(col.MaskType, col.Params); problem != "" {
+				slog.Warn("masking param out of range, it will be clamped",
+					"table", key, "column", col.Name, "mask_type", col.MaskType, "problem", problem)
+			}
+		}
+	}
+
+	for _, p := range c.InferencePatterns {
+		if problem := invalidRevealParam(p.LikelyMask, p.Params); problem != "" {
+			slog.Warn("masking inference pattern param out of range, it will be clamped",
+				"pattern", p.Pattern, "mask_type", p.LikelyMask, "problem", problem)
 		}
 	}
 
