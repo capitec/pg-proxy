@@ -15,6 +15,7 @@ import (
 
 type testPKI struct {
 	pool       *x509.CertPool
+	caDER      []byte
 	serverCert tls.Certificate
 }
 
@@ -63,6 +64,7 @@ func newTestPKI(t *testing.T) testPKI {
 	pool.AddCert(caCert)
 	return testPKI{
 		pool:       pool,
+		caDER:      caDER,
 		serverCert: tls.Certificate{Certificate: [][]byte{srvDER}, PrivateKey: srvKey},
 	}
 }
