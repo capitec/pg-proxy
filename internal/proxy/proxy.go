@@ -2698,7 +2698,7 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 	defer cancel()
 
 	fingerprint := fingerprintQuery(query)
-	cacheKey := approvalCacheKey(database, fingerprint)
+	cacheKey := approvalCacheKey(database, query)
 
 	// Check cache first
 	if p.cache != nil {
@@ -2819,7 +2819,7 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 	// database: an approval decided against one database's tables and indexes
 	// says nothing about the same query text against another.
 	fingerprint := fingerprintQuery(query)
-	cacheKey := approvalCacheKey(database, fingerprint)
+	cacheKey := approvalCacheKey(database, query)
 
 	// Check cache first
 	if p.cache != nil {
@@ -2934,14 +2934,6 @@ func (p *Proxy) prewarmMetadataCache(database string) {
 	}
 
 	slog.Debug("metadata prewarm completed", "database", database)
-}
-
-// approvalCacheKey scopes an approval to the database it was decided against.
-// The "v2" prefix keeps entries written by older versions (keyed by the bare
-// fingerprint, shared across databases) from being read.
-func approvalCacheKey(database, fingerprint string) string {
-	h := sha256.Sum256([]byte("v2\x00" + database + "\x00" + fingerprint))
-	return "v2:" + hex.EncodeToString(h[:16])
 }
 
 // storableQuery returns what may be persisted for a query (cache entries,
