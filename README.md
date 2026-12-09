@@ -79,6 +79,9 @@ Key configuration options:
 | `PG_AWS_REGION` | AWS region for RDS IAM tokens | - |
 | `VALKEY_IAM_AUTH` | Enable ElastiCache/Valkey IAM authentication | `false` |
 | `VALKEY_URL` | Valkey/Redis URL for query cache | - |
+| `VALKEY_KEY_PREFIX` | Prefix of every Valkey key. Changing it empties the cache once (see [Valkey cache](#valkey-cache)) | `pgproxy:<backend host>:<port>:` |
+| `VALKEY_HMAC_KEY` / `VALKEY_HMAC_KEY_FILE` | Key (at least 32 bytes) used to sign and verify every cached value | - (values trusted, startup warning) |
+| `VALKEY_MAX_VALUE_BYTES` | Largest Valkey value read; larger values are a cache miss | `67108864` (64 MiB) |
 | `METADATA_CACHE_TTL` | TTL for schema metadata cache | `1h` |
 | `PORTKEY_BASE_URL` | Portkey LLM gateway URL | - |
 | `PORTKEY_API_KEY` | Portkey API key | - |
@@ -91,6 +94,30 @@ Key configuration options:
 | `STORE_RAW_QUERY` | Store raw SQL text in the reporter (default: fingerprint only) | `false` |
 | `VALKEY_TLS_SKIP_VERIFY` | Disable Valkey TLS certificate verification (dev only) | `false` |
 | `OIDC_ALLOWED_DATABASES` | Comma-separated list of databases JWT users may access (empty = allow all — not recommended) | - |
+
+### Valkey cache
+
+Query approvals, agent and Redshift metadata, masking metadata and masking
+inferences are cached in Valkey when `VALKEY_URL` is set. A Valkey problem never
+becomes a client error: when Valkey is unreachable, or a value is missing,
+too large or fails verification, the proxy uses its in-memory caches or loads
+the data live.
+
+- **Namespace.** Every key starts with `VALKEY_KEY_PREFIX`. By default it is
+  `pgproxy:` followed by the backend host and port from `PG_BACKEND_URL`
+  (for example `pgproxy:db.prod.internal:5432:`), so environments that share a
+  cluster and have databases with the same name never share entries.
+  **Changing the prefix empties the cache once**: entries under the old prefix
+  are no longer read and expire with their TTLs. Upgrading from a release that
+  used the fixed prefix `pgproxy:` has the same one-time effect.
+- **Integrity.** With `VALKEY_HMAC_KEY` (or `VALKEY_HMAC_KEY_FILE`), every value
+  is written with an HMAC-SHA256 tag over its key and contents and verified on
+  read. An unsigned, tampered or moved value is a cache miss, logged at Warn at
+  most once a minute. Without a key the proxy logs a startup warning that cache
+  contents are trusted. Adding, changing or removing the key also empties the
+  cache once. Proxies that share a prefix must share the key.
+- **Size.** Values larger than `VALKEY_MAX_VALUE_BYTES` (default 64 MiB) are a
+  cache miss and are never transferred in full.
 
 ### 3. Build and run
 
