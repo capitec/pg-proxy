@@ -36,6 +36,11 @@ type RewriteResult struct {
 	// True if all tables were known and fully masked
 	FullyMasked bool
 
+	// UnverifiedReasons lists stable reason codes for parts of the query the
+	// rewriter could not prove safe (set by ASTRewriter only). When non-empty,
+	// FullyMasked is false and the query must go through the unverified path.
+	UnverifiedReasons []string
+
 	// Error during rewriting (nil = success)
 	Error error
 }
