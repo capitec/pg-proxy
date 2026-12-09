@@ -68,7 +68,7 @@ The test framework uses feature flags to configure each proxy instance:
 |------|--------------------------|
 | `useRealBedrock` | `ANALYSIS_ENABLED=true` |
 | `useReporter` | `REPORTER_TYPE=postgres`, `REPORTER_DB_URL=...` |
-| `useCaching` | `VALKEY_URL=redis://localhost:6379` |
+| `useCaching` | `VALKEY_URL=redis://:pgproxy-dev@localhost:6379` (or `TEST_VALKEY_URL`) |
 
 ### Proxy Mode Setup Functions
 

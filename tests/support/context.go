@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,9 +26,9 @@ type TestContext struct {
 	proxyStderr *strings.Builder
 
 	// Feature flags for test configuration
-	useLiveLLM bool // Whether to use the live LLM (Portkey) instead of mock
-	useReporter    bool // Whether to enable postgres reporter
-	useCaching     bool // Whether to enable Valkey caching
+	useLiveLLM  bool // Whether to use the live LLM (Portkey) instead of mock
+	useReporter bool // Whether to enable postgres reporter
+	useCaching  bool // Whether to enable Valkey caching
 
 	// Database connections
 	fastDB     *sql.DB
@@ -62,8 +63,8 @@ func NewTestContext() *TestContext {
 		proxyStdout:    &strings.Builder{},
 		proxyStderr:    &strings.Builder{},
 		queryDecisions: make(map[string]*QueryDecision),
-		useLiveLLM: false,
-		valkeyConn:     "redis://localhost:6379",
+		useLiveLLM:     false,
+		valkeyConn:     testValkeyURL(),
 	}
 }
 
@@ -486,8 +487,16 @@ func (tc *TestContext) CleanupReporterDB() error {
 
 // FlushValkeyCache clears the Valkey cache
 func (tc *TestContext) FlushValkeyCache() error {
-	// Use redis-cli to flush the cache via docker exec
-	cmd := exec.Command("docker", "exec", "valkey", "redis-cli", "FLUSHALL")
+	// Use redis-cli to flush the cache via docker exec. The password goes in
+	// REDISCLI_AUTH rather than -a, which would put it in the process list.
+	args := []string{"exec"}
+	if u, err := url.Parse(tc.valkeyConn); err == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok {
+			args = append(args, "-e", "REDISCLI_AUTH="+pw)
+		}
+	}
+	args = append(args, "valkey", "redis-cli", "FLUSHALL")
+	cmd := exec.Command("docker", args...)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	return cmd.Run()
@@ -609,4 +618,20 @@ func (tc *TestContext) VerifyConfigMarksAsView(configPath, name string, expectVi
 	}
 
 	return fmt.Errorf("could not find %q in config file", name)
+}
+
+// defaultTestValkeyURL matches docker-compose.yml's Valkey, whose password
+// defaults to pgproxy-dev (VALKEY_PASSWORD).
+const defaultTestValkeyURL = "redis://:pgproxy-dev@localhost:6379"
+
+// testValkeyURL is the Valkey the BDD tests use: TEST_VALKEY_URL when set
+// (CI runs Valkey without a password), otherwise the docker-compose one.
+func testValkeyURL() string {
+	if v := os.Getenv("TEST_VALKEY_URL"); v != "" {
+		return v
+	}
+	if pw := os.Getenv("VALKEY_PASSWORD"); pw != "" {
+		return (&url.URL{Scheme: "redis", User: url.UserPassword("", pw), Host: "localhost:6379"}).String()
+	}
+	return defaultTestValkeyURL
 }

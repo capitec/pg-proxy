@@ -40,7 +40,11 @@ This starts:
 - PostgreSQL "fast" node on port 5433 (primary database)
 - PostgreSQL "shunt" node on port 5434 (for rejected queries in shunt mode)
 - PostgreSQL "reporter" node on port 5435 (stores `query_issues` + `query_metrics`)
-- Valkey on port 6379 (query decision cache)
+- Valkey on port 6379 (query decision cache), password `VALKEY_PASSWORD`
+  (default `pgproxy-dev`; connect with `redis://:pgproxy-dev@localhost:6379`)
+
+All ports are bound to 127.0.0.1. The BDD tests use the same password, or
+`TEST_VALKEY_URL` when set.
 
 ### 2. Configure environment
 
@@ -125,6 +129,20 @@ the data live.
   cache once. Proxies that share a prefix must share the key.
 - **Size.** Values larger than `VALKEY_MAX_VALUE_BYTES` (default 64 MiB) are a
   cache miss and are never transferred in full.
+
+### Container image
+
+The `Dockerfile` builds a distroless image (`gcr.io/distroless/cc-debian12`)
+from base images pinned by digest. It has no shell, package manager or curl.
+
+- The binary is `/app/pgproxy`, owned by root and read-only; the proxy runs as
+  uid/gid 1001 with `/app` as working directory and `HOME`, so relative paths
+  such as `masking_config.yaml` and mounted `~/.aws` files still resolve there.
+- `/app` is not writable. `CONFIG_GENERATOR_MODE` writes `MASKING_CONFIG_PATH`,
+  so point it at a mounted writable path when generating in a container.
+- `pgproxy healthcheck` exits 0 when `GET /ready` on `HEALTH_CHECK_ADDR`
+  succeeds. The image's `HEALTHCHECK` and docker-compose use it; Kubernetes
+  probes can keep calling `/health` and `/ready` over HTTP.
 
 ### 3. Build and run
 

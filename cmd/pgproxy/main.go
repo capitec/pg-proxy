@@ -32,6 +32,10 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		os.Exit(runHealthcheck())
+	}
+
 	envFile, err := loadEnvFile()
 	if err != nil {
 		slog.Error("failed to load environment file", "error", err)
