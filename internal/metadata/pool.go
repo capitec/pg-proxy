@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"pgproxy/internal/cache/vstore"
 	"pgproxy/internal/config"
 	"pgproxy/internal/pgauth"
 
@@ -18,20 +19,23 @@ import (
 // CachePool manages metadata caches for multiple databases
 // Each database gets its own cache and database connection
 type CachePool struct {
-	mu              sync.RWMutex
-	caches          map[string]*Cache  // key: database name
-	connections     map[string]*sql.DB // key: database name -> dedicated connection
-	baseConnString  string             // Base connection string (will replace database part)
-	valkeyClient    redis.UniversalClient
-	cacheTTL        time.Duration
-	cfg             *config.Config // Optional configuration for IAM auth and other settings (can be nil)
+	mu             sync.RWMutex
+	caches         map[string]*Cache  // key: database name
+	connections    map[string]*sql.DB // key: database name -> dedicated connection
+	baseConnString string             // Base connection string (will replace database part)
+	valkeyClient   redis.UniversalClient
+	valkeyStore    *vstore.Store
+	cacheTTL       time.Duration
+	cfg            *config.Config // Optional configuration for IAM auth and other settings (can be nil)
 }
 
 // PoolOptions holds configuration for the cache pool
 type PoolOptions struct {
 	ValkeyClient redis.UniversalClient // Optional Valkey client for persistence
-	CacheTTL     time.Duration         // TTL for cached data (default: 1 hour)
-	Config       *config.Config        // Configuration for IAM auth and other settings
+	// ValkeyStore, when set, replaces ValkeyClient (see CacheOptions).
+	ValkeyStore *vstore.Store
+	CacheTTL    time.Duration  // TTL for cached data (default: 1 hour)
+	Config      *config.Config // Configuration for IAM auth and other settings
 }
 
 // NewCachePool creates a new metadata cache pool
@@ -45,7 +49,7 @@ func NewCachePool(baseConnString string, opts *PoolOptions) *CachePool {
 	}
 
 	if opts != nil {
-		pool.valkeyClient = opts.ValkeyClient
+		pool.valkeyClient, pool.valkeyStore = valkeyStoreFor(opts.ValkeyClient, opts.ValkeyStore)
 		// Always use opts.CacheTTL (including 0 to disable caching)
 		pool.cacheTTL = opts.CacheTTL
 		pool.cfg = opts.Config
@@ -118,7 +122,7 @@ func (p *CachePool) GetCacheForDatabase(ctx context.Context, dbName string) (*Ca
 			"valkey_client_nil", p.valkeyClient == nil,
 		)
 		opts = &CacheOptions{
-			ValkeyClient: p.valkeyClient,
+			ValkeyStore:  p.valkeyStore,
 			DatabaseName: dbName,
 			CacheTTL:     p.cacheTTL,
 		}
@@ -131,7 +135,7 @@ func (p *CachePool) GetCacheForDatabase(ctx context.Context, dbName string) (*Ca
 	// Create and load cache
 	slog.Debug("calling NewCacheWithOptions",
 		"database", dbName,
-		"has_valkey", opts != nil && opts.ValkeyClient != nil,
+		"has_valkey", opts != nil && opts.ValkeyStore != nil,
 	)
 	cache, err := NewCacheWithOptions(ctx, dbConn, opts)
 	if err != nil {

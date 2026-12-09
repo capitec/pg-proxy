@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"pgproxy/internal/cache/vstore"
+
 	"github.com/redis/go-redis/v9"
 )
 
@@ -30,22 +32,29 @@ type MetadataCache interface {
 // ValkeyMetadataCache implements MetadataCache using Valkey/Redis
 type ValkeyMetadataCache struct {
 	client    redis.UniversalClient
+	store     *vstore.Store
 	keyPrefix string
 }
 
-// NewValkeyMetadataCache creates a new Valkey-backed metadata cache
+// NewValkeyMetadataCache creates a new Valkey-backed metadata cache with
+// unsigned values and the default read size cap. Production code uses
+// NewValkeyMetadataCacheWithStore.
 func NewValkeyMetadataCache(client redis.UniversalClient, keyPrefix string) *ValkeyMetadataCache {
-	if keyPrefix == "" {
-		keyPrefix = "pgproxy:"
-	}
+	return NewValkeyMetadataCacheWithStore(vstore.New(client, vstore.Options{Prefix: keyPrefix}))
+}
+
+// NewValkeyMetadataCacheWithStore creates a Valkey-backed metadata cache
+// that shares store's key prefix, value signing and size cap.
+func NewValkeyMetadataCacheWithStore(store *vstore.Store) *ValkeyMetadataCache {
 	return &ValkeyMetadataCache{
-		client:    client,
-		keyPrefix: keyPrefix,
+		client:    store.Client(),
+		store:     store,
+		keyPrefix: store.Prefix(),
 	}
 }
 
 // tableKey generates a cache key for table column metadata
-// Format: pgproxy:metadata:{dbname}:{schema}.{table}
+// Format: {VALKEY_KEY_PREFIX}metadata:{dbname}:{schema}.{table}
 func (vc *ValkeyMetadataCache) tableKey(dbName, schema, table string) string {
 	return fmt.Sprintf("%smetadata:%s:%s.%s", vc.keyPrefix, dbName, schema, table)
 }
@@ -53,18 +62,20 @@ func (vc *ValkeyMetadataCache) tableKey(dbName, schema, table string) string {
 // GetTableColumns retrieves cached column metadata for a table
 func (vc *ValkeyMetadataCache) GetTableColumns(ctx context.Context, dbName, schema, table string) (map[string]string, error) {
 	key := vc.tableKey(dbName, schema, table)
-	data, err := vc.client.Get(ctx, key).Bytes()
-	if err == redis.Nil {
-		// Cache miss
-		return nil, nil
-	}
+	data, found, err := vc.store.Get(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("valkey get failed: %w", err)
+	}
+	if !found {
+		// Cache miss, or a value that is over the size cap or fails
+		// verification (logged by the store).
+		return nil, nil
 	}
 
 	var columns map[string]string
 	if err := json.Unmarshal(data, &columns); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal columns: %w", err)
+		slog.Warn("cached table metadata is not valid JSON; treating as a cache miss", "key", key, "error", err)
+		return nil, nil
 	}
 
 	slog.Debug("metadata cache hit",
@@ -84,7 +95,7 @@ func (vc *ValkeyMetadataCache) SetTableColumns(ctx context.Context, dbName, sche
 		return fmt.Errorf("failed to marshal columns: %w", err)
 	}
 
-	if err := vc.client.Set(ctx, key, data, ttl).Err(); err != nil {
+	if err := vc.store.Set(ctx, key, data, ttl); err != nil {
 		return fmt.Errorf("valkey set failed: %w", err)
 	}
 
