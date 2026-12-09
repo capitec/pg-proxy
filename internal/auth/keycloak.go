@@ -15,13 +15,44 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/sync/singleflight"
 )
+
+const (
+	// jwtLeeway absorbs clock skew between the IdP and the proxy when
+	// checking exp, nbf and iat.
+	jwtLeeway = 60 * time.Second
+
+	// unknownKidRefreshCooldown bounds how often a token carrying a key ID
+	// that is not in the cached JWKS may trigger a refetch. The key lookup
+	// runs before the signature is checked, so without a bound any
+	// unauthenticated client could force one IdP request per attempt.
+	unknownKidRefreshCooldown = 30 * time.Second
+
+	// jwksRetryInterval is the minimum gap between background refresh
+	// attempts after a failure, so a down IdP is not hammered on every login.
+	jwksRetryInterval = 30 * time.Second
+
+	// httpClientTimeout bounds discovery and JWKS requests.
+	httpClientTimeout = 10 * time.Second
+)
+
+// validSigningMethods are the JWT algorithms accepted. Only RSA PKCS#1 v1.5
+// keys are loaded from the JWKS, so only these can ever verify.
+var validSigningMethods = []string{
+	jwt.SigningMethodRS256.Alg(),
+	jwt.SigningMethodRS384.Alg(),
+	jwt.SigningMethodRS512.Alg(),
+}
 
 // KeycloakConfig holds the configuration for Keycloak authentication.
 type KeycloakConfig struct {
@@ -96,10 +127,23 @@ type KeycloakAuth struct {
 	oidcConfig   *oidcConfiguration
 	oidcConfigMu sync.RWMutex
 
-	// JWKS cache
-	jwks          *jwksCache
-	jwksMu        sync.RWMutex
-	jwksLastFetch time.Time
+	// JWKS cache. jwks, jwksLastFetch, jwksLastAttempt and kidRefresh are
+	// guarded by jwksMu.
+	jwks            *jwksCache
+	jwksMu          sync.RWMutex
+	jwksLastFetch   time.Time
+	jwksLastAttempt time.Time
+
+	// jwksFetches collapses concurrent JWKS fetches into one request.
+	jwksFetches singleflight.Group
+
+	// kidRefresh is the most recent refetch triggered by an unknown kid.
+	// While it is younger than unknownKidRefreshCooldown, further unknown
+	// kids wait for it instead of starting another fetch.
+	kidRefresh *kidRefreshCall
+
+	// bgRefreshRunning ensures at most one background refresh at a time.
+	bgRefreshRunning atomic.Bool
 
 	// Session cache - keyed by token hash
 	sessionCache   map[string]*cachedSession
@@ -120,6 +164,13 @@ type oidcConfiguration struct {
 
 type jwksCache struct {
 	Keys map[string]*rsa.PublicKey
+}
+
+// kidRefreshCall records one refetch triggered by an unknown key ID.
+type kidRefreshCall struct {
+	started time.Time
+	done    chan struct{}
+	err     error // written before done is closed
 }
 
 type jwksResponse struct {
@@ -200,28 +251,30 @@ func (k *KeycloakAuth) ValidateToken(ctx context.Context, tokenString string) (*
 	}
 
 	// Ensure JWKS is loaded
-	if k.jwks == nil {
+	if !k.hasJWKS() {
 		if err := k.fetchJWKS(ctx); err != nil {
 			return nil, fmt.Errorf("failed to fetch JWKS: %w", err)
 		}
 	}
 
-	// Check if JWKS needs refresh
-	k.jwksMu.RLock()
-	needsRefresh := time.Since(k.jwksLastFetch) > k.config.JWKSRefreshInterval
-	k.jwksMu.RUnlock()
+	// Refresh a stale JWKS in the background without blocking validation.
+	k.maybeStartBackgroundRefresh()
 
-	if needsRefresh {
-		// Refresh in background, don't block validation
-		go func() {
-			if err := k.fetchJWKS(context.Background()); err != nil {
-				slog.Warn("background JWKS refresh failed", "error", err)
-			}
-		}()
+	expectedIssuer, err := k.expectedIssuer()
+	if err != nil {
+		return nil, err
 	}
 
-	// Parse and validate the token
-	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
+	// Parse and validate the token: signature, algorithm, exp (required),
+	// nbf and iat with leeway, and issuer.
+	parser := jwt.NewParser(
+		jwt.WithValidMethods(validSigningMethods),
+		jwt.WithLeeway(jwtLeeway),
+		jwt.WithExpirationRequired(),
+		jwt.WithIssuedAt(),
+		jwt.WithIssuer(expectedIssuer),
+	)
+	token, err := parser.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
 		// Validate signing method
 		if _, ok := token.Method.(*jwt.SigningMethodRSA); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
@@ -233,28 +286,7 @@ func (k *KeycloakAuth) ValidateToken(ctx context.Context, tokenString string) (*
 			return nil, fmt.Errorf("token missing kid header")
 		}
 
-		// Look up the key
-		k.jwksMu.RLock()
-		key, exists := k.jwks.Keys[kid]
-		k.jwksMu.RUnlock()
-
-		if !exists {
-			// Key not found, try refreshing JWKS (handles key rotation)
-			slog.Warn("key not found in JWKS cache, refreshing", "kid", kid)
-			if err := k.fetchJWKS(ctx); err != nil {
-				return nil, fmt.Errorf("failed to refresh JWKS: %w", err)
-			}
-
-			k.jwksMu.RLock()
-			key, exists = k.jwks.Keys[kid]
-			k.jwksMu.RUnlock()
-
-			if !exists {
-				return nil, fmt.Errorf("key %s not found in JWKS", kid)
-			}
-		}
-
-		return key, nil
+		return k.lookupKey(ctx, kid)
 	})
 
 	if err != nil {
@@ -270,41 +302,15 @@ func (k *KeycloakAuth) ValidateToken(ctx context.Context, tokenString string) (*
 		return nil, fmt.Errorf("failed to parse claims")
 	}
 
-	// Validate issuer
-	k.oidcConfigMu.RLock()
-	expectedIssuer := k.oidcConfig.Issuer
-	k.oidcConfigMu.RUnlock()
-
-	// Use override if configured (for providers like EntraID where discovery and token issuers differ)
-	if k.config.IssuerOverride != "" {
-		expectedIssuer = k.config.IssuerOverride
-	}
-
-	if iss, _ := claims["iss"].(string); iss != expectedIssuer {
-		return nil, fmt.Errorf("invalid issuer: got %s, expected %s", iss, expectedIssuer)
-	}
-
 	// Validate audience
 	if err := k.validateAudience(claims); err != nil {
 		return nil, err
 	}
 
-	// Validate expiry — exp is mandatory (IPT-003).
-	// A 60-second leeway absorbs clock skew between IdP and proxy (IPT-011).
-	const jwtLeeway = 60 // seconds
-	expRaw, hasExp := claims["exp"].(float64)
-	if !hasExp {
+	// exp is guaranteed present and valid by WithExpirationRequired.
+	exp, err := claims.GetExpirationTime()
+	if err != nil || exp == nil {
 		return nil, fmt.Errorf("token missing required exp claim")
-	}
-	if time.Now().Unix() > int64(expRaw)+jwtLeeway {
-		return nil, fmt.Errorf("token has expired")
-	}
-
-	// Validate not-before with the same leeway.
-	if nbf, ok := claims["nbf"].(float64); ok {
-		if time.Now().Unix() < int64(nbf)-jwtLeeway {
-			return nil, fmt.Errorf("token not yet valid (nbf)")
-		}
 	}
 
 	// Extract roles
@@ -324,7 +330,13 @@ func (k *KeycloakAuth) ValidateToken(ctx context.Context, tokenString string) (*
 		Roles:     roles,
 		Subject:   getStringClaim(claims, "sub"),
 		Raw:       claims,
-		ExpiresAt: time.Unix(int64(expRaw), 0),
+		ExpiresAt: exp.Time,
+	}
+	// Email is used as the audit identity downstream. When the token has no
+	// verified email and no upn, fall back to the user identifier rather than
+	// auditing an empty name.
+	if session.Email == "" {
+		session.Email = session.User
 	}
 
 	if iat, ok := claims["iat"].(float64); ok {
@@ -369,6 +381,10 @@ func (k *KeycloakAuth) fetchOIDCConfig(ctx context.Context) error {
 		return fmt.Errorf("failed to decode OIDC config: %w", err)
 	}
 
+	if err := validateJWKSURI(k.config.DiscoveryURL, cfg.JWKSURI); err != nil {
+		return err
+	}
+
 	k.oidcConfigMu.Lock()
 	k.oidcConfig = &cfg
 	k.oidcConfigMu.Unlock()
@@ -377,7 +393,27 @@ func (k *KeycloakAuth) fetchOIDCConfig(ctx context.Context) error {
 	return nil
 }
 
+// fetchJWKS fetches the JWKS, collapsing concurrent callers into a single
+// request. The fetch is detached from the first caller's cancellation so one
+// client disconnecting does not fail everyone waiting on it; the HTTP client
+// timeout still bounds it.
 func (k *KeycloakAuth) fetchJWKS(ctx context.Context) error {
+	ch := k.jwksFetches.DoChan("jwks", func() (interface{}, error) {
+		return nil, k.doFetchJWKS(context.WithoutCancel(ctx))
+	})
+	select {
+	case res := <-ch:
+		return res.Err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (k *KeycloakAuth) doFetchJWKS(ctx context.Context) error {
+	k.jwksMu.Lock()
+	k.jwksLastAttempt = time.Now()
+	k.jwksMu.Unlock()
+
 	k.oidcConfigMu.RLock()
 	if k.oidcConfig == nil {
 		k.oidcConfigMu.RUnlock()
@@ -430,6 +466,12 @@ func (k *KeycloakAuth) fetchJWKS(ctx context.Context) error {
 		keys[key.Kid] = pubKey
 	}
 
+	// Never replace a working key set with an empty one: a transient IdP
+	// fault would otherwise lock every user out until the next refresh.
+	if len(keys) == 0 {
+		return fmt.Errorf("JWKS contained no usable RSA keys; keeping previous key set")
+	}
+
 	k.jwksMu.Lock()
 	k.jwks = &jwksCache{Keys: keys}
 	k.jwksLastFetch = time.Now()
@@ -437,6 +479,125 @@ func (k *KeycloakAuth) fetchJWKS(ctx context.Context) error {
 
 	slog.Debug("fetched JWKS", "key_count", len(keys))
 	return nil
+}
+
+// hasJWKS reports whether a key set has been loaded.
+func (k *KeycloakAuth) hasJWKS() bool {
+	k.jwksMu.RLock()
+	defer k.jwksMu.RUnlock()
+	return k.jwks != nil
+}
+
+// cachedKey returns the cached key for kid, if any.
+func (k *KeycloakAuth) cachedKey(kid string) (*rsa.PublicKey, bool) {
+	k.jwksMu.RLock()
+	defer k.jwksMu.RUnlock()
+	if k.jwks == nil {
+		return nil, false
+	}
+	key, ok := k.jwks.Keys[kid]
+	return key, ok
+}
+
+// lookupKey returns the key for kid. An unknown kid triggers at most one JWKS
+// refetch per unknownKidRefreshCooldown (to pick up key rotation); callers
+// arriving within the cooldown wait for that refetch and re-check the cache
+// rather than starting another one.
+func (k *KeycloakAuth) lookupKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	if key, ok := k.cachedKey(kid); ok {
+		return key, nil
+	}
+
+	k.jwksMu.Lock()
+	call := k.kidRefresh
+	if call == nil || time.Since(call.started) >= unknownKidRefreshCooldown {
+		call = &kidRefreshCall{started: time.Now(), done: make(chan struct{})}
+		k.kidRefresh = call
+		k.jwksMu.Unlock()
+
+		slog.Warn("key not found in JWKS cache, refreshing", "kid", kid)
+		go func() {
+			call.err = k.fetchJWKS(context.WithoutCancel(ctx))
+			close(call.done)
+		}()
+	} else {
+		k.jwksMu.Unlock()
+	}
+
+	select {
+	case <-call.done:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	if key, ok := k.cachedKey(kid); ok {
+		return key, nil
+	}
+	if call.err != nil {
+		return nil, fmt.Errorf("key %s not found in JWKS (refresh failed: %w)", kid, call.err)
+	}
+	return nil, fmt.Errorf("key %s not found in JWKS", kid)
+}
+
+// maybeStartBackgroundRefresh starts a JWKS refresh if the cache is older
+// than JWKSRefreshInterval. At most one runs at a time, and after a failed
+// attempt the next is delayed by jwksRetryInterval.
+func (k *KeycloakAuth) maybeStartBackgroundRefresh() {
+	k.jwksMu.RLock()
+	stale := time.Since(k.jwksLastFetch) > k.config.JWKSRefreshInterval &&
+		time.Since(k.jwksLastAttempt) > jwksRetryInterval
+	k.jwksMu.RUnlock()
+	if !stale {
+		return
+	}
+	if !k.bgRefreshRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer k.bgRefreshRunning.Store(false)
+		if err := k.fetchJWKS(context.Background()); err != nil {
+			slog.Warn("background JWKS refresh failed", "error", err)
+		}
+	}()
+}
+
+// expectedIssuer returns the issuer tokens must carry: the override if set,
+// otherwise the issuer from OIDC discovery.
+func (k *KeycloakAuth) expectedIssuer() (string, error) {
+	if k.config.IssuerOverride != "" {
+		return k.config.IssuerOverride, nil
+	}
+	k.oidcConfigMu.RLock()
+	defer k.oidcConfigMu.RUnlock()
+	if k.oidcConfig == nil || k.oidcConfig.Issuer == "" {
+		return "", fmt.Errorf("no expected issuer: OIDC discovery returned no issuer and OIDC_ISSUER_OVERRIDE is not set")
+	}
+	return k.oidcConfig.Issuer, nil
+}
+
+// validateJWKSURI requires the JWKS endpoint to use https. Plain http is
+// accepted only when the discovery URL itself is http (local development),
+// since the keys fetched there decide which tokens are trusted.
+func validateJWKSURI(discoveryURL, jwksURI string) error {
+	if jwksURI == "" {
+		return fmt.Errorf("OIDC discovery document has no jwks_uri")
+	}
+	u, err := url.Parse(jwksURI)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("OIDC discovery returned an invalid jwks_uri %q", jwksURI)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		d, err := url.Parse(discoveryURL)
+		if err == nil && strings.EqualFold(d.Scheme, "http") {
+			return nil
+		}
+		return fmt.Errorf("OIDC discovery returned a non-https jwks_uri %q", jwksURI)
+	default:
+		return fmt.Errorf("OIDC discovery returned a jwks_uri with unsupported scheme %q", jwksURI)
+	}
 }
 
 func (k *KeycloakAuth) validateAudience(claims jwt.MapClaims) error {
@@ -529,8 +690,9 @@ func (k *KeycloakAuth) hasAllowedRole(userRoles []string) bool {
 }
 
 func (k *KeycloakAuth) extractUserIdentifier(claims jwt.MapClaims) string {
-	// Prefer email, then upn, then preferred_username, then sub
-	if email := getStringClaim(claims, "email"); email != "" {
+	// Prefer verified email, then upn, then preferred_username, then sub.
+	// An unverified email is skipped: users can often set it themselves.
+	if email := verifiedEmail(claims); email != "" {
 		return email
 	}
 	if upn := getStringClaim(claims, "upn"); upn != "" {
@@ -543,11 +705,32 @@ func (k *KeycloakAuth) extractUserIdentifier(claims jwt.MapClaims) string {
 }
 
 func (k *KeycloakAuth) extractEmailClaim(claims jwt.MapClaims) string {
-	// Prefer email, fall back to upn (Microsoft/EntraID uses upn)
-	if email := getStringClaim(claims, "email"); email != "" {
+	// Prefer verified email, fall back to upn (Microsoft/EntraID uses upn,
+	// which the tenant controls).
+	if email := verifiedEmail(claims); email != "" {
 		return email
 	}
 	return getStringClaim(claims, "upn")
+}
+
+// verifiedEmail returns the email claim only when email_verified is true
+// (a JSON boolean, or a string such as "true" as some IdPs send).
+func verifiedEmail(claims jwt.MapClaims) string {
+	email := getStringClaim(claims, "email")
+	if email == "" {
+		return ""
+	}
+	switch v := claims["email_verified"].(type) {
+	case bool:
+		if v {
+			return email
+		}
+	case string:
+		if b, err := strconv.ParseBool(v); err == nil && b {
+			return email
+		}
+	}
+	return ""
 }
 
 func getStringClaim(claims jwt.MapClaims, key string) string {
@@ -606,7 +789,7 @@ func createHTTPClient(certPath string) (*http.Client, error) {
 
 	return &http.Client{
 		Transport: transport,
-		Timeout:   30 * time.Second,
+		Timeout:   httpClientTimeout,
 	}, nil
 }
 
@@ -614,7 +797,7 @@ func createHTTPClient(certPath string) (*http.Client, error) {
 // Environment variables:
 //   - OIDC_DISCOVERY_URL: Required. The OIDC discovery endpoint.
 //   - OIDC_ISSUER_OVERRIDE: Optional. Override the expected issuer claim (for providers like EntraID).
-//   - OIDC_AUDIENCE: Comma-separated list of allowed audiences.
+//   - OIDC_AUDIENCE: Comma-separated list of allowed audiences (required by config.LoadFromEnv when OIDC_AUTH is true).
 //   - OIDC_ALLOWED_ROLES: Comma-separated list of allowed roles.
 //   - OIDC_CERT_PATH: Path to custom CA certificate.
 func ConfigFromEnv() KeycloakConfig {

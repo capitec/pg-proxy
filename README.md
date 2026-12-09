@@ -67,7 +67,7 @@ Key configuration options:
 | `OIDC_AUTH` | Enable JWT/OIDC authentication | `false` |
 | `OIDC_DISCOVERY_URL` | OIDC discovery endpoint URL | - |
 | `OIDC_ISSUER_OVERRIDE` | Override expected issuer claim (for EntraID) | - |
-| `OIDC_AUDIENCE` | Expected JWT audience (comma-separated) | - |
+| `OIDC_AUDIENCE` | Expected JWT audience (comma-separated). Required when `OIDC_AUTH=true` | - |
 | `OIDC_ALLOWED_ROLES` | Required roles (comma-separated, empty = no role check) | - |
 | `OIDC_CERT_PATH` | Custom CA certificate for OIDC provider | - |
 | `TLS_ENABLED` | Enable TLS for client connections | `false` |

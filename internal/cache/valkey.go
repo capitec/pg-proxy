@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -67,7 +68,13 @@ func NewValkeyApprovalCache(ctx context.Context, cfg ValkeyConfig) (*ValkeyAppro
 		// Use standard password-based authentication (standalone mode)
 		opts, err := redis.ParseURL(cfg.URL)
 		if err != nil {
-			return nil, fmt.Errorf("invalid valkey URL: %w", err)
+			return nil, fmt.Errorf("invalid valkey URL: %w", stripURL(err))
+		}
+		// ParseURL sets TLSConfig for rediss://; apply the TLS floor and
+		// VALKEY_TLS_SKIP_VERIFY the same way as cluster and IAM modes.
+		if opts.TLSConfig != nil {
+			opts.TLSConfig.MinVersion = tls.VersionTLS12
+			opts.TLSConfig.InsecureSkipVerify = cfg.TLSSkipVerify //nolint:gosec // auditable via VALKEY_TLS_SKIP_VERIFY config
 		}
 		client = redis.NewClient(opts)
 	}
@@ -104,7 +111,7 @@ func createClusterClient(cfg ValkeyConfig) (redis.UniversalClient, error) {
 	for _, urlStr := range urls {
 		parsedURL, err := url.Parse(strings.TrimSpace(urlStr))
 		if err != nil {
-			return nil, fmt.Errorf("invalid valkey cluster URL %s: %w", urlStr, err)
+			return nil, fmt.Errorf("invalid valkey cluster URL: %w", stripURL(err))
 		}
 
 		host := parsedURL.Hostname()
@@ -118,7 +125,7 @@ func createClusterClient(cfg ValkeyConfig) (redis.UniversalClient, error) {
 	// Extract credentials from first URL
 	firstURL, err := url.Parse(strings.TrimSpace(urls[0]))
 	if err != nil {
-		return nil, fmt.Errorf("invalid valkey URL: %w", err)
+		return nil, fmt.Errorf("invalid valkey URL: %w", stripURL(err))
 	}
 
 	var username, password string
@@ -128,9 +135,10 @@ func createClusterClient(cfg ValkeyConfig) (redis.UniversalClient, error) {
 	}
 
 	opts := &redis.ClusterOptions{
-		Addrs:    addrs,
-		Username: username,
-		Password: password,
+		Addrs:     addrs,
+		Username:  username,
+		Password:  password,
+		TLSConfig: valkeyTLSConfig(firstURL, cfg.TLSSkipVerify),
 
 		// Cluster-specific settings
 		MaxRedirects:   8, // Maximum MOVED/ASK redirects to follow
@@ -144,9 +152,35 @@ func createClusterClient(cfg ValkeyConfig) (redis.UniversalClient, error) {
 	slog.Info("valkey cluster client created",
 		"addrs", addrs,
 		"max_redirects", opts.MaxRedirects,
+		"tls", opts.TLSConfig != nil,
 	)
 
 	return client, nil
+}
+
+// stripURL removes the URL text from a url.Parse error. The URL may carry a
+// password, and these errors are logged.
+func stripURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
+// valkeyTLSConfig returns the TLS configuration implied by a Valkey URL:
+// nil for redis://, and for rediss:// a config verifying the server
+// certificate against the URL's host (as go-redis's own ParseClusterURL
+// does), unless skipVerify is set.
+func valkeyTLSConfig(u *url.URL, skipVerify bool) *tls.Config {
+	if !strings.EqualFold(u.Scheme, "rediss") {
+		return nil
+	}
+	return &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		ServerName:         u.Hostname(),
+		InsecureSkipVerify: skipVerify, //nolint:gosec // auditable via VALKEY_TLS_SKIP_VERIFY config
+	}
 }
 
 // createIAMAuthClient creates a Redis client with IAM authentication for ElastiCache
@@ -164,7 +198,7 @@ func createIAMAuthClient(ctx context.Context, cfg ValkeyConfig) (redis.Universal
 	// Parse the Valkey URL to extract host and port
 	parsedURL, err := url.Parse(cfg.URL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid valkey URL: %w", err)
+		return nil, fmt.Errorf("invalid valkey URL: %w", stripURL(err))
 	}
 
 	host := parsedURL.Hostname()
@@ -261,7 +295,7 @@ func createIAMAuthClient(ctx context.Context, cfg ValkeyConfig) (redis.Universal
 		for _, urlStr := range urls {
 			parsedURL, err := url.Parse(strings.TrimSpace(urlStr))
 			if err != nil {
-				return nil, fmt.Errorf("invalid valkey cluster URL %s: %w", urlStr, err)
+				return nil, fmt.Errorf("invalid valkey cluster URL: %w", stripURL(err))
 			}
 			clusterHost := parsedURL.Hostname()
 			clusterPort := parsedURL.Port()
@@ -376,13 +410,24 @@ func (vc *ValkeyApprovalCache) key(fingerprint string) string {
 	return vc.keyPrefix + "approval:" + fingerprint
 }
 
+func (vc *ValkeyApprovalCache) hitsKey(fingerprint string) string {
+	return vc.key(fingerprint) + ":hits"
+}
+
 func (vc *ValkeyApprovalCache) statsKey() string {
 	return vc.keyPrefix + "stats"
 }
 
 // Get retrieves an approval decision by query fingerprint
 func (vc *ValkeyApprovalCache) Get(ctx context.Context, fingerprint string) (*ApprovedQuery, error) {
-	data, err := vc.client.Get(ctx, vc.key(fingerprint)).Bytes()
+	// Read the value and its remaining TTL in one round trip; the TTL is
+	// copied onto the per-fingerprint hit counter below.
+	readPipe := vc.client.Pipeline()
+	getCmd := readPipe.Get(ctx, vc.key(fingerprint))
+	ttlCmd := readPipe.PTTL(ctx, vc.key(fingerprint))
+	_, _ = readPipe.Exec(ctx) // per-command errors are checked below
+
+	data, err := getCmd.Bytes()
 	if err == redis.Nil {
 		// Cache miss - increment miss counter
 		vc.client.HIncrBy(ctx, vc.statsKey(), "misses", 1)
@@ -398,9 +443,14 @@ func (vc *ValkeyApprovalCache) Get(ctx context.Context, fingerprint string) (*Ap
 	}
 
 	// Increment hit counters (non-critical, log errors but don't fail)
+	// The ":hits" key expires with the approval it counts, so counters for
+	// fingerprints that are no longer cached do not accumulate forever.
 	pipe := vc.client.Pipeline()
 	pipe.HIncrBy(ctx, vc.statsKey(), "hits", 1)
-	pipe.HIncrBy(ctx, vc.key(fingerprint)+":hits", "count", 1)
+	pipe.HIncrBy(ctx, vc.hitsKey(fingerprint), "count", 1)
+	if ttl, err := ttlCmd.Result(); err == nil && ttl > 0 {
+		pipe.PExpire(ctx, vc.hitsKey(fingerprint), ttl)
+	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		slog.Debug("failed to update cache hit stats", "error", err)
 	}
@@ -421,6 +471,10 @@ func (vc *ValkeyApprovalCache) Set(ctx context.Context, fingerprint string, appr
 
 	// Increment total queries and approved/rejected/shunted counters (non-critical, log errors but don't fail)
 	pipe := vc.client.Pipeline()
+	if ttl > 0 {
+		// Keep an existing hit counter in step with the refreshed approval.
+		pipe.Expire(ctx, vc.hitsKey(fingerprint), ttl)
+	}
 	pipe.HIncrBy(ctx, vc.statsKey(), "total", 1)
 	switch approval.Status {
 	case StatusApproved:

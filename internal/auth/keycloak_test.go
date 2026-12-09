@@ -82,6 +82,7 @@ func TestValidateToken(t *testing.T) {
 			"aud":                "YODA",
 			"sub":                "user-123",
 			"email":              "test@email.com",
+			"email_verified":     true,
 			"preferred_username": "testuser",
 			"exp":                time.Now().Add(time.Hour).Unix(),
 			"iat":                time.Now().Unix(),
@@ -244,12 +245,13 @@ func TestValidateToken(t *testing.T) {
 
 		// Create token with EntraID-style issuer (different from discovery issuer)
 		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
-			"iss":   "https://sts.windows.net/a428b46f-c29b-4a6c-85f1-8e05c10b6671/",
-			"aud":   "YODA",
-			"sub":   "user-123",
-			"email": "test@example.com",
-			"exp":   time.Now().Add(time.Hour).Unix(),
-			"iat":   time.Now().Unix(),
+			"iss":            "https://sts.windows.net/a428b46f-c29b-4a6c-85f1-8e05c10b6671/",
+			"aud":            "YODA",
+			"sub":            "user-123",
+			"email":          "test@example.com",
+			"email_verified": true,
+			"exp":            time.Now().Add(time.Hour).Unix(),
+			"iat":            time.Now().Unix(),
 			"realm_access": map[string]interface{}{
 				"roles": []interface{}{"CECContHandOverServiceClient"},
 			},
@@ -342,7 +344,8 @@ func TestExtractEmailClaim(t *testing.T) {
 		{
 			name: "email claim present",
 			claims: jwt.MapClaims{
-				"email": "user@example.com",
+				"email":          "user@example.com",
+				"email_verified": true,
 			},
 			expected: "user@example.com",
 		},
@@ -356,8 +359,9 @@ func TestExtractEmailClaim(t *testing.T) {
 		{
 			name: "email preferred over upn",
 			claims: jwt.MapClaims{
-				"email": "primary@example.com",
-				"upn":   "secondary@example.com",
+				"email":          "primary@example.com",
+				"email_verified": true,
+				"upn":            "secondary@example.com",
 			},
 			expected: "primary@example.com",
 		},
@@ -390,6 +394,7 @@ func TestExtractUserIdentifier(t *testing.T) {
 			name: "email preferred",
 			claims: jwt.MapClaims{
 				"email":              "email@example.com",
+				"email_verified":     true,
 				"upn":                "upn@example.com",
 				"preferred_username": "username",
 				"sub":                "sub-123",
@@ -515,12 +520,13 @@ func TestSessionCaching(t *testing.T) {
 
 	// Create a valid token
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
-		"iss":   serverURL,
-		"aud":   "YODA",
-		"sub":   "user-123",
-		"email": "test@example.com",
-		"exp":   time.Now().Add(time.Hour).Unix(),
-		"iat":   time.Now().Unix(),
+		"iss":            serverURL,
+		"aud":            "YODA",
+		"sub":            "user-123",
+		"email":          "test@example.com",
+		"email_verified": true,
+		"exp":            time.Now().Add(time.Hour).Unix(),
+		"iat":            time.Now().Unix(),
 		"realm_access": map[string]interface{}{
 			"roles": []interface{}{"admin"},
 		},

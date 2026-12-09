@@ -18,9 +18,9 @@ func TestGenerateRDSIAMToken_ValidationErrors(t *testing.T) {
 		{
 			name: "missing username",
 			cfg: &config.Config{
-				PostgreSQLIAMAuth:   true,
+				PostgreSQLIAMAuth:     true,
 				PostgreSQLIAMUsername: "",
-				PostgreSQLAWSRegion: "us-east-1",
+				PostgreSQLAWSRegion:   "us-east-1",
 			},
 			endpoint:    "mydb.123456.us-east-1.rds.amazonaws.com:5432",
 			expectError: "PG_IAM_USERNAME is required",
@@ -28,9 +28,9 @@ func TestGenerateRDSIAMToken_ValidationErrors(t *testing.T) {
 		{
 			name: "missing region",
 			cfg: &config.Config{
-				PostgreSQLIAMAuth:   true,
+				PostgreSQLIAMAuth:     true,
 				PostgreSQLIAMUsername: "testuser",
-				PostgreSQLAWSRegion: "",
+				PostgreSQLAWSRegion:   "",
 			},
 			endpoint:    "mydb.123456.us-east-1.rds.amazonaws.com:5432",
 			expectError: "PG_AWS_REGION is required",
