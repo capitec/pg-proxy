@@ -34,6 +34,7 @@ Each test scenario requires specific infrastructure components. The test framewo
 | `cache_hits.feature` | `@cache` | Yes | No | Yes | Yes | Yes |
 | `generator.feature` | `@config-generator` | Yes | No | No | No | Yes |
 | `config.feature` | `@config` | Yes | No | No | No | No |
+| `security.feature` | `@security` | Yes | Yes | No | No | No |
 
 ## Infrastructure Components
 

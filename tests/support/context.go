@@ -38,6 +38,9 @@ type TestContext struct {
 	proxyDB    *sql.DB
 	valkeyConn string
 
+	// Protocol-level session through the proxy (see rawproto.go)
+	raw *rawSession
+
 	// Pre-configured query decisions (for mock mode)
 	// Maps query substring -> approval decision
 	queryDecisions map[string]*QueryDecision
@@ -162,6 +165,63 @@ func (tc *TestContext) PrePopulateCache() error {
 
 // StartProxy starts the pgproxy binary with configured settings
 func (tc *TestContext) StartProxy() error {
+	if err := tc.prepareProxyCommand(); err != nil {
+		return err
+	}
+
+	if err := tc.proxyCmd.Start(); err != nil {
+		return fmt.Errorf("failed to start proxy: %w", err)
+	}
+
+	// Wait for proxy to be ready
+	if err := tc.waitForProxy(); err != nil {
+		_ = tc.StopProxy()
+		return err
+	}
+
+	return nil
+}
+
+// StartProxyExpectingFailure starts the proxy and waits up to timeout for it
+// to exit. It returns nil when the process exited with a non-zero status; the
+// output is then available from GetProxyOutput. It is an error for the proxy
+// to exit cleanly or still be running at the timeout.
+func (tc *TestContext) StartProxyExpectingFailure(timeout time.Duration) error {
+	if err := tc.prepareProxyCommand(); err != nil {
+		return err
+	}
+	if err := tc.proxyCmd.Start(); err != nil {
+		return fmt.Errorf("failed to start proxy: %w", err)
+	}
+
+	exited := make(chan error, 1)
+	go func() { exited <- tc.proxyCmd.Wait() }()
+
+	select {
+	case err := <-exited:
+		tc.proxyCmd = nil // already reaped; StopProxy must not wait on it again
+		if err == nil {
+			stdout, stderr := tc.GetProxyOutput()
+			return fmt.Errorf("proxy exited with status 0, expected a startup failure\nstdout: %s\nstderr: %s", stdout, stderr)
+		}
+		return nil
+	case <-time.After(timeout):
+		_ = tc.proxyCmd.Process.Kill()
+		<-exited
+		tc.proxyCmd = nil
+		stdout, stderr := tc.GetProxyOutput()
+		return fmt.Errorf("proxy still running after %s, expected a startup failure\nstdout: %s\nstderr: %s", timeout, stdout, stderr)
+	}
+}
+
+// SetProxyEnv sets one environment variable for the next proxy start.
+func (tc *TestContext) SetProxyEnv(key, value string) {
+	tc.proxyEnv[key] = value
+}
+
+// prepareProxyCommand builds the proxy binary and sets tc.proxyCmd with the
+// scenario's environment, without starting it.
+func (tc *TestContext) prepareProxyCommand() error {
 	// Find the binary and project root (for .env.test)
 	binaryPath, projectRoot, err := tc.findProxyBinary()
 	if err != nil {
@@ -228,17 +288,6 @@ func (tc *TestContext) StartProxy() error {
 	tc.proxyCmd.Env = env
 	tc.proxyCmd.Stdout = tc.proxyStdout
 	tc.proxyCmd.Stderr = tc.proxyStderr
-
-	if err := tc.proxyCmd.Start(); err != nil {
-		return fmt.Errorf("failed to start proxy: %w", err)
-	}
-
-	// Wait for proxy to be ready
-	if err := tc.waitForProxy(); err != nil {
-		_ = tc.StopProxy()
-		return err
-	}
-
 	return nil
 }
 
@@ -406,6 +455,7 @@ func (tc *TestContext) ConnectDatabases() error {
 
 // DisconnectDatabases closes all database connections
 func (tc *TestContext) DisconnectDatabases() error {
+	tc.CloseRawSession()
 	if tc.fastDB != nil {
 		_ = tc.fastDB.Close()
 	}
