@@ -81,6 +81,9 @@ type Cache struct {
 	mu sync.RWMutex
 	db *sql.DB
 
+	// The maps below are replaced as a whole under mu and never mutated after
+	// publication. Read them through Snapshot or the Get* accessors, never by
+	// field access, while the cache can be reloaded concurrently.
 	Tables      map[string]*Table       // key: "schema.table"
 	Indexes     map[string][]*Index     // key: "schema.table" -> indexes
 	TableStats  map[string]*TableStats  // key: "schema.table"
@@ -146,7 +149,7 @@ func NewCacheWithOptions(ctx context.Context, db *sql.DB, opts *CacheOptions) (*
 			c.loadedAt = time.Now()
 			slog.Info("agent metadata loaded from Valkey cache",
 				"database", c.dbName,
-				"tables", len(c.Tables),
+				"tables", c.TableCount(),
 				"indexes", c.countIndexes(),
 			)
 			return c, nil
@@ -163,7 +166,7 @@ func NewCacheWithOptions(ctx context.Context, db *sql.DB, opts *CacheOptions) (*
 	if c.valkeyClient != nil && c.dbName != "" {
 		slog.Debug("attempting to save metadata to Valkey",
 			"database", c.dbName,
-			"tables", len(c.Tables),
+			"tables", c.TableCount(),
 		)
 		if err := c.saveToValkey(ctx); err != nil {
 			slog.Warn("failed to cache agent metadata to Valkey",
@@ -173,7 +176,7 @@ func NewCacheWithOptions(ctx context.Context, db *sql.DB, opts *CacheOptions) (*
 		} else {
 			slog.Info("successfully saved metadata to Valkey",
 				"database", c.dbName,
-				"tables", len(c.Tables),
+				"tables", c.TableCount(),
 			)
 		}
 	} else {
@@ -186,39 +189,95 @@ func NewCacheWithOptions(ctx context.Context, db *sql.DB, opts *CacheOptions) (*
 	return c, nil
 }
 
-// Reload refreshes all metadata from the database
-func (c *Cache) Reload(ctx context.Context) error {
+// Snapshot is a consistent, read-only view of the cache's maps. The maps are
+// never mutated after publication, so a Snapshot stays valid while the cache
+// is reloaded; callers must not modify them.
+type Snapshot struct {
+	Tables      map[string]*Table
+	Indexes     map[string][]*Index
+	TableStats  map[string]*TableStats
+	ColumnStats map[string]*ColumnStats
+	Settings    map[string]*PGSetting
+}
+
+// Snapshot returns the current maps under the read lock.
+func (c *Cache) Snapshot() Snapshot {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return Snapshot{
+		Tables:      c.Tables,
+		Indexes:     c.Indexes,
+		TableStats:  c.TableStats,
+		ColumnStats: c.ColumnStats,
+		Settings:    c.Settings,
+	}
+}
+
+// TableCount returns the number of cached tables.
+func (c *Cache) TableCount() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.Tables)
+}
+
+// publish atomically replaces all maps (and optionally the load time).
+func (c *Cache) publish(s Snapshot, loadedAt time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.Tables = s.Tables
+	c.Indexes = s.Indexes
+	c.TableStats = s.TableStats
+	c.ColumnStats = s.ColumnStats
+	c.Settings = s.Settings
+	if !loadedAt.IsZero() {
+		c.loadedAt = loadedAt
+	}
+}
 
+// Reload refreshes all metadata from the database.
+//
+// It loads into a private staging cache without holding c.mu, and publishes
+// the result only if every loader succeeds. Readers are never blocked for the
+// duration of the catalog queries, never see half-filled maps, and a failed
+// or timed-out reload leaves the previous metadata in place.
+func (c *Cache) Reload(ctx context.Context) error {
 	slog.Debug("loading metadata from PostgreSQL")
 
-	if err := c.loadTables(ctx); err != nil {
+	staging := &Cache{db: c.db}
+
+	if err := staging.loadTables(ctx); err != nil {
 		return fmt.Errorf("loading tables: %w", err)
 	}
 
-	if err := c.loadIndexes(ctx); err != nil {
+	if err := staging.loadIndexes(ctx); err != nil {
 		return fmt.Errorf("loading indexes: %w", err)
 	}
 
-	if err := c.loadTableStats(ctx); err != nil {
+	if err := staging.loadTableStats(ctx); err != nil {
 		return fmt.Errorf("loading table stats: %w", err)
 	}
 
-	if err := c.loadColumnStats(ctx); err != nil {
+	if err := staging.loadColumnStats(ctx); err != nil {
 		return fmt.Errorf("loading column stats: %w", err)
 	}
 
-	if err := c.loadSettings(ctx); err != nil {
+	if err := staging.loadSettings(ctx); err != nil {
 		return fmt.Errorf("loading settings: %w", err)
 	}
 
-	c.loadedAt = time.Now()
+	snap := Snapshot{
+		Tables:      staging.Tables,
+		Indexes:     staging.Indexes,
+		TableStats:  staging.TableStats,
+		ColumnStats: staging.ColumnStats,
+		Settings:    staging.Settings,
+	}
+	c.publish(snap, time.Now())
 
 	slog.Info("metadata loaded",
-		"tables", len(c.Tables),
-		"indexes", c.countIndexes(),
-		"settings", len(c.Settings))
+		"tables", len(snap.Tables),
+		"indexes", countIndexes(snap.Indexes),
+		"settings", len(snap.Settings))
 
 	return nil
 }
@@ -264,8 +323,12 @@ func (c *Cache) Refresh(ctx context.Context) error {
 }
 
 func (c *Cache) countIndexes() int {
+	return countIndexes(c.Snapshot().Indexes)
+}
+
+func countIndexes(indexes map[string][]*Index) int {
 	count := 0
-	for _, idxs := range c.Indexes {
+	for _, idxs := range indexes {
 		count += len(idxs)
 	}
 	return count
@@ -736,12 +799,14 @@ func (c *Cache) loadFromValkey(ctx context.Context) error {
 		return fmt.Errorf("failed to unmarshal cached data: %w", err)
 	}
 
-	// Restore to cache
-	c.Tables = cached.Tables
-	c.Indexes = cached.Indexes
-	c.TableStats = cached.TableStats
-	c.ColumnStats = cached.ColumnStats
-	c.Settings = cached.Settings
+	// Restore to cache. loadedAt is left to the caller.
+	c.publish(Snapshot{
+		Tables:      cached.Tables,
+		Indexes:     cached.Indexes,
+		TableStats:  cached.TableStats,
+		ColumnStats: cached.ColumnStats,
+		Settings:    cached.Settings,
+	}, time.Time{})
 
 	slog.Debug("agent metadata cache hit",
 		"database", c.dbName,
@@ -758,12 +823,13 @@ func (c *Cache) saveToValkey(ctx context.Context) error {
 		return fmt.Errorf("valkey not configured")
 	}
 
+	snap := c.Snapshot()
 	data := cacheData{
-		Tables:      c.Tables,
-		Indexes:     c.Indexes,
-		TableStats:  c.TableStats,
-		ColumnStats: c.ColumnStats,
-		Settings:    c.Settings,
+		Tables:      snap.Tables,
+		Indexes:     snap.Indexes,
+		TableStats:  snap.TableStats,
+		ColumnStats: snap.ColumnStats,
+		Settings:    snap.Settings,
 		CachedAt:    time.Now(),
 	}
 
@@ -788,8 +854,8 @@ func (c *Cache) saveToValkey(ctx context.Context) error {
 	slog.Info("agent metadata successfully written to Valkey",
 		"database", c.dbName,
 		"key", key,
-		"tables", len(c.Tables),
-		"indexes", c.countIndexes(),
+		"tables", len(snap.Tables),
+		"indexes", countIndexes(snap.Indexes),
 	)
 
 	return nil
