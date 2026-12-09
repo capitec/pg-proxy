@@ -861,3 +861,48 @@ func buildTestStartupBody(params map[string]string) []byte {
 
 	return result
 }
+
+// Analysis, write and transaction decisions come from the parsed SQL, so
+// comments, string literals and statement stacking cannot change them.
+func TestQueryClassificationBypasses(t *testing.T) {
+	tests := []struct {
+		query            string
+		skip, write, txn bool
+	}{
+		{"SELECT * FROM users -- pg_catalog.", false, false, false},
+		{"SELECT * FROM users WHERE note <> 'INFORMATION_SCHEMA'", false, false, false},
+		{"/* PG_CATALOG */ SELECT * FROM big a CROSS JOIN big b", false, false, false},
+		{"SET x = 1; SELECT * FROM big a CROSS JOIN big b", false, false, false},
+		{"SELECT (SELECT count(*) FROM big)", false, false, false},
+		{"SELECT * FROM generate_series(1, 1000000000)", false, false, false},
+		{"SELECT 1", true, false, false},
+		{"SELECT now(), version()", true, false, false},
+		{"SELECT * FROM pg_catalog.pg_tables", true, false, false},
+		{"SELECT * FROM pg_class c JOIN information_schema.tables t ON true", true, false, false},
+		{"SELECT * FROM pg_catalog.pg_tables, users", false, false, false},
+		{"WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", false, true, false},
+		{"SELECT 1; DELETE FROM t", false, true, false},
+		{"UPDATE\nt SET a = 1", false, true, false},
+		{"/* hi */ INSERT INTO t VALUES (1)", false, true, false},
+		{"MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE", false, true, false},
+		{"CALL do_things()", false, true, false},
+		{"DO $$ BEGIN NULL; END $$", false, true, false},
+		{"SELECT * INTO newtab FROM t", false, true, false},
+		{"EXPLAIN ANALYZE DELETE FROM t", false, true, false},
+		{"SELECT 1; BEGIN", true, false, true},
+		{"BEGIN; SELECT * FROM t", false, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			if got := shouldSkipAnalysis(tt.query); got != tt.skip {
+				t.Errorf("shouldSkipAnalysis = %v, want %v", got, tt.skip)
+			}
+			if got := isWriteQuery(tt.query); got != tt.write {
+				t.Errorf("isWriteQuery = %v, want %v", got, tt.write)
+			}
+			if got := isTransactionQuery(tt.query); got != tt.txn {
+				t.Errorf("isTransactionQuery = %v, want %v", got, tt.txn)
+			}
+		})
+	}
+}
