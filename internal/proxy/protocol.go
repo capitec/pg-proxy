@@ -231,7 +231,18 @@ func createShuntedQueryError(upstreamError *pgproto3.ErrorResponse) []byte {
 
 // createReadyForQuery creates a ReadyForQuery message to complete the error response.
 func createReadyForQuery() []byte {
-	rfq := &pgproto3.ReadyForQuery{TxStatus: 'I'} // 'I' = idle (not in transaction)
+	return createReadyForQueryStatus('I') // 'I' = idle (not in transaction)
+}
+
+// createReadyForQueryStatus builds ReadyForQuery with the given transaction
+// status ('I' idle, 'T' in transaction, 'E' failed transaction).
+func createReadyForQueryStatus(status byte) []byte {
+	switch status {
+	case 'I', 'T', 'E':
+	default:
+		status = 'I'
+	}
+	rfq := &pgproto3.ReadyForQuery{TxStatus: status}
 	encoded, _ := rfq.Encode(nil)
 	return encoded
 }
