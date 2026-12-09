@@ -5,15 +5,43 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"pgproxy/internal/metadata"
+	"pgproxy/internal/redact"
 )
 
 // PostgreSQLTools provides PostgreSQL-specific analysis tools for the agent
 type PostgreSQLTools struct {
 	db    *sql.DB
 	cache *metadata.Cache
+
+	// redact removes constants from everything returned to the LLM: EXPLAIN
+	// output, column defaults, partial-index predicates and error text. It
+	// is set unless LLM_SEND_RAW_QUERY is enabled.
+	redact bool
+	// original is the client's query under review. The LLM only sees its
+	// normalized form; when it asks to explain a query of the same shape,
+	// the original is explained instead and the plan is redacted.
+	original string
+}
+
+// maxListedObjects caps tool results that list the whole catalog (a table
+// argument left empty), so one call cannot send every table to the LLM.
+const maxListedObjects = 50
+
+// listResult wraps a capped catalog listing.
+func listResult(items []map[string]any, total int) (string, error) {
+	out := map[string]any{"items": items, "total": total}
+	if total > len(items) {
+		out["truncated"] = true
+		out["note"] = fmt.Sprintf("only the first %d of %d are listed; call the tool again with a specific table", len(items), total)
+	}
+	return toJSON(out)
 }
 
 // NewPostgreSQLTools creates a new PostgreSQLTools instance.
@@ -159,13 +187,21 @@ func (t *PostgreSQLTools) getSchema(table string) (string, error) {
 	}
 
 	if table == "" {
-		// Return all tables
+		// List table names only, capped: a full catalog dump is neither
+		// needed nor acceptable to send to the LLM.
 		tables := t.cache.GetAllTables()
-		result := make([]map[string]any, 0, len(tables))
-		for _, tbl := range tables {
-			result = append(result, t.tableToMap(tbl))
+		sort.Slice(tables, func(i, j int) bool {
+			return tables[i].Schema+"."+tables[i].Name < tables[j].Schema+"."+tables[j].Name
+		})
+		result := make([]map[string]any, 0, min(len(tables), maxListedObjects))
+		for _, tbl := range tables[:min(len(tables), maxListedObjects)] {
+			result = append(result, map[string]any{
+				"schema":       catalogIdent(tbl.Schema),
+				"table":        catalogIdent(tbl.Name),
+				"column_count": len(tbl.Columns),
+			})
 		}
-		return toJSON(result)
+		return listResult(result, len(tables))
 	}
 
 	key := t.normalizeTableKey(table)
@@ -181,20 +217,30 @@ func (t *PostgreSQLTools) tableToMap(tbl *metadata.Table) map[string]any {
 	cols := make([]map[string]any, len(tbl.Columns))
 	for i, col := range tbl.Columns {
 		cols[i] = map[string]any{
-			"name":     col.Name,
-			"type":     col.DataType,
+			"name":     catalogIdent(col.Name),
+			"type":     cleanText(col.DataType),
 			"nullable": col.IsNullable,
 			"position": col.Position,
 		}
 		if col.Default != nil {
-			cols[i]["default"] = *col.Default
+			cols[i]["default"] = t.catalogExpr(*col.Default)
 		}
 	}
 	return map[string]any{
-		"schema":  tbl.Schema,
-		"table":   tbl.Name,
+		"schema":  catalogIdent(tbl.Schema),
+		"table":   catalogIdent(tbl.Name),
 		"columns": cols,
 	}
+}
+
+// catalogExpr renders a catalog expression (column default, index
+// definition with its partial-index predicate). The model needs its shape
+// (nextval(...), a WHERE clause on status), not the constants in it.
+func (t *PostgreSQLTools) catalogExpr(expr string) string {
+	if t.redact {
+		expr = redact.Literals(expr)
+	}
+	return cleanText(expr)
 }
 
 func (t *PostgreSQLTools) getIndexes(table string) (string, error) {
@@ -203,14 +249,18 @@ func (t *PostgreSQLTools) getIndexes(table string) (string, error) {
 	}
 
 	if table == "" {
-		// Return all indexes
-		result := make([]map[string]any, 0)
+		var all []*metadata.Index
 		for _, idxs := range t.cache.Snapshot().Indexes {
-			for _, idx := range idxs {
-				result = append(result, t.indexToMap(idx))
-			}
+			all = append(all, idxs...)
 		}
-		return toJSON(result)
+		sort.Slice(all, func(i, j int) bool {
+			return all[i].Schema+"."+all[i].Table+"."+all[i].Name < all[j].Schema+"."+all[j].Table+"."+all[j].Name
+		})
+		result := make([]map[string]any, 0, min(len(all), maxListedObjects))
+		for _, idx := range all[:min(len(all), maxListedObjects)] {
+			result = append(result, t.indexToMap(idx))
+		}
+		return listResult(result, len(all))
 	}
 
 	key := t.normalizeTableKey(table)
@@ -228,13 +278,13 @@ func (t *PostgreSQLTools) getIndexes(table string) (string, error) {
 
 func (t *PostgreSQLTools) indexToMap(idx *metadata.Index) map[string]any {
 	return map[string]any{
-		"schema":     idx.Schema,
-		"table":      idx.Table,
-		"name":       idx.Name,
-		"columns":    idx.Columns,
+		"schema":     catalogIdent(idx.Schema),
+		"table":      catalogIdent(idx.Table),
+		"name":       catalogIdent(idx.Name),
+		"columns":    catalogIdents(idx.Columns),
 		"is_unique":  idx.IsUnique,
 		"is_primary": idx.IsPrimary,
-		"definition": idx.Definition,
+		"definition": t.catalogExpr(idx.Definition),
 	}
 }
 
@@ -244,12 +294,17 @@ func (t *PostgreSQLTools) getTableStats(table string) (string, error) {
 	}
 
 	if table == "" {
-		// Return all table stats
-		result := make([]map[string]any, 0)
+		// Largest tables first, capped.
+		var all []*metadata.TableStats
 		for _, stats := range t.cache.Snapshot().TableStats {
+			all = append(all, stats)
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].RowEstimate > all[j].RowEstimate })
+		result := make([]map[string]any, 0, min(len(all), maxListedObjects))
+		for _, stats := range all[:min(len(all), maxListedObjects)] {
 			result = append(result, t.statsToMap(stats))
 		}
-		return toJSON(result)
+		return listResult(result, len(all))
 	}
 
 	key := t.normalizeTableKey(table)
@@ -263,8 +318,8 @@ func (t *PostgreSQLTools) getTableStats(table string) (string, error) {
 
 func (t *PostgreSQLTools) statsToMap(stats *metadata.TableStats) map[string]any {
 	result := map[string]any{
-		"schema":       stats.Schema,
-		"table":        stats.Table,
+		"schema":       catalogIdent(stats.Schema),
+		"table":        catalogIdent(stats.Table),
 		"row_estimate": stats.RowEstimate,
 		"total_bytes":  stats.TotalBytes,
 		"index_bytes":  stats.IndexBytes,
@@ -309,9 +364,9 @@ func (t *PostgreSQLTools) getColumnStats(table, column string) (string, error) {
 
 func (t *PostgreSQLTools) colStatsToMap(stats *metadata.ColumnStats) map[string]any {
 	return map[string]any{
-		"schema":          stats.Schema,
-		"table":           stats.Table,
-		"column":          stats.Column,
+		"schema":          catalogIdent(stats.Schema),
+		"table":           catalogIdent(stats.Table),
+		"column":          catalogIdent(stats.Column),
 		"null_fraction":   stats.NullFraction,
 		"distinct_values": stats.DistinctValues,
 	}
@@ -355,12 +410,81 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		return "", fmt.Errorf("explain: set timeout failed: %w", err)
 	}
 
+	if !t.redact {
+		var planJSON string
+		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query).Scan(&planJSON)
+		if err != nil {
+			return "", fmt.Errorf("explain failed: %w", err)
+		}
+		return planJSON, nil
+	}
+
+	// Redacting mode. The LLM only knows the normalized query, so the
+	// query it asks about is usually that one, with $n placeholders.
+	maxParam, err := parseSingleStatement(query)
+	if err != nil {
+		return "", fmt.Errorf("explain: %w", err)
+	}
 	var planJSON string
-	err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query).Scan(&planJSON)
+	switch {
+	case t.original != "" && sameQueryShape(query, t.original):
+		// Same query as the one under review: explain the real one, so the
+		// plan reflects the real constants, then redact them from the plan.
+		if _, err := parseSingleStatement(t.original); err != nil {
+			return "", fmt.Errorf("explain: %w", err)
+		}
+		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+t.original).Scan(&planJSON)
+	case maxParam > 0:
+		planJSON, err = explainGeneric(ctx, tx, query, maxParam)
+	default:
+		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query).Scan(&planJSON)
+	}
 	if err != nil {
 		return "", fmt.Errorf("explain failed: %w", err)
 	}
+	return redactPlanJSON(planJSON), nil
+}
 
+// explainGeneric explains a query with $n parameters as a generic plan. It
+// uses EXPLAIN (GENERIC_PLAN) on PostgreSQL 16 and later, and otherwise
+// PREPARE with plan_cache_mode = force_generic_plan and EXPLAIN EXECUTE with
+// NULL arguments (the generic plan does not depend on their values). The
+// simple protocol is used so the driver does not try to bind $n itself;
+// query was checked to be a single statement.
+func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int) (string, error) {
+	simple := pgx.QueryExecModeSimpleProtocol
+
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT pgproxy_explain", simple); err != nil {
+		return "", err
+	}
+	var planJSON string
+	err := tx.QueryRowContext(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+query, simple).Scan(&planJSON)
+	if err == nil {
+		return planJSON, nil
+	}
+	// Before PostgreSQL 16 GENERIC_PLAN is unknown; the failure aborted the
+	// subtransaction only.
+	if _, rbErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pgproxy_explain", simple); rbErr != nil {
+		return "", err
+	}
+
+	name := fmt.Sprintf("pgproxy_explain_%d", time.Now().UnixNano())
+	if _, err := tx.ExecContext(ctx, "SET LOCAL plan_cache_mode = force_generic_plan", simple); err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx, "PREPARE "+name+" AS "+query, simple); err != nil {
+		return "", err
+	}
+	// Prepared statements belong to the session, not the transaction:
+	// remove it before the connection goes back to the pool.
+	defer func() {
+		_, _ = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pgproxy_explain", simple)
+		_, _ = tx.ExecContext(ctx, "DEALLOCATE "+name, simple)
+	}()
+	args := strings.TrimSuffix(strings.Repeat("NULL,", maxParam), ",")
+	if err := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) EXECUTE "+name+"("+args+")", simple).Scan(&planJSON); err != nil {
+		return "", err
+	}
 	return planJSON, nil
 }
 
