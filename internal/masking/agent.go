@@ -14,6 +14,7 @@ import (
 
 	"pgproxy/internal/agent"
 	"pgproxy/internal/config"
+	"pgproxy/internal/redact"
 )
 
 // MaskingAgent handles query rewriting using hybrid deterministic + LLM approach
@@ -26,6 +27,10 @@ type MaskingAgent struct {
 
 	// columnLookup returns a table's column names; nil means getTableColumns.
 	columnLookup func(ctx context.Context, schema, table string) ([]string, error)
+
+	// sendRawQuery puts the query in the prompt verbatim
+	// (LLM_SEND_RAW_QUERY=true); by default it is normalized.
+	sendRawQuery bool
 }
 
 // NewMaskingAgent creates a new masking agent
@@ -41,6 +46,7 @@ func NewMaskingAgent(ctx context.Context, db *sql.DB, metadata *MaskingMetadata,
 		metadata:       metadata,
 		inferenceCache: inferenceCache,
 		dbName:         dbName,
+		sendRawQuery:   cfg.LLMSendRawQuery,
 	}, nil
 }
 
@@ -159,10 +165,23 @@ func (a *MaskingAgent) CompleteMasking(ctx context.Context, query string, result
 		return fallback("unknown_table_columns_unavailable")
 	}
 
+	// The query as the LLM may see it. By default its constants are replaced
+	// by $n placeholders (LLM_SEND_RAW_QUERY=true sends it verbatim). If it
+	// cannot be normalized nothing is sent: that is an LLM failure.
+	promptQuery := result.RewrittenQuery
+	if !a.sendRawQuery {
+		n, err := redact.NormalizeQuery(result.RewrittenQuery)
+		if err != nil {
+			slog.Warn("query could not be normalized for the LLM, nothing sent", "masking_unverified", true)
+			return fallback("llm_failure")
+		}
+		promptQuery = n
+	}
+
 	// Build LLM context
 	llmContext := a.metadata.FormatPartialMaskingContext(
 		result.OriginalQuery,
-		result.RewrittenQuery,
+		promptQuery,
 		result.MaskedColumns,
 		unknownTablesWithColumns,
 	)
@@ -177,6 +196,12 @@ func (a *MaskingAgent) CompleteMasking(ctx context.Context, query string, result
 	// it is the same path later (cached) executions take.
 	if out, ok := a.applyInference(query, unknownTablesWithColumns, inferred); ok {
 		return out
+	}
+
+	// The SQL the LLM wrote is based on the normalized query it was shown:
+	// its $n placeholders have no values, so it cannot be forwarded.
+	if !a.sendRawQuery {
+		return fallback("llm_classification_incomplete")
 	}
 
 	// The classification did not cover every table: fall back to the SQL the
