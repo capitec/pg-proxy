@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
 )
 
@@ -36,6 +37,9 @@ type TestContext struct {
 	reporterDB *sql.DB
 	proxyDB    *sql.DB
 	valkeyConn string
+
+	// Protocol-level session through the proxy (see rawproto.go)
+	raw *rawSession
 
 	// Pre-configured query decisions (for mock mode)
 	// Maps query substring -> approval decision
@@ -161,6 +165,63 @@ func (tc *TestContext) PrePopulateCache() error {
 
 // StartProxy starts the pgproxy binary with configured settings
 func (tc *TestContext) StartProxy() error {
+	if err := tc.prepareProxyCommand(); err != nil {
+		return err
+	}
+
+	if err := tc.proxyCmd.Start(); err != nil {
+		return fmt.Errorf("failed to start proxy: %w", err)
+	}
+
+	// Wait for proxy to be ready
+	if err := tc.waitForProxy(); err != nil {
+		_ = tc.StopProxy()
+		return err
+	}
+
+	return nil
+}
+
+// StartProxyExpectingFailure starts the proxy and waits up to timeout for it
+// to exit. It returns nil when the process exited with a non-zero status; the
+// output is then available from GetProxyOutput. It is an error for the proxy
+// to exit cleanly or still be running at the timeout.
+func (tc *TestContext) StartProxyExpectingFailure(timeout time.Duration) error {
+	if err := tc.prepareProxyCommand(); err != nil {
+		return err
+	}
+	if err := tc.proxyCmd.Start(); err != nil {
+		return fmt.Errorf("failed to start proxy: %w", err)
+	}
+
+	exited := make(chan error, 1)
+	go func() { exited <- tc.proxyCmd.Wait() }()
+
+	select {
+	case err := <-exited:
+		tc.proxyCmd = nil // already reaped; StopProxy must not wait on it again
+		if err == nil {
+			stdout, stderr := tc.GetProxyOutput()
+			return fmt.Errorf("proxy exited with status 0, expected a startup failure\nstdout: %s\nstderr: %s", stdout, stderr)
+		}
+		return nil
+	case <-time.After(timeout):
+		_ = tc.proxyCmd.Process.Kill()
+		<-exited
+		tc.proxyCmd = nil
+		stdout, stderr := tc.GetProxyOutput()
+		return fmt.Errorf("proxy still running after %s, expected a startup failure\nstdout: %s\nstderr: %s", timeout, stdout, stderr)
+	}
+}
+
+// SetProxyEnv sets one environment variable for the next proxy start.
+func (tc *TestContext) SetProxyEnv(key, value string) {
+	tc.proxyEnv[key] = value
+}
+
+// prepareProxyCommand builds the proxy binary and sets tc.proxyCmd with the
+// scenario's environment, without starting it.
+func (tc *TestContext) prepareProxyCommand() error {
 	// Find the binary and project root (for .env.test)
 	binaryPath, projectRoot, err := tc.findProxyBinary()
 	if err != nil {
@@ -215,27 +276,18 @@ func (tc *TestContext) StartProxy() error {
 		tc.proxyEnv["ANALYSIS_ENABLED"] = "false"
 	}
 
-	// Add custom environment
+	// Add custom environment, then the base test configuration for any key
+	// that neither the scenario nor .env.test sets.
 	for k, v := range tc.proxyEnv {
 		env = append(env, fmt.Sprintf("%s=%s", k, v))
 	}
+	env = appendBaseTestConfig(env, tc.proxyEnv, projectRoot)
 
 	tc.proxyCmd = exec.Command(binaryPath)
 	tc.proxyCmd.Dir = projectRoot // Run from project root so .env.test can be found
 	tc.proxyCmd.Env = env
 	tc.proxyCmd.Stdout = tc.proxyStdout
 	tc.proxyCmd.Stderr = tc.proxyStderr
-
-	if err := tc.proxyCmd.Start(); err != nil {
-		return fmt.Errorf("failed to start proxy: %w", err)
-	}
-
-	// Wait for proxy to be ready
-	if err := tc.waitForProxy(); err != nil {
-		_ = tc.StopProxy()
-		return err
-	}
-
 	return nil
 }
 
@@ -272,6 +324,39 @@ func (tc *TestContext) findProxyBinary() (binaryPath string, projectRoot string,
 	}
 
 	return buildPath, projectRoot, nil
+}
+
+// baseTestConfig is the configuration every proxy started by the harness
+// needs, matching docker-compose.yml. It used to live only in .env.test,
+// which is not committed (a global gitignore excludes .env.*), so CI had no
+// base configuration at all.
+var baseTestConfig = []struct{ key, value string }{
+	{"PG_BACKEND_URL", "postgres://testuser:testpass@localhost:5433/testdb?sslmode=disable"},
+	{"SHUNT_NODE_URL", "postgres://testuser:testpass@localhost:5434/testdb?sslmode=disable"},
+	{"REPORTER_TYPE", "postgres"},
+	{"REPORTER_DB_URL", "postgres://testuser:testpass@localhost:5435/testdb?sslmode=disable"},
+	{"VALKEY_CLUSTER_MODE", "false"},
+}
+
+// appendBaseTestConfig adds baseTestConfig entries to env for keys the
+// scenario (overrides) does not set. A key set in <projectRoot>/.env.test is
+// left to that file: the process environment wins over the file, so a default
+// added here would silently replace a local .env.test value.
+func appendBaseTestConfig(env []string, overrides map[string]string, projectRoot string) []string {
+	fromFile := map[string]string{}
+	if f, err := godotenv.Read(filepath.Join(projectRoot, ".env.test")); err == nil {
+		fromFile = f
+	}
+	for _, d := range baseTestConfig {
+		if _, ok := overrides[d.key]; ok {
+			continue
+		}
+		if _, ok := fromFile[d.key]; ok {
+			continue
+		}
+		env = append(env, d.key+"="+d.value)
+	}
+	return env
 }
 
 func fileExists(path string) bool {
@@ -370,6 +455,7 @@ func (tc *TestContext) ConnectDatabases() error {
 
 // DisconnectDatabases closes all database connections
 func (tc *TestContext) DisconnectDatabases() error {
+	tc.CloseRawSession()
 	if tc.fastDB != nil {
 		_ = tc.fastDB.Close()
 	}
@@ -542,6 +628,7 @@ func (tc *TestContext) RunConfigGenerator() error {
 	for k, v := range tc.proxyEnv {
 		env = append(env, fmt.Sprintf("%s=%s", k, v))
 	}
+	env = appendBaseTestConfig(env, tc.proxyEnv, projectRoot)
 
 	// Run the generator (it exits after generating)
 	cmd := exec.Command(binaryPath)
