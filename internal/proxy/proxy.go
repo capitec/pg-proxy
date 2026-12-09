@@ -275,14 +275,34 @@ func (p *Proxy) ListenAndServe() error {
 		}()
 	}
 
+	var backoff time.Duration
 	for {
 		clientConn, err := listener.Accept()
 		if err != nil {
-			slog.Error("failed to accept connection", "error", err)
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			// Without a pause, errors such as EMFILE (out of file descriptors)
+			// made this loop spin at 100% CPU and flood the log.
+			backoff = nextAcceptBackoff(backoff)
+			slog.Error("failed to accept connection", "error", err, "retry_in", backoff)
+			time.Sleep(backoff)
 			continue
 		}
+		backoff = 0
 		go p.handleConnection(clientConn)
 	}
+}
+
+// nextAcceptBackoff doubles the accept-retry delay from 5ms up to 1s.
+func nextAcceptBackoff(d time.Duration) time.Duration {
+	if d == 0 {
+		return 5 * time.Millisecond
+	}
+	if d *= 2; d > time.Second {
+		return time.Second
+	}
+	return d
 }
 
 // Close stops the proxy server.

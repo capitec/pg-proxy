@@ -353,3 +353,20 @@ func TestActiveConnsReadIsLocked(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestNextAcceptBackoff(t *testing.T) {
+	d := time.Duration(0)
+	want := []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond}
+	for _, w := range want {
+		d = nextAcceptBackoff(d)
+		if d != w {
+			t.Fatalf("got %v, want %v", d, w)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		d = nextAcceptBackoff(d)
+	}
+	if d != time.Second {
+		t.Fatalf("backoff not capped at 1s: %v", d)
+	}
+}
