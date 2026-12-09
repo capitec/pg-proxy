@@ -44,6 +44,89 @@ func TestTypAndAzpChecks(t *testing.T) {
 	}
 }
 
+// newRoleAuth builds an authenticator that requires role "db_reader".
+func (idp *testIdP) newRoleAuth(t *testing.T, audiences []string, clientID string) *KeycloakAuth {
+	t.Helper()
+	a, err := NewKeycloakAuth(KeycloakConfig{
+		DiscoveryURL:       idp.srv.URL + "/.well-known/openid-configuration",
+		AllowHTTPDiscovery: true,
+		Audiences:          audiences,
+		ClientID:           clientID,
+		AllowedRoles:       []string{"db_reader"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// EntraID puts app roles for the token's audience in a top-level roles claim.
+func TestEntraIDTopLevelRolesAccepted(t *testing.T) {
+	idp := newTestIdP(t)
+	a := idp.newRoleAuth(t, []string{testAudience}, "")
+	c := idp.claims()
+	c["roles"] = []interface{}{"db_reader"}
+	s, err := a.ValidateToken(context.Background(), idp.sign(t, jwt.SigningMethodRS256, idp.kid, c))
+	if err != nil {
+		t.Fatalf("EntraID token with top-level roles refused: %v", err)
+	}
+	if len(s.Roles) != 1 || s.Roles[0] != "db_reader" {
+		t.Fatalf("roles = %v", s.Roles)
+	}
+}
+
+// Without OIDC_CLIENT_ID, client roles are read under the (first) audience,
+// so existing Keycloak setups keep working; other clients' roles still don't count.
+func TestKeycloakClientRolesUnderAudienceWithoutClientID(t *testing.T) {
+	idp := newTestIdP(t)
+	a := idp.newRoleAuth(t, []string{testAudience, "second-aud"}, "")
+
+	c := idp.claims()
+	c["resource_access"] = map[string]interface{}{
+		testAudience: map[string]interface{}{"roles": []interface{}{"db_reader"}},
+	}
+	if _, err := a.ValidateToken(context.Background(), idp.sign(t, jwt.SigningMethodRS256, idp.kid, c)); err != nil {
+		t.Fatalf("client roles under resource_access[aud] refused: %v", err)
+	}
+
+	c = idp.claims()
+	c["resource_access"] = map[string]interface{}{
+		"other-client": map[string]interface{}{"roles": []interface{}{"db_reader"}},
+	}
+	if _, err := a.ValidateToken(context.Background(), idp.sign(t, jwt.SigningMethodRS256, idp.kid, c)); err == nil {
+		t.Fatal("another client's roles must not count")
+	}
+
+	// azp is not checked when OIDC_CLIENT_ID is only defaulted.
+	c = idp.claims()
+	c["azp"] = "some-frontend"
+	c["realm_access"] = map[string]interface{}{"roles": []interface{}{"db_reader"}}
+	if _, err := a.ValidateToken(context.Background(), idp.sign(t, jwt.SigningMethodRS256, idp.kid, c)); err != nil {
+		t.Fatalf("azp checked against a defaulted client ID: %v", err)
+	}
+}
+
+func TestExplicitClientIDOverridesAudienceForRoles(t *testing.T) {
+	idp := newTestIdP(t)
+	a := idp.newRoleAuth(t, []string{testAudience}, "pgproxy-client")
+	c := idp.claims()
+	c["resource_access"] = map[string]interface{}{
+		testAudience: map[string]interface{}{"roles": []interface{}{"db_reader"}},
+	}
+	if _, err := a.ValidateToken(context.Background(), idp.sign(t, jwt.SigningMethodRS256, idp.kid, c)); err == nil {
+		t.Fatal("with OIDC_CLIENT_ID set, roles under the audience's entry must not count")
+	}
+	c["resource_access"] = map[string]interface{}{
+		"pgproxy-client": map[string]interface{}{"roles": []interface{}{"db_reader"}},
+	}
+	if _, err := a.ValidateToken(context.Background(), idp.sign(t, jwt.SigningMethodRS256, idp.kid, c)); err != nil {
+		t.Fatalf("roles under resource_access[OIDC_CLIENT_ID] refused: %v", err)
+	}
+}
+
 func TestAzpNotCheckedWithoutClientID(t *testing.T) {
 	idp := newTestIdP(t)
 	a := idp.newAuth(t, 0)

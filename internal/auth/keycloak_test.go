@@ -278,7 +278,7 @@ func TestValidateToken(t *testing.T) {
 }
 
 func TestExtractRoles(t *testing.T) {
-	auth := &KeycloakAuth{config: KeycloakConfig{ClientID: "my-client"}}
+	auth := &KeycloakAuth{config: KeycloakConfig{ClientID: "my-client"}, roleClientID: "my-client"}
 
 	tests := []struct {
 		name     string
@@ -295,12 +295,11 @@ func TestExtractRoles(t *testing.T) {
 			expected: []string{"role1", "role2"},
 		},
 		{
-			// A top-level roles claim is not a grant for this client.
-			name: "top-level roles ignored",
+			name: "top-level roles",
 			claims: jwt.MapClaims{
 				"roles": []interface{}{"role3", "role4"},
 			},
-			expected: nil,
+			expected: []string{"role3", "role4"},
 		},
 		{
 			name: "other client's roles ignored",
