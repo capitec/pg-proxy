@@ -362,7 +362,7 @@ func TestQuoteIdentifier(t *testing.T) {
 		{
 			name: "reserved word (all lowercase)",
 			id:   "select",
-			want: "select", // Note: this doesn't check reserved words, just characters
+			want: "\"select\"", // reserved keywords must be quoted
 		},
 		{
 			name: "empty string",
