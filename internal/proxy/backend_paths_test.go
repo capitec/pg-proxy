@@ -69,6 +69,9 @@ func TestConnectBackend_PreferFallsBackToPlain(t *testing.T) {
 	if _, isTLS := c.(*tls.Conn); isTLS {
 		t.Fatal("fallback connection is TLS")
 	}
+	for deadline := time.Now().Add(2 * time.Second); conns.Load() < 2 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond) // the accept loop counts the redial asynchronously
+	}
 	if n := conns.Load(); n != 2 {
 		t.Fatalf("%d connections, want the SSL probe plus one plain redial", n)
 	}
