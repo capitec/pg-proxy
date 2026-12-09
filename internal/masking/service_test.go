@@ -78,8 +78,8 @@ WHERE table_schema != 'information_schema'`,
 			expected: true,
 		},
 		{
-			name: "tabs and newlines",
-			query: "SELECT\t*\nFROM\n\tinformation_schema.tables\nWHERE\ttable_schema = 'public'",
+			name:     "tabs and newlines",
+			query:    "SELECT\t*\nFROM\n\tinformation_schema.tables\nWHERE\ttable_schema = 'public'",
 			expected: true,
 		},
 		{
