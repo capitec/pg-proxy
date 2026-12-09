@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -122,6 +124,91 @@ func fingerprintQuery(query string) string {
 	// Hash the normalized query
 	hash := sha256.Sum256([]byte(normalized))
 	return hex.EncodeToString(hash[:16]) // Use first 16 bytes (32 hex chars)
+}
+
+// approvalCacheKey is the key an approval is cached under. It is scoped to the
+// database the decision was made against, and built from the query rather
+// than from fingerprintQuery, which is for logs and grouping and too coarse
+// to stand in for a decision:
+//   - fingerprintQuery upper-cases the text, so "small" and "SMALL" (two
+//     different quoted tables) shared an approval;
+//   - Normalize replaces every literal, so LIMIT 10 and LIMIT 1000000000, or
+//     generate_series(1,10) and generate_series(1,1e11), shared one too.
+//
+// The key therefore uses the normalized query with its case and spacing kept,
+// plus the literal values that set how many rows a query produces (see
+// approvalKeyLiterals). Other literals, e.g. in WHERE, still share a key.
+// A query that does not parse is keyed by its full text.
+//
+// The version prefix keeps entries written under older key schemes ("v2:",
+// keyed by the coarse fingerprint) from being read.
+func approvalCacheKey(database, query string) string {
+	material := strings.TrimSpace(query)
+	if normalized, err := pg_query.Normalize(query); err == nil {
+		material = normalizeInClauses(strings.TrimSpace(normalized))
+		if lits, err := approvalKeyLiterals(query); err == nil {
+			material += "\x00" + strings.Join(lits, "\x00")
+		} else {
+			material = strings.TrimSpace(query)
+		}
+	}
+	h := sha256.Sum256([]byte("v3\x00" + database + "\x00" + material))
+	return "v3:" + hex.EncodeToString(h[:16])
+}
+
+// approvalKeyLiterals returns, in a stable order, the constants that
+// pg_query.Normalize hides but that change how much work a query does: those
+// in LIMIT, OFFSET and FETCH FIRST clauses, and those among the arguments of
+// set-returning functions in FROM (generate_series, unnest, ...).
+//
+// Parameters ($1) are not values here: a prepared statement's LIMIT $1 is
+// bound later and is not part of the key.
+func approvalKeyLiterals(query string) ([]string, error) {
+	tree, err := pg_query.ParseToJSON(query)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(strings.NewReader(tree))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return nil, err
+	}
+	var out []string
+	collectKeyLiterals(root, false, &out)
+	return out, nil
+}
+
+// collectKeyLiterals walks a pg_query JSON tree in sorted-key order. Inside a
+// LIMIT/OFFSET expression or a RangeFunction (a function call in FROM) every
+// A_Const is recorded, without its location.
+func collectKeyLiterals(node any, capture bool, out *[]string) {
+	switch n := node.(type) {
+	case []any:
+		for _, item := range n {
+			collectKeyLiterals(item, capture, out)
+		}
+	case map[string]any:
+		if c, ok := n["A_Const"].(map[string]any); ok && capture {
+			v := make(map[string]any, len(c))
+			for k, val := range c {
+				if k != "location" {
+					v[k] = val
+				}
+			}
+			b, _ := json.Marshal(v) // map keys are sorted
+			*out = append(*out, string(b))
+			return
+		}
+		keys := make([]string, 0, len(n))
+		for k := range n {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			collectKeyLiterals(n[k], capture || k == "limitCount" || k == "limitOffset" || k == "RangeFunction", out)
+		}
+	}
 }
 
 // normalizeInClauses replaces variable-length IN clause placeholders with a single marker
