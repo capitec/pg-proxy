@@ -41,6 +41,10 @@ const (
 	reasonStarUnaddressable    = "star_expansion_unaddressable"
 	reasonAliasColumnList      = "alias_column_list_unknown_columns"
 	reasonDynamicSQLFunction   = "dynamic_sql_function"
+	// reasonAggregateOnSensitive: sum/avg/stddev/variance over a sensitive
+	// column. Over a group of one row the result is the stored value. It is
+	// not masked (that would break legitimate reporting), only reported.
+	reasonAggregateOnSensitive = "aggregate_on_sensitive"
 )
 
 // noDataStatements are statement types that cannot return table data.
@@ -236,6 +240,9 @@ func (rw *astRewrite) processSelect(sel *pg_query.SelectStmt, outer *scopeLevel,
 			continue
 		}
 		a := analyzeExpr(rt.Val, lvl)
+		if a.aggregateOnSensitive && !a.sensitive() {
+			rw.unverify(reasonAggregateOnSensitive)
+		}
 		if a.sensitive() {
 			name := rt.Name
 			if name == "" {
@@ -270,6 +277,9 @@ func (rw *astRewrite) processValues(lists []*pg_query.Node, lvl *scopeLevel) []s
 		}
 		for i, item := range list.Items {
 			a := analyzeExpr(item, lvl)
+			if a.aggregateOnSensitive && !a.sensitive() {
+				rw.unverify(reasonAggregateOnSensitive)
+			}
 			if a.sensitive() {
 				newVal, info := rw.maskExpr(item, a, fmt.Sprintf("column%d", i+1))
 				list.Items[i] = newVal
@@ -412,7 +422,7 @@ func (rw *astRewrite) fromItem(node *pg_query.Node, visible []*relation, outer *
 func (rw *astRewrite) checkFromExpression(node *pg_query.Node, visible []*relation, outer *scopeLevel, ctes *cteScope) {
 	scope := &scopeLevel{items: visible, parent: outer, ctes: ctes}
 	a := analyzeExpr(node, scope)
-	if a.sensitive() {
+	if a.sensitive() || a.aggregateOnSensitive {
 		rw.unverify(reasonFromFunctionValue)
 	}
 	for _, sl := range a.sublinks {

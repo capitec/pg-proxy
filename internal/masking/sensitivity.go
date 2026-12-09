@@ -315,10 +315,29 @@ func resolveColumnRef(cr *pg_query.ColumnRef, lvl *scopeLevel) colResolution {
 	}
 }
 
-// safeAggregates return a statistic rather than a stored value. min and max are
-// deliberately absent: they return one of the input values verbatim.
+// safeAggregates return a statistic rather than a stored value, so their
+// result is not masked. min and max are deliberately absent: they return one
+// of the input values verbatim.
+//
+// Only count is unconditionally safe. Every other entry is in
+// valueAggregates: over a group of one row (sum(salary) WHERE id = 5) it
+// returns the stored value itself, so applied to a sensitive column it puts
+// the query on the unverified path (reasonAggregateOnSensitive).
 var safeAggregates = map[string]bool{
 	"count":       true,
+	"sum":         true,
+	"avg":         true,
+	"stddev":      true,
+	"stddev_pop":  true,
+	"stddev_samp": true,
+	"variance":    true,
+	"var_pop":     true,
+	"var_samp":    true,
+}
+
+// valueAggregates are the safeAggregates whose result can equal a stored
+// value. See safeAggregates.
+var valueAggregates = map[string]bool{
 	"sum":         true,
 	"avg":         true,
 	"stddev":      true,
@@ -351,6 +370,11 @@ type exprAnalysis struct {
 	cols     map[string]*sensitiveCol
 	wholeRow bool
 	sublinks []*pg_query.SubLink // sublinks whose output can reach the result
+
+	// aggregateOnSensitive is set when a value aggregate (sum, avg, ...)
+	// reads a sensitive column. The result is not masked, but it cannot be
+	// proven safe either.
+	aggregateOnSensitive bool
 }
 
 func (a *exprAnalysis) sensitive() bool { return len(a.cols) > 0 || a.wholeRow }
@@ -393,6 +417,17 @@ func analyzeExpr(node *pg_query.Node, lvl *scopeLevel) *exprAnalysis {
 			return false
 		case *pg_query.Node_FuncCall:
 			if name, builtin := funcName(v.FuncCall); builtin && safeAggregates[name] {
+				// The aggregate's result is not masked, but its arguments
+				// are still examined: a subquery among them is masked at
+				// its source, and a value aggregate over a sensitive
+				// column is reported.
+				for _, arg := range v.FuncCall.Args {
+					inner := analyzeExpr(arg, lvl)
+					a.sublinks = append(a.sublinks, inner.sublinks...)
+					if valueAggregates[name] && (inner.sensitive() || inner.aggregateOnSensitive) {
+						a.aggregateOnSensitive = true
+					}
+				}
 				return false
 			}
 		case *pg_query.Node_NullTest:
