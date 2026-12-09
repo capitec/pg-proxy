@@ -139,31 +139,32 @@ func main() {
 	backendTLSConfig, shuntTLSConfig := initBackendTLS(cfg, backendSSLMode, shuntSSLMode)
 
 	proxyCfg := proxy.Config{
-		ListenAddr:          cfg.ListenAddr,
-		BackendAddr:         parseBackendAddr(cfg.BackendURL),
-		BackendSSLMode:      backendSSLMode,
-		BackendUser:         backendUser,
-		BackendPassword:     backendPassword,
-		BackendDatabase:     backendDatabase,
-		ShuntAddr:           parseBackendAddr(cfg.ShuntNodeURL),
-		ShuntSSLMode:        shuntSSLMode,
-		ShuntUser:           shuntUser,
-		ShuntPassword:       shuntPassword,
-		ShuntDatabase:       shuntDatabase,
-		Mode:                cfg.Mode,
-		Analyzer:            analyzer,
-		Cache:               approvalCache,
-		Reporter:            rep,
-		MetricsReporter:     metricsRep,
-		TLSConfig:           tlsConfig,
-		BackendTLSConfig:    backendTLSConfig,
-		ShuntTLSConfig:      shuntTLSConfig,
-		RequireClientTLS:    cfg.RequireClientTLS,
-		MaxConnsPerIPPerMin: cfg.MaxConnsPerIPPerMin,
-		MaxMessageSize:      uint32(cfg.MaxMessageSizeMB) * 1024 * 1024,
-		StoreRawQuery:       cfg.StoreRawQuery,
-		AllowMD5Auth:        cfg.AllowMD5Auth,
+		ListenAddr:                   cfg.ListenAddr,
+		BackendAddr:                  parseBackendAddr(cfg.BackendURL),
+		BackendSSLMode:               backendSSLMode,
+		BackendUser:                  backendUser,
+		BackendPassword:              backendPassword,
+		BackendDatabase:              backendDatabase,
+		ShuntAddr:                    parseBackendAddr(cfg.ShuntNodeURL),
+		ShuntSSLMode:                 shuntSSLMode,
+		ShuntUser:                    shuntUser,
+		ShuntPassword:                shuntPassword,
+		ShuntDatabase:                shuntDatabase,
+		Mode:                         cfg.Mode,
+		Analyzer:                     analyzer,
+		Cache:                        approvalCache,
+		Reporter:                     rep,
+		MetricsReporter:              metricsRep,
+		TLSConfig:                    tlsConfig,
+		BackendTLSConfig:             backendTLSConfig,
+		ShuntTLSConfig:               shuntTLSConfig,
+		RequireClientTLS:             cfg.RequireClientTLS,
+		MaxConnsPerIPPerMin:          cfg.MaxConnsPerIPPerMin,
+		MaxMessageSize:               uint32(cfg.MaxMessageSizeMB) * 1024 * 1024,
+		StoreRawQuery:                cfg.StoreRawQuery,
+		AllowMD5Auth:                 cfg.AllowMD5Auth,
 		AllowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
+		AnalysisFailClosed:           cfg.AnalysisFailureMode == config.AnalysisFailClosed,
 	}
 	if masker != nil {
 		proxyCfg.Masker = masker
@@ -171,6 +172,13 @@ func main() {
 	if authenticator != nil {
 		proxyCfg.Authenticator = authenticator
 		proxyCfg.AllowedDatabases = cfg.OIDCAllowedDatabases
+		proxyCfg.Session = proxy.SessionPolicy{
+			AllowJWTWithoutTLS: cfg.AllowJWTWithoutTLS,
+			MaxSessionLifetime: cfg.MaxSessionLifetime,
+			RoleClaim:          cfg.OIDCRoleClaim,
+			RoleMap:            cfg.OIDCRoleMap,
+			AllowedPGRoles:     cfg.OIDCAllowedPGRoles,
+		}
 	}
 	if queryFilter != nil {
 		proxyCfg.QueryFilter = queryFilter
@@ -202,6 +210,18 @@ func main() {
 	}
 	if cfg.AuthEnabled && len(cfg.OIDCAllowedDatabases) == 0 {
 		slog.Warn("SECURITY: OIDC_ALLOWED_DATABASES not set — JWT users can access any database the service account can reach")
+	}
+	if cfg.AuthEnabled && cfg.AllowJWTWithoutTLS {
+		slog.Warn("SECURITY: ALLOW_JWT_WITHOUT_TLS=true — clients may send their JWT over an unencrypted connection")
+	}
+	if cfg.AuthEnabled && cfg.OIDCAllowHTTPDiscovery {
+		slog.Warn("SECURITY: OIDC_ALLOW_HTTP_DISCOVERY=true — the OIDC discovery document may be fetched over plain http")
+	}
+	if cfg.AuthEnabled && cfg.OIDCRoleClaim == "" {
+		slog.Info("JWT users share the backend service role; server activity views and backend signal functions are refused (set OIDC_ROLE_CLAIM for per-user roles)")
+	}
+	if cfg.AnalysisEnabled && cfg.AnalysisFailureMode == config.AnalysisFailClosed {
+		slog.Warn("ANALYSIS_FAILURE_MODE=closed — queries are refused whenever LLM analysis fails or times out")
 	}
 	if !cfg.TLSEnabled {
 		slog.Warn("SECURITY: client TLS is disabled — connections are unencrypted")
@@ -517,6 +537,7 @@ func initMasking(ctx context.Context, cfg *config.Config, db *sql.DB, metadataCa
 		InferenceCache:   inferenceCache, // Cache LLM-inferred masking decisions
 		DatabaseName:     dbName,         // Masking operates on single database extracted from BackendURL
 		MetadataCacheTTL: cfg.MetadataCacheTTL,
+		UnsafeMode:       cfg.MaskingUnsafeMode,
 	}, cfg)
 	if err != nil {
 		slog.Warn("failed to create masking service, masking disabled", "error", err)
@@ -559,11 +580,13 @@ func initAuth(ctx context.Context, cfg *config.Config) proxy.Authenticator {
 	}
 
 	keycloakAuth, err := auth.NewKeycloakAuth(auth.KeycloakConfig{
-		DiscoveryURL:   cfg.OIDCDiscoveryURL,
-		IssuerOverride: cfg.OIDCIssuerOverride,
-		Audiences:      cfg.OIDCAudiences,
-		AllowedRoles:   cfg.OIDCAllowedRoles,
-		CertPath:       cfg.OIDCCertPath,
+		DiscoveryURL:       cfg.OIDCDiscoveryURL,
+		IssuerOverride:     cfg.OIDCIssuerOverride,
+		Audiences:          cfg.OIDCAudiences,
+		AllowedRoles:       cfg.OIDCAllowedRoles,
+		CertPath:           cfg.OIDCCertPath,
+		ClientID:           cfg.OIDCClientID,
+		AllowHTTPDiscovery: cfg.OIDCAllowHTTPDiscovery,
 	})
 	if err != nil {
 		slog.Error("failed to create Keycloak auth", "error", err)
@@ -580,6 +603,9 @@ func initAuth(ctx context.Context, cfg *config.Config) proxy.Authenticator {
 		"audiences", cfg.OIDCAudiences,
 		"allowed_roles", cfg.OIDCAllowedRoles,
 		"allowed_databases", cfg.OIDCAllowedDatabases,
+		"client_id", cfg.OIDCClientID,
+		"role_claim", cfg.OIDCRoleClaim,
+		"allowed_pg_roles", cfg.OIDCAllowedPGRoles,
 	)
 
 	return &keycloakAuthAdapter{auth: keycloakAuth}

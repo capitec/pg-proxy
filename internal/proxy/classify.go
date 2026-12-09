@@ -150,6 +150,154 @@ func scanNode(n any) nodeFacts {
 	return f
 }
 
+// sessionRisks are the statements that matter when every JWT user shares one
+// backend role, or runs as a role the proxy assigned.
+type sessionRisks struct {
+	// serverActivity: reads pg_stat_activity, pg_stat_statements or the
+	// pg_stat_get_activity / pg_stat_get_backend_* functions, or signals a
+	// backend (pg_terminate_backend, pg_cancel_backend, pg_signal_backend).
+	serverActivity bool
+	// changesRole: SET/RESET ROLE, SET/RESET SESSION AUTHORIZATION,
+	// set_config('role'|'session_authorization', ...), or DISCARD ALL
+	// (which resets the session authorization).
+	changesRole bool
+	// opaqueCode: a DO block, whose body is not parsed here and could do
+	// any of the above.
+	opaqueCode bool
+	// changesAppName: SET/RESET application_name or set_config of it.
+	changesAppName bool
+	// changesSearchPath: SET/RESET search_path (including SET SCHEMA) or
+	// set_config of it.
+	changesSearchPath bool
+}
+
+// Relations and functions that expose or act on other sessions.
+var serverActivityRelations = map[string]bool{
+	"pg_stat_activity":   true,
+	"pg_stat_statements": true,
+}
+
+func isServerActivityFunction(name string) bool {
+	switch name {
+	case "pg_stat_activity", "pg_stat_statements", "pg_stat_get_activity",
+		"pg_terminate_backend", "pg_cancel_backend", "pg_signal_backend":
+		return true
+	}
+	return strings.HasPrefix(name, "pg_stat_get_backend_")
+}
+
+// classifySessionRisks parses query and reports the session risks it
+// carries. ok is false when the query cannot be parsed. Names are compared
+// after parsing, so schema qualification, quoting and case do not matter.
+func classifySessionRisks(query string) (r sessionRisks, ok bool) {
+	raw, err := pg_query.ParseToJSON(query)
+	if err != nil {
+		return sessionRisks{}, false
+	}
+	var tree any
+	if err := json.Unmarshal([]byte(raw), &tree); err != nil {
+		return sessionRisks{}, false
+	}
+	setting := func(name string) {
+		switch strings.ToLower(name) {
+		case "role", "session_authorization":
+			r.changesRole = true
+		case "application_name":
+			r.changesAppName = true
+		case "search_path":
+			r.changesSearchPath = true
+		}
+	}
+	var walk func(v any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, child := range t {
+				node, _ := child.(map[string]any)
+				switch k {
+				case "RangeVar":
+					if node != nil {
+						name, _ := node["relname"].(string)
+						if serverActivityRelations[strings.ToLower(name)] {
+							r.serverActivity = true
+						}
+					}
+				case "FuncCall":
+					if node != nil {
+						name := lastNamePart(node["funcname"])
+						if isServerActivityFunction(name) {
+							r.serverActivity = true
+						}
+						if name == "set_config" {
+							if arg, ok := constStringArg(node["args"]); ok {
+								setting(arg)
+							} else {
+								// The setting name is computed at run time.
+								r.changesRole, r.changesAppName, r.changesSearchPath = true, true, true
+							}
+						}
+					}
+				case "VariableSetStmt":
+					if node != nil {
+						if name, _ := node["name"].(string); name != "" {
+							setting(name)
+						}
+					}
+				case "DiscardStmt":
+					if node != nil {
+						if target, _ := node["target"].(string); target == "DISCARD_ALL" {
+							r.changesRole = true
+						}
+					}
+				case "DoStmt":
+					r.opaqueCode = true
+				}
+				walk(child)
+			}
+		case []any:
+			for _, child := range t {
+				walk(child)
+			}
+		}
+	}
+	walk(tree)
+	return r, true
+}
+
+// lastNamePart returns the final element of a parse-tree name list such as
+// FuncCall.funcname, lower-cased.
+func lastNamePart(v any) string {
+	parts, _ := v.([]any)
+	if len(parts) == 0 {
+		return ""
+	}
+	last, _ := parts[len(parts)-1].(map[string]any)
+	str, _ := last["String"].(map[string]any)
+	name, _ := str["sval"].(string)
+	return strings.ToLower(name)
+}
+
+// constStringArg returns the first argument of a function call when it is a
+// string constant, possibly cast (set_config('role'::text, ...)).
+func constStringArg(v any) (string, bool) {
+	args, _ := v.([]any)
+	if len(args) == 0 {
+		return "", false
+	}
+	arg, _ := args[0].(map[string]any)
+	for {
+		tc, ok := arg["TypeCast"].(map[string]any)
+		if !ok {
+			break
+		}
+		arg, _ = tc["arg"].(map[string]any)
+	}
+	c, _ := arg["A_Const"].(map[string]any)
+	sv, _ := c["sval"].(map[string]any)
+	s, ok := sv["sval"].(string)
+	return s, ok
+}
+
 func isSystemRangeVar(rv map[string]any) bool {
 	schema, _ := rv["schemaname"].(string)
 	if schema != "" {

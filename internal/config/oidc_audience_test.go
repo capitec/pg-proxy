@@ -21,6 +21,7 @@ func TestLoadFromEnv_OIDCAudienceRequired(t *testing.T) {
 		t.Setenv("OIDC_AUTH", "true")
 		t.Setenv("OIDC_DISCOVERY_URL", "https://idp.example/.well-known/openid-configuration")
 		t.Setenv("OIDC_AUDIENCE", "pgproxy")
+		t.Setenv("ALLOW_JWT_WITHOUT_TLS", "true")
 		if _, err := LoadFromEnv(); err != nil {
 			t.Fatal(err)
 		}

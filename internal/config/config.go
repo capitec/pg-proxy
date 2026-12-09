@@ -192,6 +192,16 @@ type Config struct {
 	// MaskingConfigPath is the path to masking rules YAML file (empty = use defaults)
 	MaskingConfigPath string
 
+	// MaskingUnsafeMode decides what happens to a query masking cannot prove
+	// safe (MASKING_UNSAFE_MODE): "allow" (default) logs masking_unverified
+	// and forwards it, "refuse" rejects it.
+	MaskingUnsafeMode string
+
+	// AnalysisFailureMode decides what happens when the LLM analysis call
+	// fails or times out (ANALYSIS_FAILURE_MODE): "open" (default) allows
+	// the query and logs, "closed" refuses it.
+	AnalysisFailureMode string
+
 	// MetadataCacheTTL is the TTL for cached table metadata (column names/types)
 	// Default: 1h. Set to 0 to disable caching. Format: "1h", "30m", "24h"
 	MetadataCacheTTL time.Duration
@@ -230,6 +240,38 @@ type Config struct {
 
 	// OIDCCertPath is the path to a custom CA certificate for TLS verification
 	OIDCCertPath string
+
+	// OIDCClientID is this proxy's OIDC client ID (OIDC_CLIENT_ID). Client
+	// roles are read from resource_access[OIDCClientID].roles and the token's
+	// azp claim, when present, must equal it.
+	OIDCClientID string
+
+	// OIDCAllowHTTPDiscovery permits a plain-http OIDC_DISCOVERY_URL
+	// (OIDC_ALLOW_HTTP_DISCOVERY). Development only.
+	OIDCAllowHTTPDiscovery bool
+
+	// AllowJWTWithoutTLS lets clients send a JWT over a connection that is
+	// not TLS (ALLOW_JWT_WITHOUT_TLS). Off by default: the token is a bearer
+	// credential and is sent in cleartext.
+	AllowJWTWithoutTLS bool
+
+	// OIDCRoleClaim names the token claim that selects a per-user Postgres
+	// role (OIDC_ROLE_CLAIM). Empty disables per-user roles: every JWT user
+	// shares the backend service role.
+	OIDCRoleClaim string
+
+	// OIDCRoleMap maps claim values to Postgres roles (OIDC_ROLE_MAP,
+	// "claimvalue=pgrole,..."). A claim value with no entry is used as the
+	// role name itself.
+	OIDCRoleMap map[string]string
+
+	// OIDCAllowedPGRoles lists the Postgres roles the proxy may SET ROLE to
+	// (OIDC_ALLOWED_PG_ROLES). Required when OIDCRoleClaim is set.
+	OIDCAllowedPGRoles []string
+
+	// MaxSessionLifetime caps how long a JWT session may stay open
+	// (MAX_SESSION_LIFETIME). 0 means until the token's exp.
+	MaxSessionLifetime time.Duration
 
 	// TLS settings for client connections
 	// TLSEnabled enables TLS for client connections to the proxy
@@ -388,18 +430,26 @@ func LoadFromEnv() (*Config, error) {
 		AnalysisEnabled:                 env.boolean("ANALYSIS_ENABLED", true),
 		MaskingEnabled:                  env.boolean("MASKING_ENABLED", false),
 		MaskingConfigPath:               os.Getenv("MASKING_CONFIG_PATH"),
+		MaskingUnsafeMode:               strings.ToLower(strings.TrimSpace(getEnvOrDefault("MASKING_UNSAFE_MODE", MaskingUnsafeAllow))),
+		AnalysisFailureMode:             strings.ToLower(strings.TrimSpace(getEnvOrDefault("ANALYSIS_FAILURE_MODE", AnalysisFailOpen))),
 		MetadataCacheTTL:                env.duration("METADATA_CACHE_TTL", 1*time.Hour),
 		ConfigGeneratorMode:             env.boolean("CONFIG_GENERATOR_MODE", false),
 		ConfigGeneratorSchemas:          parseSchemaList(os.Getenv("CONFIG_GENERATOR_SCHEMAS")),
 		ShuntNodeURL:                    shuntNodeURL,
 		// OIDC Authentication
-		AuthEnabled:          env.boolean("OIDC_AUTH", false),
-		OIDCDiscoveryURL:     os.Getenv("OIDC_DISCOVERY_URL"),
-		OIDCIssuerOverride:   os.Getenv("OIDC_ISSUER_OVERRIDE"),
-		OIDCAudiences:        splitAndTrim(os.Getenv("OIDC_AUDIENCE")),
-		OIDCAllowedRoles:     splitAndTrim(os.Getenv("OIDC_ALLOWED_ROLES")),
-		OIDCAllowedDatabases: splitAndTrim(os.Getenv("OIDC_ALLOWED_DATABASES")),
-		OIDCCertPath:         os.Getenv("OIDC_CERT_PATH"),
+		AuthEnabled:            env.boolean("OIDC_AUTH", false),
+		OIDCDiscoveryURL:       os.Getenv("OIDC_DISCOVERY_URL"),
+		OIDCIssuerOverride:     os.Getenv("OIDC_ISSUER_OVERRIDE"),
+		OIDCAudiences:          splitAndTrim(os.Getenv("OIDC_AUDIENCE")),
+		OIDCAllowedRoles:       splitAndTrim(os.Getenv("OIDC_ALLOWED_ROLES")),
+		OIDCAllowedDatabases:   splitAndTrim(os.Getenv("OIDC_ALLOWED_DATABASES")),
+		OIDCCertPath:           os.Getenv("OIDC_CERT_PATH"),
+		OIDCClientID:           strings.TrimSpace(os.Getenv("OIDC_CLIENT_ID")),
+		OIDCAllowHTTPDiscovery: env.boolean("OIDC_ALLOW_HTTP_DISCOVERY", false),
+		AllowJWTWithoutTLS:     env.boolean("ALLOW_JWT_WITHOUT_TLS", false),
+		OIDCRoleClaim:          strings.TrimSpace(os.Getenv("OIDC_ROLE_CLAIM")),
+		OIDCAllowedPGRoles:     splitAndTrim(os.Getenv("OIDC_ALLOWED_PG_ROLES")),
+		MaxSessionLifetime:     env.duration("MAX_SESSION_LIFETIME", 0),
 		// TLS
 		TLSEnabled:                   env.boolean("TLS_ENABLED", false),
 		TLSCertPath:                  os.Getenv("TLS_CERT_PATH"),
@@ -478,6 +528,27 @@ func LoadFromEnv() (*Config, error) {
 	// client application would be accepted here.
 	if cfg.AuthEnabled && len(cfg.OIDCAudiences) == 0 {
 		return nil, fmt.Errorf("OIDC_AUDIENCE is required when OIDC_AUTH is true")
+	}
+	// A JWT is a bearer credential; without client TLS every login would be
+	// refused, so say so at startup instead.
+	if cfg.AuthEnabled && !cfg.TLSEnabled && !cfg.AllowJWTWithoutTLS {
+		return nil, fmt.Errorf("OIDC_AUTH=true requires TLS_ENABLED=true (or ALLOW_JWT_WITHOUT_TLS=true when TLS is terminated in front of the proxy)")
+	}
+	if err := validateRoleSettings(cfg); err != nil {
+		return nil, err
+	}
+	if cfg.MaxSessionLifetime < 0 {
+		return nil, fmt.Errorf("invalid MAX_SESSION_LIFETIME: %s (must not be negative)", cfg.MaxSessionLifetime)
+	}
+	switch cfg.MaskingUnsafeMode {
+	case MaskingUnsafeAllow, MaskingUnsafeRefuse:
+	default:
+		return nil, fmt.Errorf("invalid MASKING_UNSAFE_MODE: %q (must be 'allow' or 'refuse')", cfg.MaskingUnsafeMode)
+	}
+	switch cfg.AnalysisFailureMode {
+	case AnalysisFailOpen, AnalysisFailClosed:
+	default:
+		return nil, fmt.Errorf("invalid ANALYSIS_FAILURE_MODE: %q (must be 'open' or 'closed')", cfg.AnalysisFailureMode)
 	}
 
 	// Validate TLS settings
@@ -595,6 +666,49 @@ func LoadFromEnv() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// Values of MASKING_UNSAFE_MODE and ANALYSIS_FAILURE_MODE.
+const (
+	MaskingUnsafeAllow  = "allow"
+	MaskingUnsafeRefuse = "refuse"
+	AnalysisFailOpen    = "open"
+	AnalysisFailClosed  = "closed"
+)
+
+// validateRoleSettings parses OIDC_ROLE_MAP and checks the per-user role
+// settings belong together.
+func validateRoleSettings(cfg *Config) error {
+	rawMap := strings.TrimSpace(os.Getenv("OIDC_ROLE_MAP"))
+	if rawMap != "" {
+		cfg.OIDCRoleMap = make(map[string]string)
+		for _, pair := range splitAndTrim(rawMap) {
+			k, v, ok := strings.Cut(pair, "=")
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if !ok || k == "" || v == "" {
+				return fmt.Errorf("invalid OIDC_ROLE_MAP entry %q (must be claimvalue=pgrole)", pair)
+			}
+			cfg.OIDCRoleMap[k] = v
+		}
+	}
+	for _, r := range cfg.OIDCAllowedPGRoles {
+		if strings.ContainsRune(r, 0) || len(r) > 63 {
+			return fmt.Errorf("invalid role %q in OIDC_ALLOWED_PG_ROLES", r)
+		}
+	}
+	if cfg.OIDCRoleClaim == "" {
+		if len(cfg.OIDCRoleMap) > 0 || len(cfg.OIDCAllowedPGRoles) > 0 {
+			return fmt.Errorf("OIDC_ROLE_MAP and OIDC_ALLOWED_PG_ROLES require OIDC_ROLE_CLAIM")
+		}
+		return nil
+	}
+	if !cfg.AuthEnabled {
+		return fmt.Errorf("OIDC_ROLE_CLAIM requires OIDC_AUTH=true")
+	}
+	if len(cfg.OIDCAllowedPGRoles) == 0 {
+		return fmt.Errorf("OIDC_ALLOWED_PG_ROLES is required when OIDC_ROLE_CLAIM is set")
+	}
+	return nil
 }
 
 // validateBackendTLS checks if a database URL has proper TLS verification enabled.
