@@ -906,3 +906,25 @@ func TestQueryClassificationBypasses(t *testing.T) {
 		})
 	}
 }
+
+func TestReplaceStartupCredentialsDropsPrivilegedParams(t *testing.T) {
+	var body []byte
+	body = binary.BigEndian.AppendUint32(body, 196608)
+	for _, kv := range [][2]string{
+		{"user", "alice"}, {"database", "sales"}, {"replication", "database"},
+		{"options", "-c default_transaction_read_only=off"}, {"_pq_.x", "1"}, {"TimeZone", "UTC"},
+	} {
+		body = append(append(append(append(body, kv[0]...), 0), kv[1]...), 0)
+	}
+	body = append(body, 0)
+
+	got := parseStartupParams(replaceStartupCredentials(body, "svc", "sales", "a@example.com"))
+	for _, k := range []string{"replication", "options", "_pq_.x"} {
+		if _, ok := got.Options[k]; ok {
+			t.Errorf("parameter %q was forwarded", k)
+		}
+	}
+	if got.Options["TimeZone"] != "UTC" || got.User != "svc" || got.Options["database"] != "sales" {
+		t.Errorf("unexpected params: %v", got.Options)
+	}
+}

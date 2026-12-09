@@ -734,7 +734,7 @@ func (p *Proxy) proxyStartupPhase(clientConn, serverConn net.Conn) (string, erro
 		return "", err
 	}
 	startupLen := binary.BigEndian.Uint32(lenBuf)
-	if startupLen < minStartupMessageLen || startupLen > p.msgSizeLimit() {
+	if startupLen < minStartupMessageLen || startupLen > maxStartupPacketLen {
 		return "", fmt.Errorf("invalid startup message size: %d", startupLen)
 	}
 
@@ -756,7 +756,7 @@ func (p *Proxy) proxyStartupPhase(clientConn, serverConn net.Conn) (string, erro
 			return "", err
 		}
 		startupLen = binary.BigEndian.Uint32(lenBuf)
-		if startupLen < minStartupMessageLen || startupLen > p.msgSizeLimit() {
+		if startupLen < minStartupMessageLen || startupLen > maxStartupPacketLen {
 			return "", fmt.Errorf("invalid startup message size: %d", startupLen)
 		}
 		startupBody = make([]byte, startupLen-4)
@@ -951,7 +951,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 		return nil, nil, nil, fmt.Errorf("failed to read startup length: %w", err)
 	}
 	startupLen := binary.BigEndian.Uint32(lenBuf)
-	if startupLen < minStartupMessageLen || startupLen > p.msgSizeLimit() {
+	if startupLen < minStartupMessageLen || startupLen > maxStartupPacketLen {
 		return nil, nil, nil, fmt.Errorf("invalid startup message size: %d", startupLen)
 	}
 
@@ -973,7 +973,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 			return nil, nil, nil, fmt.Errorf("failed to read startup length after SSL: %w", err)
 		}
 		startupLen = binary.BigEndian.Uint32(lenBuf)
-		if startupLen < minStartupMessageLen || startupLen > p.msgSizeLimit() {
+		if startupLen < minStartupMessageLen || startupLen > maxStartupPacketLen {
 			return nil, nil, nil, fmt.Errorf("invalid startup message size: %d", startupLen)
 		}
 		startupBody = make([]byte, startupLen-4)
@@ -1013,7 +1013,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 	}
 
 	msgLen := binary.BigEndian.Uint32(header[1:5])
-	if msgLen < 4 || msgLen > p.msgSizeLimit() {
+	if msgLen < 4 || msgLen > maxPreAuthPasswordLen {
 		return nil, nil, nil, fmt.Errorf("invalid password message size: %d", msgLen)
 	}
 
@@ -1102,8 +1102,10 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 		"backend_url_database", p.backendDatabase,
 	)
 
-	// Replace only credentials, NOT database (pass empty string to preserve client's choice)
-	modifiedStartup := replaceStartupCredentials(startupBody, p.backendUser, "", authSession.GetEmail())
+	// Replace credentials and forward the database that was checked above.
+	// It must be explicit: an omitted database would make Postgres connect
+	// to the database named after the service account instead.
+	modifiedStartup := replaceStartupCredentials(startupBody, p.backendUser, actualDatabase, authSession.GetEmail())
 
 	// Log startup params
 	logStartupParams(modifiedStartup)
@@ -1595,6 +1597,14 @@ func generateNonce() string {
 	}
 	return base64.StdEncoding.EncodeToString(b)
 }
+
+// Limits on what an unauthenticated client can make the proxy allocate.
+// 10000 is PostgreSQL's own MAX_STARTUP_PACKET_LENGTH; the password message
+// carries a JWT, which is a few KiB.
+const (
+	maxStartupPacketLen   = 10000
+	maxPreAuthPasswordLen = 64 * 1024
+)
 
 // maxSCRAMIterations bounds the PBKDF2 work a backend can make the proxy do.
 // Postgres uses 4096 by default (scram_iterations).
