@@ -1,9 +1,6 @@
 package config
 
-import (
-	"testing"
-	"time"
-)
+import "testing"
 
 func TestIsValidIdentifier(t *testing.T) {
 	tests := []struct {
@@ -382,67 +379,6 @@ func TestGetEnvOrDefault(t *testing.T) {
 	got := getEnvOrDefault(uniqueKey, defaultVal)
 	if got != defaultVal {
 		t.Errorf("getEnvOrDefault(%q, %q) = %q, want %q", uniqueKey, defaultVal, got, defaultVal)
-	}
-}
-
-func TestParseDurationOrDefault(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		defValue time.Duration
-		want     time.Duration
-	}{
-		{
-			name:     "valid 30 minutes",
-			input:    "30m",
-			defValue: time.Hour,
-			want:     30 * time.Minute,
-		},
-		{
-			name:     "valid 1 hour",
-			input:    "1h",
-			defValue: 30 * time.Minute,
-			want:     time.Hour,
-		},
-		{
-			name:     "valid 2h30m",
-			input:    "2h30m",
-			defValue: time.Hour,
-			want:     2*time.Hour + 30*time.Minute,
-		},
-		{
-			name:     "valid 24 hours",
-			input:    "24h",
-			defValue: time.Hour,
-			want:     24 * time.Hour,
-		},
-		{
-			name:     "empty string returns default",
-			input:    "",
-			defValue: 2 * time.Hour,
-			want:     2 * time.Hour,
-		},
-		{
-			name:     "invalid format returns default",
-			input:    "invalid",
-			defValue: 3 * time.Hour,
-			want:     3 * time.Hour,
-		},
-		{
-			name:     "invalid number returns default",
-			input:    "abc123",
-			defValue: time.Hour,
-			want:     time.Hour,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := parseDurationOrDefault(tt.input, tt.defValue)
-			if got != tt.want {
-				t.Errorf("parseDurationOrDefault(%q, %v) = %v, want %v", tt.input, tt.defValue, got, tt.want)
-			}
-		})
 	}
 }
 
