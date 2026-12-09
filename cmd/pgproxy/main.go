@@ -391,13 +391,13 @@ func initCache(ctx context.Context, cfg *config.Config) (cache.ApprovalCache, ma
 		})
 		if err != nil {
 			slog.Warn("failed to connect to Valkey, falling back to in-memory cache",
-				"url", cfg.ValkeyURL,
+				"url", config.RedactURL(cfg.ValkeyURL),
 				"iam_auth", cfg.ValkeyIAMAuth,
 				"error", err,
 			)
 			return cache.NewMemoryApprovalCache(), masking.NewMemoryMetadataCache(), masking.NewMemoryInferenceCache(), nil
 		}
-		logAttrs := []any{"url", cfg.ValkeyURL}
+		logAttrs := []any{"url", config.RedactURL(cfg.ValkeyURL)}
 		if cfg.ValkeyIAMAuth {
 			logAttrs = append(logAttrs, "iam_auth", true, "username", cfg.ValkeyIAMUsername)
 			if cfg.ValkeyAssumeRoleARN != "" {

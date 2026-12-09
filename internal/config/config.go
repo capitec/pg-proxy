@@ -729,17 +729,23 @@ func maskURL(url string) string {
 
 // RedactURL returns rawURL with any password replaced by "xxxxx", keeping the
 // scheme, user, host, path and query so the value is still useful in logs.
-// If the URL cannot be parsed it falls back to the same "(set)"/"(not set)"
-// marker as String(), so a secret is never logged verbatim.
+// A comma-separated list (Valkey cluster endpoints) is redacted element by
+// element. If any element cannot be parsed the whole value is replaced by the
+// same "(set)"/"(not set)" marker as String(), so a secret is never logged
+// verbatim.
 func RedactURL(rawURL string) string {
-	if rawURL == "" {
-		return maskURL(rawURL)
+	if strings.TrimSpace(rawURL) == "" {
+		return maskURL("")
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Host == "" {
-		return maskURL(rawURL)
+	parts := strings.Split(rawURL, ",")
+	for i, part := range parts {
+		u, err := url.Parse(strings.TrimSpace(part))
+		if err != nil || u.Host == "" {
+			return maskURL(rawURL)
+		}
+		parts[i] = u.Redacted()
 	}
-	return u.Redacted()
+	return strings.Join(parts, ",")
 }
 
 // IsValidIdentifier checks if a string is a valid SQL identifier.

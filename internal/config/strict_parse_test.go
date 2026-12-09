@@ -214,6 +214,8 @@ func TestRedactURL(t *testing.T) {
 		{"redis://:s3cret@localhost:6379", "redis://:xxxxx@localhost:6379"},
 		{"redis://localhost:6379", "redis://localhost:6379"},
 		{"not a url s3cret", "(set)"},
+		{"rediss://u:s3cret@a:6380,rediss://u:s3cret@b:6380", "rediss://u:xxxxx@a:6380,rediss://u:xxxxx@b:6380"},
+		{"rediss://u:s3cret@a:6380,garbage s3cret", "(set)"},
 	}
 	for _, tt := range tests {
 		got := RedactURL(tt.in)
