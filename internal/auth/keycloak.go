@@ -72,6 +72,16 @@ type KeycloakConfig struct {
 	// AllowedRoles is a list of roles that are allowed to authenticate (empty = all roles allowed)
 	AllowedRoles []string
 
+	// ClientID is this proxy's OIDC client ID (OIDC_CLIENT_ID). Client roles
+	// are read from resource_access[ClientID].roles, and a token's azp claim
+	// (if present) must equal it. When empty, client roles are read under
+	// the first audience instead and azp is not checked.
+	ClientID string
+
+	// AllowHTTPDiscovery permits a plain-http discovery URL. Development only:
+	// the discovery document decides which signing keys are trusted.
+	AllowHTTPDiscovery bool
+
 	// CertPath is the path to a custom CA certificate for TLS verification
 	CertPath string
 
@@ -118,6 +128,19 @@ func (s *Session) GetRoles() []string {
 	return s.Roles
 }
 
+// GetExpiresAt returns the token's exp time.
+func (s *Session) GetExpiresAt() time.Time {
+	return s.ExpiresAt
+}
+
+// GetClaim returns the raw value of a token claim, or nil.
+func (s *Session) GetClaim(name string) interface{} {
+	if s.Raw == nil {
+		return nil
+	}
+	return s.Raw[name]
+}
+
 // KeycloakAuth provides JWT validation against Keycloak.
 type KeycloakAuth struct {
 	config     KeycloakConfig
@@ -144,6 +167,10 @@ type KeycloakAuth struct {
 
 	// bgRefreshRunning ensures at most one background refresh at a time.
 	bgRefreshRunning atomic.Bool
+
+	// roleClientID is the resource_access key client roles are read from:
+	// ClientID, or the first audience when ClientID is not set.
+	roleClientID string
 
 	// Session cache - keyed by token hash
 	sessionCache   map[string]*cachedSession
@@ -191,6 +218,9 @@ func NewKeycloakAuth(cfg KeycloakConfig) (*KeycloakAuth, error) {
 	if cfg.DiscoveryURL == "" {
 		return nil, fmt.Errorf("discovery URL is required")
 	}
+	if err := validateDiscoveryURL(cfg.DiscoveryURL, cfg.AllowHTTPDiscovery); err != nil {
+		return nil, err
+	}
 
 	if cfg.JWKSRefreshInterval == 0 {
 		cfg.JWKSRefreshInterval = time.Hour
@@ -206,6 +236,12 @@ func NewKeycloakAuth(cfg KeycloakConfig) (*KeycloakAuth, error) {
 		config:       cfg,
 		httpClient:   httpClient,
 		sessionCache: make(map[string]*cachedSession),
+		roleClientID: cfg.ClientID,
+	}
+	if auth.roleClientID == "" && len(cfg.Audiences) > 0 {
+		auth.roleClientID = cfg.Audiences[0]
+		slog.Info("OIDC_CLIENT_ID not set: reading client roles from resource_access of the first audience",
+			"client", auth.roleClientID, "audiences", cfg.Audiences)
 	}
 
 	return auth, nil
@@ -306,6 +342,9 @@ func (k *KeycloakAuth) ValidateToken(ctx context.Context, tokenString string) (*
 	if err := k.validateAudience(claims); err != nil {
 		return nil, err
 	}
+	if err := k.validateTypeAndParty(claims); err != nil {
+		return nil, err
+	}
 
 	// exp is guaranteed present and valid by WithExpirationRequired.
 	exp, err := claims.GetExpirationTime()
@@ -334,9 +373,12 @@ func (k *KeycloakAuth) ValidateToken(ctx context.Context, tokenString string) (*
 	}
 	// Email is used as the audit identity downstream. When the token has no
 	// verified email and no upn, fall back to the user identifier rather than
-	// auditing an empty name.
+	// auditing an empty name. A token with no identity at all is refused.
 	if session.Email == "" {
 		session.Email = session.User
+	}
+	if session.Email == "" {
+		return nil, fmt.Errorf("token has no usable identity claim (email, upn, preferred_username or sub)")
 	}
 
 	if iat, ok := claims["iat"].(float64); ok {
@@ -575,6 +617,41 @@ func (k *KeycloakAuth) expectedIssuer() (string, error) {
 	return k.oidcConfig.Issuer, nil
 }
 
+// validateDiscoveryURL requires an https discovery URL unless allowHTTP is set.
+func validateDiscoveryURL(discoveryURL string, allowHTTP bool) error {
+	u, err := url.Parse(discoveryURL)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid OIDC discovery URL %q", discoveryURL)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if allowHTTP {
+			return nil
+		}
+		return fmt.Errorf("OIDC discovery URL must use https (set OIDC_ALLOW_HTTP_DISCOVERY=true for development only)")
+	default:
+		return fmt.Errorf("OIDC discovery URL has unsupported scheme %q", u.Scheme)
+	}
+}
+
+// refuseInsecureRedirect is the CheckRedirect policy for IdP requests: a
+// redirect may not leave the original host or downgrade from https to http.
+func refuseInsecureRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("stopped after 10 redirects")
+	}
+	orig := via[0].URL
+	if !strings.EqualFold(req.URL.Host, orig.Host) {
+		return fmt.Errorf("refusing redirect from host %q to %q", orig.Host, req.URL.Host)
+	}
+	if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("refusing redirect from https to %s", req.URL.Scheme)
+	}
+	return nil
+}
+
 // validateJWKSURI requires the JWKS endpoint to use https. Plain http is
 // accepted only when the discovery URL itself is http (local development),
 // since the keys fetched there decide which tokens are trusted.
@@ -637,6 +714,30 @@ func (k *KeycloakAuth) validateAudience(claims jwt.MapClaims) error {
 	return fmt.Errorf("token audience %v not in allowed list %v", audiences, k.config.Audiences)
 }
 
+// validateTypeAndParty rejects tokens that are not access tokens for this
+// client: a typ claim other than Bearer (an ID or refresh token), and an azp
+// naming a different client when OIDC_CLIENT_ID is configured.
+func (k *KeycloakAuth) validateTypeAndParty(claims jwt.MapClaims) error {
+	if typ, present := claims["typ"]; present {
+		if s, ok := typ.(string); !ok || !strings.EqualFold(s, "Bearer") {
+			return fmt.Errorf("token typ %v is not Bearer", typ)
+		}
+	}
+	if k.config.ClientID != "" {
+		if azp, present := claims["azp"]; present {
+			if s, ok := azp.(string); !ok || s != k.config.ClientID {
+				return fmt.Errorf("token azp %v does not match the configured client ID", azp)
+			}
+		}
+	}
+	return nil
+}
+
+// extractRoles reads roles from realm_access.roles, the top-level roles claim
+// (EntraID app roles, issued only for the token's audience, which is
+// required) and resource_access[roleClientID].roles. Roles granted under
+// resource_access for other clients are ignored: they are not grants for
+// this proxy.
 func (k *KeycloakAuth) extractRoles(claims jwt.MapClaims) []string {
 	var roles []string
 
@@ -651,26 +752,27 @@ func (k *KeycloakAuth) extractRoles(claims jwt.MapClaims) []string {
 		}
 	}
 
-	// Try resource_access.<client>.roles
-	if resourceAccess, ok := claims["resource_access"].(map[string]interface{}); ok {
-		for _, client := range resourceAccess {
-			if clientData, ok := client.(map[string]interface{}); ok {
-				if clientRoles, ok := clientData["roles"].([]interface{}); ok {
-					for _, r := range clientRoles {
-						if s, ok := r.(string); ok {
-							roles = append(roles, s)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// Try top-level roles claim
+	// Top-level roles claim (EntraID app roles)
 	if topRoles, ok := claims["roles"].([]interface{}); ok {
 		for _, r := range topRoles {
 			if s, ok := r.(string); ok {
 				roles = append(roles, s)
+			}
+		}
+	}
+
+	// resource_access.<this client>.roles only
+	if k.roleClientID == "" {
+		return roles
+	}
+	if resourceAccess, ok := claims["resource_access"].(map[string]interface{}); ok {
+		if clientData, ok := resourceAccess[k.roleClientID].(map[string]interface{}); ok {
+			if clientRoles, ok := clientData["roles"].([]interface{}); ok {
+				for _, r := range clientRoles {
+					if s, ok := r.(string); ok {
+						roles = append(roles, s)
+					}
+				}
 			}
 		}
 	}
@@ -788,8 +890,9 @@ func createHTTPClient(certPath string) (*http.Client, error) {
 	}
 
 	return &http.Client{
-		Transport: transport,
-		Timeout:   httpClientTimeout,
+		Transport:     transport,
+		Timeout:       httpClientTimeout,
+		CheckRedirect: refuseInsecureRedirect,
 	}, nil
 }
 
@@ -800,12 +903,18 @@ func createHTTPClient(certPath string) (*http.Client, error) {
 //   - OIDC_AUDIENCE: Comma-separated list of allowed audiences (required by config.LoadFromEnv when OIDC_AUTH is true).
 //   - OIDC_ALLOWED_ROLES: Comma-separated list of allowed roles.
 //   - OIDC_CERT_PATH: Path to custom CA certificate.
+//   - OIDC_CLIENT_ID: This proxy's client ID (client roles and azp check).
+//   - OIDC_ALLOW_HTTP_DISCOVERY: Permit an http discovery URL (development only).
 func ConfigFromEnv() KeycloakConfig {
 	cfg := KeycloakConfig{
 		DiscoveryURL:        os.Getenv("OIDC_DISCOVERY_URL"),
 		IssuerOverride:      os.Getenv("OIDC_ISSUER_OVERRIDE"),
 		CertPath:            os.Getenv("OIDC_CERT_PATH"),
+		ClientID:            os.Getenv("OIDC_CLIENT_ID"),
 		JWKSRefreshInterval: time.Hour,
+	}
+	if v, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("OIDC_ALLOW_HTTP_DISCOVERY"))); err == nil {
+		cfg.AllowHTTPDiscovery = v
 	}
 
 	if aud := os.Getenv("OIDC_AUDIENCE"); aud != "" {

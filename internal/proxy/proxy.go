@@ -27,6 +27,7 @@ import (
 	"pgproxy/internal/agent"
 	"pgproxy/internal/cache"
 	"pgproxy/internal/config"
+	"pgproxy/internal/masking"
 	"pgproxy/internal/reporter"
 
 	"golang.org/x/time/rate"
@@ -105,9 +106,11 @@ type AuthSession interface {
 
 // connContext holds per-connection metadata for audit trail
 type connContext struct {
-	database string
-	username string
-	clientIP string
+	database  string
+	username  string
+	clientIP  string
+	pgRole    string    // per-user Postgres role (JWT mode with OIDC_ROLE_CLAIM)
+	expiresAt time.Time // when a JWT session must close (zero: never)
 }
 
 // extractIPFromAddr extracts the IP address from a net.Addr string (removes port)
@@ -183,6 +186,8 @@ type Proxy struct {
 	// Backend connect and startup bounds (0 = default)
 	backendDialTimeout    time.Duration
 	backendStartupTimeout time.Duration
+	session               SessionPolicy // JWT session settings
+	analysisFailClosed    bool          // refuse queries when LLM analysis fails
 
 	// Connection limiting
 	connMu      sync.Mutex
@@ -241,6 +246,8 @@ type Config struct {
 	BackendStartupTimeout        time.Duration // Deadline for backend TLS, startup and auth (0 = 30s)
 	// Peers that must send a PROXY protocol header (empty = PROXY protocol off)
 	ProxyProtocolTrustedCIDRs []netip.Prefix
+	Session                   SessionPolicy // JWT session settings (TLS, lifetime, per-user roles)
+	AnalysisFailClosed        bool          // Refuse a query when LLM analysis fails (ANALYSIS_FAILURE_MODE=closed)
 }
 
 // New creates a new Proxy with the given configuration.
@@ -280,6 +287,8 @@ func New(cfg Config) *Proxy {
 		backendDialTimeout:           cfg.BackendDialTimeout,
 		backendStartupTimeout:        cfg.BackendStartupTimeout,
 		proxyProtoCIDRs:              cfg.ProxyProtocolTrustedCIDRs,
+		session:                      cfg.Session,
+		analysisFailClosed:           cfg.AnalysisFailClosed,
 	}
 }
 
@@ -1108,6 +1117,13 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 		"application", params.Application,
 	)
 
+	// The token is a bearer credential: never ask for it over plaintext.
+	if !p.jwtTransportAllowed(clientConn) {
+		_, _ = clientConn.Write(createAuthErrorResponse("TLS is required for JWT authentication",
+			"Connect with sslmode=require (or stronger); the proxy will not accept a token over an unencrypted connection."))
+		return nil, nil, nil, fmt.Errorf("refused JWT login over a non-TLS connection")
+	}
+
 	// Send AuthenticationCleartextPassword request
 	// Type 'R' (Authentication), Length 8, Auth type 3 (cleartext password)
 	authReq := make([]byte, 9)
@@ -1150,6 +1166,10 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 		_, _ = clientConn.Write(createAuthErrorResponse("Authentication failed", "Invalid or expired token"))
 		return nil, nil, nil, fmt.Errorf("token validation failed: %w", err)
 	}
+	if _, err := p.resolvePGRole(session); err != nil {
+		_, _ = clientConn.Write(createAuthErrorResponse("Authentication failed", "Your token does not grant an allowed database role"))
+		return nil, nil, nil, err
+	}
 
 	// Send AuthenticationOk to client
 	authOk := make([]byte, 9)
@@ -1178,6 +1198,14 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 	clientDatabase := originalParams.Database
 	if clientDatabase == "" {
 		clientDatabase = "postgres"
+	}
+	pgRole, err := p.resolvePGRole(authSession)
+	if err != nil {
+		return "", err
+	}
+	auditUser := authSession.GetEmail()
+	if auditUser == "" {
+		auditUser = authSession.GetUser()
 	}
 
 	// Validate database name to prevent injection attacks
@@ -1223,7 +1251,7 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 	// Replace credentials and forward the database that was checked above.
 	// It must be explicit: an omitted database would make Postgres connect
 	// to the database named after the service account instead.
-	modifiedStartup := replaceStartupCredentials(startupBody, p.backendUser, actualDatabase, authSession.GetEmail())
+	modifiedStartup := replaceStartupCredentials(startupBody, p.backendUser, actualDatabase, auditUser, p.maskingEnabled())
 
 	// Log startup params
 	logStartupParams(modifiedStartup)
@@ -1336,6 +1364,14 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 			return "", fmt.Errorf("backend error during startup (error_id %s)", errID)
 		}
 
+		// Assume the per-user role before the client gets its first ReadyForQuery.
+		if msgType == 'Z' && pgRole != "" {
+			if err := p.applySessionRole(serverConn, pgRole, clientConn); err != nil {
+				_, _ = clientConn.Write(createAuthErrorResponse("Authentication failed", "Could not assume the database role for your identity"))
+				return "", err
+			}
+		}
+
 		// Forward non-auth messages to client
 		if _, err := clientConn.Write(header); err != nil {
 			return "", fmt.Errorf("failed to forward header to client: %w", err)
@@ -1354,9 +1390,11 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 			// Store connection context for audit trail (use JWT email as username)
 			clientIP := extractIPFromAddr(clientConn.RemoteAddr().String())
 			p.connContexts.Store(clientConn, &connContext{
-				database: actualDatabase,
-				username: authSession.GetEmail(), // JWT user email for audit
-				clientIP: clientIP,
+				database:  actualDatabase,
+				username:  auditUser, // JWT user email for audit
+				clientIP:  clientIP,
+				pgRole:    pgRole,
+				expiresAt: p.sessionDeadline(authSession),
 			})
 
 			return actualDatabase, nil
@@ -1854,6 +1892,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 		defer recoverSession("client writer", closeDone)
 		runClientWriter(clientConn, clientWrites, done, closeDone)
 	}()
+	p.startSessionExpiry(clientConn, clientWrites, done, closeDone, &wg)
 
 	// Backend transaction status from its last ReadyForQuery. Replies the proxy
 	// synthesises (for a blocked query) must report the real status, not 'I'.
@@ -1985,6 +2024,14 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				}
 			}
 
+			if errResp := p.sessionPolicyRefusal(msg); errResp != nil {
+				slog.Warn("refusing client message by session policy", "type", fmt.Sprintf("%T", msg))
+				if !refuse(msg, errResp) {
+					return
+				}
+				continue
+			}
+
 			// Check if this is a query that needs analysis
 			blocked := false
 			var query string
@@ -2067,7 +2114,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			// Apply masking if enabled and this is a query message
 			msgToForward, maskErr := p.maskMessage(msg, query)
 			if maskErr != nil {
-				if !refuse(msg, maskingFailedResponse()) {
+				if !refuse(msg, maskingErrorResponse(maskErr)) {
 					return
 				}
 				continue
@@ -2194,7 +2241,11 @@ func (p *Proxy) maskMessage(msg pgproto3.FrontendMessage, query string) (pgproto
 	rewrittenQuery, err := p.masker.RewriteQuery(ctx, query)
 	cancel()
 	if err != nil {
-		slog.Error("masking failed, blocking query to protect sensitive data", "fingerprint", fingerprintQuery(query), "error", err)
+		if errors.Is(err, masking.ErrUnverifiedQuery) {
+			slog.Warn("masking could not verify query, refusing (MASKING_UNSAFE_MODE=refuse)", "fingerprint", fingerprintQuery(query), "error", err)
+		} else {
+			slog.Error("masking failed, blocking query to protect sensitive data", "fingerprint", fingerprintQuery(query), "error", err)
+		}
 		return nil, err
 	}
 	if rewrittenQuery == query {
@@ -2355,6 +2406,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 		defer recoverSession("client writer", closeDone)
 		runClientWriter(clientConn, clientWrites, done, closeDone)
 	}()
+	p.startSessionExpiry(clientConn, clientWrites, done, closeDone, &wg)
 
 	// Fast backend transaction status from its last ReadyForQuery.
 	var txStatus atomic.Uint32
@@ -2433,6 +2485,14 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				}
 			}
 
+			if errResp := p.sessionPolicyRefusal(msg); errResp != nil {
+				slog.Warn("refusing client message by session policy (shunt)", "type", fmt.Sprintf("%T", msg))
+				if !refuse(msg, errResp) {
+					return
+				}
+				continue
+			}
+
 			var query string
 			switch m := msg.(type) {
 			case *pgproto3.Query:
@@ -2478,7 +2538,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				// Masking applies whichever node the query goes to.
 				masked, maskErr := p.maskMessage(msg, query)
 				if maskErr != nil {
-					if !refuse(msg, maskingFailedResponse()) {
+					if !refuse(msg, maskingErrorResponse(maskErr)) {
 						return
 					}
 					continue
@@ -2617,6 +2677,9 @@ func (p *Proxy) proxyStartupPhaseForShunt(clientConn, shuntConn net.Conn) error 
 		switch msgType {
 		case 'Z': // ReadyForQuery
 			slog.Debug("shunt node ready")
+			if v, ok := p.connContexts.Load(clientConn); ok && v.(*connContext).pgRole != "" {
+				return p.applySessionRole(shuntConn, v.(*connContext).pgRole, nil)
+			}
 			return nil
 		case 'E': // ErrorResponse
 			return fmt.Errorf("shunt node error during startup")
@@ -2735,6 +2798,10 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 	_ = int(time.Since(llmStart).Milliseconds()) // TODO: Add metrics tracking for shunt mode
 
 	if err != nil {
+		if p.analysisFailClosed {
+			slog.Error("agent error, refusing query (ANALYSIS_FAILURE_MODE=closed)", "database", database, "error", err)
+			return false, false, analysisUnavailableReason
+		}
 		// On error, allow query to fast node (fail-open)
 		slog.Error("agent error, routing to fast node", "database", database, "error", err)
 		return true, false, "analysis error - fail open"
@@ -2854,6 +2921,10 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 	llmLatencyMs := int(time.Since(llmStart).Milliseconds())
 
 	if err != nil {
+		if p.analysisFailClosed {
+			slog.Error("agent error, refusing query (ANALYSIS_FAILURE_MODE=closed)", "database", database, "error", err)
+			return false, analysisUnavailableReason, "Query analysis failed or timed out, and this proxy refuses queries it could not analyse.", "Retry shortly.", &llmLatencyMs
+		}
 		// On error or timeout, allow query through (fail-open)
 		slog.Error("agent error, allowing query", "database", database, "error", err)
 		return true, "analysis error - fail open", "", "", &llmLatencyMs
