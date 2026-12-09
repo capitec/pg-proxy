@@ -166,6 +166,10 @@ func main() {
 		AllowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
 		BackendDialTimeout:           cfg.BackendDialTimeout,
 		BackendStartupTimeout:        cfg.BackendStartupTimeout,
+		ProxyProtocolTrustedCIDRs:    cfg.ProxyProtocolTrustedCIDRs,
+	}
+	if len(cfg.ProxyProtocolTrustedCIDRs) > 0 {
+		slog.Info("PROXY protocol enabled for trusted peers", "cidrs", cfg.ProxyProtocolTrustedCIDRs)
 	}
 	if masker != nil {
 		proxyCfg.Masker = masker

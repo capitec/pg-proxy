@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"regexp"
 	"runtime/debug"
 	"strings"
@@ -193,6 +194,9 @@ type Proxy struct {
 	ipLimiters      map[string]*ipLimiterEntry
 	maxConnsPerIPpm int // max new connections per IP per minute (0 = disabled)
 
+	// Peers whose PROXY protocol header is read (empty = PROXY protocol off)
+	proxyProtoCIDRs []netip.Prefix
+
 	// Connection contexts for audit trail
 	connContexts sync.Map // map[net.Conn]*connContext
 }
@@ -235,6 +239,8 @@ type Config struct {
 	AllowInsecureBackendPassword bool          // Allow sending the backend/shunt password in cleartext without TLS
 	BackendDialTimeout           time.Duration // TCP connect timeout for backend/shunt (0 = 10s)
 	BackendStartupTimeout        time.Duration // Deadline for backend TLS, startup and auth (0 = 30s)
+	// Peers that must send a PROXY protocol header (empty = PROXY protocol off)
+	ProxyProtocolTrustedCIDRs []netip.Prefix
 }
 
 // New creates a new Proxy with the given configuration.
@@ -273,6 +279,7 @@ func New(cfg Config) *Proxy {
 		allowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
 		backendDialTimeout:           cfg.BackendDialTimeout,
 		backendStartupTimeout:        cfg.BackendStartupTimeout,
+		proxyProtoCIDRs:              cfg.ProxyProtocolTrustedCIDRs,
 	}
 }
 
@@ -355,6 +362,11 @@ func (p *Proxy) msgSizeLimit() uint32 {
 	return p.maxMessageSize
 }
 
+// maxIPLimiters bounds the per-IP limiter map. Stale entries are otherwise
+// only evicted every 5 minutes, so a client cycling through source
+// addresses could grow it without limit in between.
+const maxIPLimiters = 100_000
+
 // getIPLimiter returns the rate.Limiter for the given IP, creating one if needed.
 // Limiters allow maxConnsPerIPpm new connections per minute with a burst of 5.
 func (p *Proxy) getIPLimiter(ip string) *rate.Limiter {
@@ -363,12 +375,33 @@ func (p *Proxy) getIPLimiter(ip string) *rate.Limiter {
 
 	entry, ok := p.ipLimiters[ip]
 	if !ok {
+		if len(p.ipLimiters) >= maxIPLimiters {
+			p.shrinkIPLimitersLocked()
+		}
 		r := rate.Limit(float64(p.maxConnsPerIPpm) / 60.0)
 		entry = &ipLimiterEntry{limiter: rate.NewLimiter(r, 5)}
 		p.ipLimiters[ip] = entry
 	}
 	entry.lastSeen = time.Now()
 	return entry.limiter
+}
+
+// shrinkIPLimitersLocked makes room in a full limiter map: entries idle for a
+// minute go first, then arbitrary ones down to three quarters of the cap, so
+// the cost is amortised over many inserts. Called with ipLimiterMu held.
+func (p *Proxy) shrinkIPLimitersLocked() {
+	cutoff := time.Now().Add(-time.Minute)
+	for ip, entry := range p.ipLimiters {
+		if entry.lastSeen.Before(cutoff) {
+			delete(p.ipLimiters, ip)
+		}
+	}
+	for ip := range p.ipLimiters {
+		if len(p.ipLimiters) <= maxIPLimiters*3/4 {
+			break
+		}
+		delete(p.ipLimiters, ip)
+	}
 }
 
 // evictStaleLimiters removes IP limiter entries that have been idle for >5 minutes.
@@ -625,13 +658,25 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 		}
 	}()
 
+	// Behind a trusted load balancer the client address comes from its PROXY
+	// header; clientConn then reports it, for rate limiting and the audit trail.
+	if p.proxyProtoTrusted(rawConn.RemoteAddr()) {
+		conn, err := acceptProxyHeader(rawConn)
+		if err != nil {
+			slog.Warn("rejecting connection from trusted proxy peer", "peer", clientAddr, "error", err)
+			return
+		}
+		clientConn = conn
+		clientAddr = conn.RemoteAddr().String()
+	}
+
 	// Per-IP rate limit — checked before TLS handshake or backend dial (IPT-012).
 	if p.maxConnsPerIPpm > 0 {
 		ip, _, _ := net.SplitHostPort(clientAddr)
 		if ip == "" {
 			ip = clientAddr
 		}
-		if !p.getIPLimiter(ip).Allow() {
+		if !p.getIPLimiter(rateLimitKey(ip)).Allow() {
 			slog.Warn("connection rejected: per-IP rate limit exceeded", "client", clientAddr)
 			errMsg := createAuthErrorResponse("rate limit exceeded", "Too many connection attempts from your IP, please slow down")
 			_, _ = clientConn.Write(errMsg)

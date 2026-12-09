@@ -6,6 +6,33 @@ import (
 	"time"
 )
 
+func TestLoadFromEnv_ProxyProtocolTrustedCIDRs(t *testing.T) {
+	t.Setenv("PG_BACKEND_URL", testBackendURL)
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.ProxyProtocolTrustedCIDRs) != 0 {
+		t.Fatalf("PROXY protocol must be off by default, got %v", cfg.ProxyProtocolTrustedCIDRs)
+	}
+	t.Setenv("PROXY_PROTOCOL_TRUSTED_CIDRS", "10.0.0.0/8, 192.168.1.5 ,2001:db8::/32,10.1.2.3/16")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, p := range cfg.ProxyProtocolTrustedCIDRs {
+		got = append(got, p.String())
+	}
+	if want := "10.0.0.0/8 192.168.1.5/32 2001:db8::/32 10.1.0.0/16"; strings.Join(got, " ") != want {
+		t.Fatalf("parsed %v, want %s", got, want)
+	}
+	t.Setenv("PROXY_PROTOCOL_TRUSTED_CIDRS", "10.0.0.0/8,not-an-ip")
+	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "PROXY_PROTOCOL_TRUSTED_CIDRS") {
+		t.Fatalf("expected an error naming PROXY_PROTOCOL_TRUSTED_CIDRS, got %v", err)
+	}
+}
+
 func TestLoadFromEnv_BackendTimeouts(t *testing.T) {
 	t.Setenv("PG_BACKEND_URL", testBackendURL)
 	cfg, err := LoadFromEnv()

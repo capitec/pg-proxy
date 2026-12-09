@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -269,6 +270,14 @@ type Config struct {
 	// Configured via BACKEND_STARTUP_TIMEOUT (default: 30s).
 	BackendStartupTimeout time.Duration
 
+	// ProxyProtocolTrustedCIDRs lists the load balancers whose PROXY protocol
+	// (v1 or v2) header gives the real client address for rate limiting and
+	// audit. Connections from these peers must send the header; nobody else's
+	// is read. Needed behind AWS NLB with target_type=ip, which otherwise
+	// shows every client as the NLB. Empty (the default) disables it.
+	// Configured via PROXY_PROTOCOL_TRUSTED_CIDRS (comma-separated CIDRs or IPs).
+	ProxyProtocolTrustedCIDRs []netip.Prefix
+
 	// MaxMessageSizeMB is the maximum PostgreSQL protocol message size in MiB.
 	// Configured via MAX_MESSAGE_SIZE_MB (default: 4).
 	MaxMessageSizeMB int
@@ -474,6 +483,11 @@ func LoadFromEnv() (*Config, error) {
 	// very large values wrapped around (-1 became ~4 GiB, 4096 became 0).
 	if cfg.MaxMessageSizeMB < 1 || cfg.MaxMessageSizeMB > 1024 {
 		return nil, fmt.Errorf("invalid MAX_MESSAGE_SIZE_MB: %d (must be between 1 and 1024)", cfg.MaxMessageSizeMB)
+	}
+
+	cfg.ProxyProtocolTrustedCIDRs, err = parseCIDRList(os.Getenv("PROXY_PROTOCOL_TRUSTED_CIDRS"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid PROXY_PROTOCOL_TRUSTED_CIDRS: %w", err)
 	}
 
 	if cfg.BackendDialTimeout <= 0 {
@@ -724,6 +738,29 @@ func (p *envParser) duration(key string, defaultValue time.Duration) time.Durati
 // err returns all parse errors joined, or nil.
 func (p *envParser) err() error {
 	return errors.Join(p.errs...)
+}
+
+// parseCIDRList parses a comma-separated list of CIDRs; a bare IP means that
+// single address.
+func parseCIDRList(s string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, item := range splitAndTrim(s) {
+		if !strings.Contains(item, "/") {
+			addr, err := netip.ParseAddr(item)
+			if err != nil {
+				return nil, fmt.Errorf("%q is not an IP or CIDR", item)
+			}
+			addr = addr.Unmap()
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+			continue
+		}
+		pfx, err := netip.ParsePrefix(item)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not an IP or CIDR", item)
+		}
+		out = append(out, pfx.Masked())
+	}
+	return out, nil
 }
 
 // parseSchemaList parses a comma-separated list of schemas
