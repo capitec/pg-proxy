@@ -273,6 +273,11 @@ type Config struct {
 	// Configured via ALLOW_MD5_AUTH=true.
 	AllowMD5Auth bool
 
+	// AllowInsecureBackendPassword permits sending the backend or shunt
+	// service-account password in cleartext over a connection without TLS.
+	// Off by default: the password is only sent in cleartext over TLS.
+	AllowInsecureBackendPassword bool
+
 	// ValkeyTLSSkipVerify disables TLS certificate verification for Valkey.
 	// Only for development. Configured via VALKEY_TLS_SKIP_VERIFY=true.
 	ValkeyTLSSkipVerify bool
@@ -401,6 +406,7 @@ func LoadFromEnv() (*Config, error) {
 		MaxMessageSizeMB:    parseIntOrDefault(os.Getenv("MAX_MESSAGE_SIZE_MB"), 4),
 		StoreRawQuery:       os.Getenv("STORE_RAW_QUERY") == "true",
 		AllowMD5Auth:        os.Getenv("ALLOW_MD5_AUTH") == "true",
+		AllowInsecureBackendPassword: os.Getenv("ALLOW_INSECURE_BACKEND_PASSWORD") == "true",
 		ValkeyTLSSkipVerify: os.Getenv("VALKEY_TLS_SKIP_VERIFY") == "true",
 		// Query Filter
 		QueryFilterPatterns: splitAndTrim(os.Getenv("QUERY_FILTER_PATTERNS")),

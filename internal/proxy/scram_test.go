@@ -312,15 +312,10 @@ func TestGenerateNonce(t *testing.T) {
 		t.Error("generateNonce returned empty string")
 	}
 
-	// Should have reasonable length (timestamp-based nonces are ~19 digits)
-	if len(nonce) < 10 {
-		t.Errorf("nonce too short: %q", nonce)
+	// 18 random bytes, base64-encoded
+	if len(nonce) != 24 {
+		t.Errorf("unexpected nonce length: %q", nonce)
 	}
-
-	// Note: The current implementation uses time.Now().UnixNano() which
-	// can produce duplicates when called rapidly. For SCRAM authentication
-	// this is acceptable since calls are seconds apart in practice.
-	// A production improvement would use crypto/rand.
 }
 
 // containsString checks if s contains substr
