@@ -51,6 +51,12 @@ cp .env.example .env
 # Edit .env with your settings
 ```
 
+`.env` in the working directory is a development convenience. It is **not**
+loaded when `APP_ENV` or `ENVIRONMENT` is `production` (or `prod`); production
+configuration comes from the process environment. To load a file explicitly in
+any environment, set `PGPROXY_ENV_FILE=/path/to/file` (a missing file is then a
+startup error). Variables already in the environment always win over the file.
+
 Key configuration options:
 
 | Variable | Description | Default |

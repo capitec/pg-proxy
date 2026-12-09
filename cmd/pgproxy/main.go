@@ -29,18 +29,13 @@ import (
 	"pgproxy/internal/reporter"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
-	"github.com/joho/godotenv"
 )
 
 func main() {
-	// Load environment file based on mode:
-	// - TEST_MODE=true: load .env.test (base test config)
-	// - Otherwise: load .env (development config)
-	// Environment variables set before startup take precedence over file values.
-	if os.Getenv("TEST_MODE") == "true" {
-		_ = godotenv.Load(".env.test")
-	} else {
-		_ = godotenv.Load()
+	envFile, err := loadEnvFile()
+	if err != nil {
+		slog.Error("failed to load environment file", "error", err)
+		os.Exit(1)
 	}
 
 	// Load configuration
@@ -52,6 +47,9 @@ func main() {
 
 	// Setup logging based on config
 	logging.Setup(cfg.LogLevel, cfg.LogFormat)
+	if envFile != "" {
+		slog.Info("loaded environment file", "path", envFile)
+	}
 
 	ctx := context.Background()
 
