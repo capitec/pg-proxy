@@ -184,34 +184,34 @@ type ipLimiterEntry struct {
 
 // Config holds the configuration for creating a new Proxy.
 type Config struct {
-	ListenAddr       string
-	BackendAddr      string
-	BackendSSLMode   string // SSL mode for backend connections
-	BackendUser      string // Username for backend authentication (used with JWT auth)
-	BackendPassword  string // Password for backend authentication (used with JWT auth)
-	BackendDatabase  string // Database for proxy's metadata connection (NOT enforced on JWT clients)
-	ShuntAddr        string // Address of shunt node for rejected queries (shunt mode only)
-	ShuntSSLMode     string // SSL mode for shunt node connections
-	ShuntUser        string // Username for shunt node authentication
-	ShuntPassword    string // Password for shunt node authentication
-	ShuntDatabase    string // Database name for shunt node
-	Mode             config.ProxyMode
-	Analyzer         agent.Agent
-	Cache            cache.ApprovalCache
-	Reporter         reporter.Reporter
-	MetricsReporter  reporter.MetricsReporter // Optional metrics reporter for performance tracking
-	Masker           QueryMasker
-	Authenticator    Authenticator // Optional JWT authenticator for client connections
-	AllowedDatabases []string      // Optional list of databases JWT users can access (empty = allow all)
-	QueryFilter      *QueryFilter  // Optional filter to bypass analysis for certain patterns
-	TLSConfig           *tls.Config // TLS configuration for client connections (optional)
-	RequireClientTLS    bool        // Require all clients to use TLS
-	BackendTLSConfig    *tls.Config // TLS configuration for backend connections (optional)
-	ShuntTLSConfig      *tls.Config // TLS configuration for shunt connections (optional)
-	MaxConnsPerIPPerMin int         // Max new connections per source IP per minute (0 = disabled)
-	MaxMessageSize      uint32      // Max PostgreSQL message size in bytes (0 = use defaultMaxMessageSize)
-	StoreRawQuery       bool        // Store raw SQL in reporter/cache (default: fingerprint only)
-	AllowMD5Auth        bool        // Allow MD5 password authentication (deprecated, default: false)
+	ListenAddr          string
+	BackendAddr         string
+	BackendSSLMode      string // SSL mode for backend connections
+	BackendUser         string // Username for backend authentication (used with JWT auth)
+	BackendPassword     string // Password for backend authentication (used with JWT auth)
+	BackendDatabase     string // Database for proxy's metadata connection (NOT enforced on JWT clients)
+	ShuntAddr           string // Address of shunt node for rejected queries (shunt mode only)
+	ShuntSSLMode        string // SSL mode for shunt node connections
+	ShuntUser           string // Username for shunt node authentication
+	ShuntPassword       string // Password for shunt node authentication
+	ShuntDatabase       string // Database name for shunt node
+	Mode                config.ProxyMode
+	Analyzer            agent.Agent
+	Cache               cache.ApprovalCache
+	Reporter            reporter.Reporter
+	MetricsReporter     reporter.MetricsReporter // Optional metrics reporter for performance tracking
+	Masker              QueryMasker
+	Authenticator       Authenticator // Optional JWT authenticator for client connections
+	AllowedDatabases    []string      // Optional list of databases JWT users can access (empty = allow all)
+	QueryFilter         *QueryFilter  // Optional filter to bypass analysis for certain patterns
+	TLSConfig           *tls.Config   // TLS configuration for client connections (optional)
+	RequireClientTLS    bool          // Require all clients to use TLS
+	BackendTLSConfig    *tls.Config   // TLS configuration for backend connections (optional)
+	ShuntTLSConfig      *tls.Config   // TLS configuration for shunt connections (optional)
+	MaxConnsPerIPPerMin int           // Max new connections per source IP per minute (0 = disabled)
+	MaxMessageSize      uint32        // Max PostgreSQL message size in bytes (0 = use defaultMaxMessageSize)
+	StoreRawQuery       bool          // Store raw SQL in reporter/cache (default: fingerprint only)
+	AllowMD5Auth        bool          // Allow MD5 password authentication (deprecated, default: false)
 }
 
 // New creates a new Proxy with the given configuration.
@@ -237,16 +237,16 @@ func New(cfg Config) *Proxy {
 		authenticator:    cfg.Authenticator,
 		allowedDatabases: cfg.AllowedDatabases,
 		queryFilter:      cfg.QueryFilter,
-		tlsConfig:           cfg.TLSConfig,
-		requireClientTLS:    cfg.RequireClientTLS,
-		backendTLSConfig:    cfg.BackendTLSConfig,
-		shuntTLSConfig:      cfg.ShuntTLSConfig,
-		maxConns:            maxConcurrentConnections,
-		ipLimiters:          make(map[string]*ipLimiterEntry),
-		maxConnsPerIPpm:     cfg.MaxConnsPerIPPerMin,
-		maxMessageSize:      cfg.MaxMessageSize,
-		storeRawQuery:       cfg.StoreRawQuery,
-		allowMD5Auth:        cfg.AllowMD5Auth,
+		tlsConfig:        cfg.TLSConfig,
+		requireClientTLS: cfg.RequireClientTLS,
+		backendTLSConfig: cfg.BackendTLSConfig,
+		shuntTLSConfig:   cfg.ShuntTLSConfig,
+		maxConns:         maxConcurrentConnections,
+		ipLimiters:       make(map[string]*ipLimiterEntry),
+		maxConnsPerIPpm:  cfg.MaxConnsPerIPPerMin,
+		maxMessageSize:   cfg.MaxMessageSize,
+		storeRawQuery:    cfg.StoreRawQuery,
+		allowMD5Auth:     cfg.AllowMD5Auth,
 	}
 }
 
