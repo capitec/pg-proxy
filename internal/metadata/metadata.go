@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"pgproxy/internal/cache/vstore"
 	"pgproxy/internal/config"
 
 	"github.com/redis/go-redis/v9"
@@ -90,6 +91,7 @@ type Cache struct {
 
 	// Valkey caching support
 	valkeyClient redis.UniversalClient
+	valkeyStore  *vstore.Store
 	dbName       string
 	cacheTTL     time.Duration
 
@@ -101,8 +103,12 @@ type Cache struct {
 // CacheOptions holds optional configuration for metadata cache
 type CacheOptions struct {
 	ValkeyClient redis.UniversalClient // Optional Valkey client for persistence
-	DatabaseName string                // Database name for cache keys
-	CacheTTL     time.Duration         // TTL for cached data (default: 1 hour)
+	// ValkeyStore, when set, replaces ValkeyClient: keys take its prefix and
+	// values are signed and size-checked as it is configured. With only
+	// ValkeyClient, the default prefix and no signing are used.
+	ValkeyStore  *vstore.Store
+	DatabaseName string        // Database name for cache keys
+	CacheTTL     time.Duration // TTL for cached data (default: 1 hour)
 }
 
 // NewCache creates a new metadata cache and loads all metadata
@@ -124,7 +130,7 @@ func NewCacheWithOptions(ctx context.Context, db *sql.DB, opts *CacheOptions) (*
 
 	// Configure Valkey if provided
 	if opts != nil {
-		c.valkeyClient = opts.ValkeyClient
+		c.valkeyClient, c.valkeyStore = valkeyStoreFor(opts.ValkeyClient, opts.ValkeyStore)
 		c.dbName = opts.DatabaseName
 		// Always use opts.CacheTTL (including 0 to disable caching)
 		c.cacheTTL = opts.CacheTTL
@@ -763,27 +769,47 @@ type cacheData struct {
 	CachedAt    time.Time               `json:"cached_at"`
 }
 
+// valkeyKey is the Valkey key for this database's metadata.
+func (c *Cache) valkeyKey() string {
+	return c.store().Key("agent-metadata:" + c.dbName)
+}
+
+// valkeyStoreFor returns the client and store to use given the optional
+// client and store options: the store wins; a bare client gets a store with
+// the default prefix and no signing.
+func valkeyStoreFor(client redis.UniversalClient, store *vstore.Store) (redis.UniversalClient, *vstore.Store) {
+	if store != nil {
+		return store.Client(), store
+	}
+	if client != nil {
+		return client, vstore.New(client, vstore.Options{})
+	}
+	return nil, nil
+}
+
 // loadFromValkey attempts to load metadata from Valkey cache
 func (c *Cache) loadFromValkey(ctx context.Context) error {
 	if c.valkeyClient == nil || c.dbName == "" {
 		return fmt.Errorf("valkey not configured")
 	}
 
-	key := fmt.Sprintf("pgproxy:agent-metadata:%s", c.dbName)
+	key := c.valkeyKey()
 
 	slog.Debug("attempting to load metadata from Valkey",
 		"database", c.dbName,
 		"key", key,
 	)
 
-	data, err := c.valkeyClient.Get(ctx, key).Bytes()
-	if err == redis.Nil {
-		slog.Debug("Valkey cache miss", "database", c.dbName, "key", key)
-		return fmt.Errorf("cache miss")
-	}
+	// Size-bounded and, with VALKEY_HMAC_KEY, verified: an over-size or
+	// unverifiable value is a miss and the metadata is loaded live.
+	data, found, err := c.store().Get(ctx, key)
 	if err != nil {
 		slog.Warn("Valkey get failed", "database", c.dbName, "key", key, "error", err)
 		return fmt.Errorf("valkey get failed: %w", err)
+	}
+	if !found {
+		slog.Debug("Valkey cache miss", "database", c.dbName, "key", key)
+		return fmt.Errorf("cache miss")
 	}
 
 	slog.Debug("Valkey data retrieved",
@@ -835,7 +861,7 @@ func (c *Cache) saveToValkey(ctx context.Context) error {
 		return fmt.Errorf("failed to marshal cache data: %w", err)
 	}
 
-	key := fmt.Sprintf("pgproxy:agent-metadata:%s", c.dbName)
+	key := c.valkeyKey()
 
 	slog.Info("writing metadata to Valkey",
 		"database", c.dbName,
@@ -844,7 +870,7 @@ func (c *Cache) saveToValkey(ctx context.Context) error {
 		"ttl", c.cacheTTL,
 	)
 
-	if err := c.valkeyClient.Set(ctx, key, jsonData, c.cacheTTL).Err(); err != nil {
+	if err := c.store().Set(ctx, key, jsonData, c.cacheTTL); err != nil {
 		return fmt.Errorf("valkey set failed: %w", err)
 	}
 
@@ -865,7 +891,7 @@ func (c *Cache) InvalidateValkey(ctx context.Context) error {
 		return nil // Nothing to invalidate
 	}
 
-	key := fmt.Sprintf("pgproxy:agent-metadata:%s", c.dbName)
+	key := c.valkeyKey()
 	if err := c.valkeyClient.Del(ctx, key).Err(); err != nil {
 		return fmt.Errorf("valkey del failed: %w", err)
 	}
@@ -883,4 +909,14 @@ func queryCurrentDatabase(ctx context.Context, db *sql.DB) (string, error) {
 		return "", fmt.Errorf("failed to query current database: %w", err)
 	}
 	return dbName, nil
+}
+
+// store returns the Valkey store. A cache built without options (as tests
+// do) gets one with the default prefix and no signing. It is not stored, so
+// concurrent callers never race on the field.
+func (c *Cache) store() *vstore.Store {
+	if c.valkeyStore == nil {
+		return vstore.New(c.valkeyClient, vstore.Options{})
+	}
+	return c.valkeyStore
 }

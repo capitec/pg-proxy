@@ -1,8 +1,11 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -131,6 +134,23 @@ type Config struct {
 	// ValkeyURL is the connection string for Valkey/Redis cache
 	// For cluster mode, this can be a comma-separated list of endpoints
 	ValkeyURL string
+
+	// ValkeyKeyPrefix starts every key pgproxy reads or writes in Valkey.
+	// Configured via VALKEY_KEY_PREFIX; the default is derived from the
+	// backend host and port (see DefaultValkeyKeyPrefix), so two
+	// environments sharing a cluster never share entries. Changing it
+	// starts from an empty cache once.
+	ValkeyKeyPrefix string
+
+	// ValkeyHMACKey, when set, signs every value written to Valkey and
+	// verifies every value read; a value with a missing or wrong tag is a
+	// cache miss. At least MinValkeyHMACKeyBytes bytes. Configured via
+	// VALKEY_HMAC_KEY or VALKEY_HMAC_KEY_FILE. Never logged.
+	ValkeyHMACKey []byte
+
+	// ValkeyMaxValueBytes caps the size of a value read from Valkey; a
+	// larger value is a cache miss. Configured via VALKEY_MAX_VALUE_BYTES.
+	ValkeyMaxValueBytes int64
 
 	// ValkeyClusterMode enables Redis Cluster mode with automatic MOVED redirect handling
 	// When true, the proxy follows Redis MOVED responses to reach the correct shard
@@ -349,6 +369,12 @@ type Config struct {
 	// Only for development. Configured via VALKEY_TLS_SKIP_VERIFY=true.
 	ValkeyTLSSkipVerify bool
 
+	// RedshiftSSLMode is the sslmode used for connections that carry
+	// Redshift IAM credentials. Empty means verify-full unless the URL
+	// already asks for verify-ca or verify-full. Configured via
+	// REDSHIFT_SSLMODE (require, verify-ca or verify-full).
+	RedshiftSSLMode string
+
 	// QueryFilterPatterns contains regex patterns for queries that should skip analysis
 	// Queries matching any pattern will be allowed through without LLM analysis
 	QueryFilterPatterns []string
@@ -457,6 +483,8 @@ func LoadFromEnv() (*Config, error) {
 		Mode:                            ProxyMode(getEnvOrDefault("PROXY_MODE", "blocking")),
 		DatabaseType:                    getEnvOrDefault("DATABASE_TYPE", "postgresql"),
 		ValkeyURL:                       os.Getenv("VALKEY_URL"),
+		ValkeyKeyPrefix:                 os.Getenv("VALKEY_KEY_PREFIX"),
+		ValkeyMaxValueBytes:             int64(env.integer("VALKEY_MAX_VALUE_BYTES", DefaultValkeyMaxValueBytes)),
 		ValkeyClusterMode:               env.boolean("VALKEY_CLUSTER_MODE", true),
 		ValkeyIAMAuth:                   env.boolean("VALKEY_IAM_AUTH", false),
 		ValkeyIAMUsername:               os.Getenv("VALKEY_IAM_USERNAME"),
@@ -510,6 +538,7 @@ func LoadFromEnv() (*Config, error) {
 		AllowMD5Auth:                 env.boolean("ALLOW_MD5_AUTH", false),
 		AllowInsecureBackendPassword: env.boolean("ALLOW_INSECURE_BACKEND_PASSWORD", false),
 		ValkeyTLSSkipVerify:          env.boolean("VALKEY_TLS_SKIP_VERIFY", false),
+		RedshiftSSLMode:              strings.TrimSpace(os.Getenv("REDSHIFT_SSLMODE")),
 		// Query Filter
 		QueryFilterPatterns: splitAndTrim(os.Getenv("QUERY_FILTER_PATTERNS")),
 		// Portkey
@@ -526,6 +555,10 @@ func LoadFromEnv() (*Config, error) {
 	}
 
 	if err := env.err(); err != nil {
+		return nil, err
+	}
+
+	if err := loadValkeyCacheSettings(cfg); err != nil {
 		return nil, err
 	}
 
@@ -735,6 +768,12 @@ func LoadFromEnv() (*Config, error) {
 		}
 	}
 
+	switch cfg.RedshiftSSLMode {
+	case "", "require", "verify-ca", "verify-full":
+	default:
+		return nil, fmt.Errorf("invalid REDSHIFT_SSLMODE: %q (must be require, verify-ca or verify-full; Redshift IAM credentials are never sent without TLS)", cfg.RedshiftSSLMode)
+	}
+
 	return cfg, nil
 }
 
@@ -779,6 +818,79 @@ func validateRoleSettings(cfg *Config) error {
 		return fmt.Errorf("OIDC_ALLOWED_PG_ROLES is required when OIDC_ROLE_CLAIM is set")
 	}
 	return nil
+}
+
+const (
+	// DefaultValkeyMaxValueBytes is the default VALKEY_MAX_VALUE_BYTES.
+	DefaultValkeyMaxValueBytes = 64 << 20
+
+	// MinValkeyHMACKeyBytes is the shortest VALKEY_HMAC_KEY accepted.
+	MinValkeyHMACKeyBytes = 32
+)
+
+// loadValkeyCacheSettings fills in and validates VALKEY_KEY_PREFIX,
+// VALKEY_HMAC_KEY / VALKEY_HMAC_KEY_FILE and VALKEY_MAX_VALUE_BYTES.
+func loadValkeyCacheSettings(cfg *Config) error {
+	if cfg.ValkeyKeyPrefix == "" {
+		cfg.ValkeyKeyPrefix = DefaultValkeyKeyPrefix(cfg.BackendURL)
+	} else if strings.ContainsAny(cfg.ValkeyKeyPrefix, "*?[]\\ \t\r\n") {
+		// The prefix is used as a SCAN MATCH pattern when flushing, where
+		// these characters are wildcards or escapes.
+		return fmt.Errorf("invalid VALKEY_KEY_PREFIX: %q (must not contain *, ?, [, ], \\ or whitespace)", cfg.ValkeyKeyPrefix)
+	}
+
+	if cfg.ValkeyMaxValueBytes < 1024 {
+		return fmt.Errorf("invalid VALKEY_MAX_VALUE_BYTES: %d (must be at least 1024)", cfg.ValkeyMaxValueBytes)
+	}
+
+	key := os.Getenv("VALKEY_HMAC_KEY")
+	keyFile := strings.TrimSpace(os.Getenv("VALKEY_HMAC_KEY_FILE"))
+	switch {
+	case key != "" && keyFile != "":
+		return fmt.Errorf("set only one of VALKEY_HMAC_KEY and VALKEY_HMAC_KEY_FILE")
+	case keyFile != "":
+		data, err := os.ReadFile(keyFile) //nolint:gosec // path comes from operator configuration
+		if err != nil {
+			return fmt.Errorf("cannot read VALKEY_HMAC_KEY_FILE: %w", err)
+		}
+		// A trailing newline from an editor or `echo` is not part of the key.
+		key = strings.TrimRight(string(data), "\r\n")
+		if key == "" {
+			return fmt.Errorf("VALKEY_HMAC_KEY_FILE is empty")
+		}
+	}
+	if key != "" {
+		if len(key) < MinValkeyHMACKeyBytes {
+			return fmt.Errorf("VALKEY_HMAC_KEY must be at least %d bytes, got %d", MinValkeyHMACKeyBytes, len(key))
+		}
+		cfg.ValkeyHMACKey = []byte(key)
+	}
+	return nil
+}
+
+// DefaultValkeyKeyPrefix returns the Valkey key prefix used when
+// VALKEY_KEY_PREFIX is not set: "pgproxy:" followed by the backend's host and
+// port, for example "pgproxy:db.prod.internal:5432:". Database names repeat
+// across environments, the backend address does not, so a dev and a prod
+// proxy sharing one Valkey cluster keep separate entries. When the backend
+// URL has no parsable host, a hash of it is used instead.
+func DefaultValkeyKeyPrefix(backendURL string) string {
+	identity := backendURL
+	if u, err := url.Parse(backendURL); err == nil {
+		if u.Hostname() != "" {
+			port := u.Port()
+			if port == "" {
+				port = "5432"
+			}
+			return "pgproxy:" + net.JoinHostPort(strings.ToLower(u.Hostname()), port) + ":"
+		}
+		// No host (a Unix socket, say): hash the URL without its
+		// credentials, so a password rotation does not change the prefix.
+		u.User = nil
+		identity = u.String()
+	}
+	sum := sha256.Sum256([]byte(identity))
+	return "pgproxy:" + hex.EncodeToString(sum[:8]) + ":"
 }
 
 // validateBackendTLS checks if a database URL has proper TLS verification enabled.

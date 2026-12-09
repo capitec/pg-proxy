@@ -40,7 +40,11 @@ This starts:
 - PostgreSQL "fast" node on port 5433 (primary database)
 - PostgreSQL "shunt" node on port 5434 (for rejected queries in shunt mode)
 - PostgreSQL "reporter" node on port 5435 (stores `query_issues` + `query_metrics`)
-- Valkey on port 6379 (query decision cache)
+- Valkey on port 6379 (query decision cache), password `VALKEY_PASSWORD`
+  (default `pgproxy-dev`; connect with `redis://:pgproxy-dev@localhost:6379`)
+
+All ports are bound to 127.0.0.1. The BDD tests use the same password, or
+`TEST_VALKEY_URL` when set.
 
 ### 2. Configure environment
 
@@ -50,6 +54,12 @@ Copy and edit the environment file:
 cp .env.example .env
 # Edit .env with your settings
 ```
+
+`.env` in the working directory is a development convenience. It is **not**
+loaded when `APP_ENV` or `ENVIRONMENT` is `production` (or `prod`); production
+configuration comes from the process environment. To load a file explicitly in
+any environment, set `PGPROXY_ENV_FILE=/path/to/file` (a missing file is then a
+startup error). Variables already in the environment always win over the file.
 
 Key configuration options:
 
@@ -79,6 +89,10 @@ Key configuration options:
 | `PG_AWS_REGION` | AWS region for RDS IAM tokens | - |
 | `VALKEY_IAM_AUTH` | Enable ElastiCache/Valkey IAM authentication | `false` |
 | `VALKEY_URL` | Valkey/Redis URL for query cache | - |
+| `VALKEY_KEY_PREFIX` | Prefix of every Valkey key. Changing it empties the cache once (see [Valkey cache](#valkey-cache)) | `pgproxy:<backend host>:<port>:` |
+| `VALKEY_HMAC_KEY` / `VALKEY_HMAC_KEY_FILE` | Key (at least 32 bytes) used to sign and verify every cached value | - (values trusted, startup warning) |
+| `VALKEY_MAX_VALUE_BYTES` | Largest Valkey value read; larger values are a cache miss | `67108864` (64 MiB) |
+| `REDSHIFT_SSLMODE` | sslmode for Redshift IAM connections: `require`, `verify-ca` or `verify-full` | `verify-full` |
 | `METADATA_CACHE_TTL` | TTL for schema metadata cache | `1h` |
 | `PORTKEY_BASE_URL` | Portkey LLM gateway URL | - |
 | `PORTKEY_API_KEY` | Portkey API key | - |
@@ -100,6 +114,44 @@ Key configuration options:
 | `MAX_SESSION_LIFETIME` | Close a JWT session after this long (e.g. `8h`), or at token expiry if sooner. `0` = at token expiry | `0` |
 | `MASKING_UNSAFE_MODE` | `allow`: forward a query masking cannot prove safe and log `masking_unverified`. `refuse`: reject it | `allow` |
 | `ANALYSIS_FAILURE_MODE` | `open`: allow a query when LLM analysis fails or times out. `closed`: refuse it | `open` |
+
+### Valkey cache
+
+Query approvals, agent and Redshift metadata, masking metadata and masking
+inferences are cached in Valkey when `VALKEY_URL` is set. A Valkey problem never
+becomes a client error: when Valkey is unreachable, or a value is missing,
+too large or fails verification, the proxy uses its in-memory caches or loads
+the data live.
+
+- **Namespace.** Every key starts with `VALKEY_KEY_PREFIX`. By default it is
+  `pgproxy:` followed by the backend host and port from `PG_BACKEND_URL`
+  (for example `pgproxy:db.prod.internal:5432:`), so environments that share a
+  cluster and have databases with the same name never share entries.
+  **Changing the prefix empties the cache once**: entries under the old prefix
+  are no longer read and expire with their TTLs. Upgrading from a release that
+  used the fixed prefix `pgproxy:` has the same one-time effect.
+- **Integrity.** With `VALKEY_HMAC_KEY` (or `VALKEY_HMAC_KEY_FILE`), every value
+  is written with an HMAC-SHA256 tag over its key and contents and verified on
+  read. An unsigned, tampered or moved value is a cache miss, logged at Warn at
+  most once a minute. Without a key the proxy logs a startup warning that cache
+  contents are trusted. Adding, changing or removing the key also empties the
+  cache once. Proxies that share a prefix must share the key.
+- **Size.** Values larger than `VALKEY_MAX_VALUE_BYTES` (default 64 MiB) are a
+  cache miss and are never transferred in full.
+
+### Container image
+
+The `Dockerfile` builds a distroless image (`gcr.io/distroless/cc-debian12`)
+from base images pinned by digest. It has no shell, package manager or curl.
+
+- The binary is `/app/pgproxy`, owned by root and read-only; the proxy runs as
+  uid/gid 1001 with `/app` as working directory and `HOME`, so relative paths
+  such as `masking_config.yaml` and mounted `~/.aws` files still resolve there.
+- `/app` is not writable. `CONFIG_GENERATOR_MODE` writes `MASKING_CONFIG_PATH`,
+  so point it at a mounted writable path when generating in a container.
+- `pgproxy healthcheck` exits 0 when `GET /ready` on `HEALTH_CHECK_ADDR`
+  succeeds. The image's `HEALTHCHECK` and docker-compose use it; Kubernetes
+  probes can keep calling `/health` and `/ready` over HTTP.
 
 ### 3. Build and run
 

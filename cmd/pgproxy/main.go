@@ -18,6 +18,7 @@ import (
 	"pgproxy/internal/agent"
 	"pgproxy/internal/auth"
 	"pgproxy/internal/cache"
+	"pgproxy/internal/cache/vstore"
 	"pgproxy/internal/config"
 	dbPkg "pgproxy/internal/db"
 	"pgproxy/internal/logging"
@@ -28,19 +29,17 @@ import (
 	"pgproxy/internal/reporter"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
-	"github.com/joho/godotenv"
-	"github.com/redis/go-redis/v9"
 )
 
 func main() {
-	// Load environment file based on mode:
-	// - TEST_MODE=true: load .env.test (base test config)
-	// - Otherwise: load .env (development config)
-	// Environment variables set before startup take precedence over file values.
-	if os.Getenv("TEST_MODE") == "true" {
-		_ = godotenv.Load(".env.test")
-	} else {
-		_ = godotenv.Load()
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		os.Exit(runHealthcheck())
+	}
+
+	envFile, err := loadEnvFile()
+	if err != nil {
+		slog.Error("failed to load environment file", "error", err)
+		os.Exit(1)
 	}
 
 	// Load configuration
@@ -52,6 +51,9 @@ func main() {
 
 	// Setup logging based on config
 	logging.Setup(cfg.LogLevel, cfg.LogFormat)
+	if envFile != "" {
+		slog.Info("loaded environment file", "path", envFile)
+	}
 
 	ctx := context.Background()
 
@@ -99,14 +101,14 @@ func main() {
 		}()
 	}
 
-	approvalCache, metadataCache, inferenceCache, valkeyClient := initCache(ctx, cfg)
+	approvalCache, metadataCache, inferenceCache, valkeyStore := initCache(ctx, cfg)
 	defer func() {
 		if err := approvalCache.Close(); err != nil {
 			slog.Warn("failed to close cache", "error", err)
 		}
 	}()
 
-	analyzer := initAnalyzer(ctx, cfg, db, valkeyClient)
+	analyzer := initAnalyzer(ctx, cfg, db, valkeyStore)
 	if analyzer != nil {
 		defer func() {
 			if err := analyzer.Close(); err != nil {
@@ -408,11 +410,13 @@ func initMetricsReporter(ctx context.Context, cfg *config.Config) reporter.Metri
 	return metricsRep
 }
 
-func initCache(ctx context.Context, cfg *config.Config) (cache.ApprovalCache, masking.MetadataCache, masking.InferredMaskingCache, redis.UniversalClient) {
+func initCache(ctx context.Context, cfg *config.Config) (cache.ApprovalCache, masking.MetadataCache, masking.InferredMaskingCache, *vstore.Store) {
 	if cfg.ValkeyURL != "" {
 		vc, err := cache.NewValkeyApprovalCache(ctx, cache.ValkeyConfig{
 			URL:           cfg.ValkeyURL,
-			KeyPrefix:     "pgproxy:",
+			KeyPrefix:     cfg.ValkeyKeyPrefix,
+			HMACKey:       cfg.ValkeyHMACKey,
+			MaxValueBytes: cfg.ValkeyMaxValueBytes,
 			ClusterMode:   cfg.ValkeyClusterMode,
 			IAMAuth:       cfg.ValkeyIAMAuth,
 			IAMUsername:   cfg.ValkeyIAMUsername,
@@ -437,25 +441,30 @@ func initCache(ctx context.Context, cfg *config.Config) (cache.ApprovalCache, ma
 		}
 		slog.Info("connected to Valkey", logAttrs...)
 
-		// Get the underlying Valkey client for reuse
-		valkeyClient := vc.Client()
+		// Every Valkey user shares the approval cache's connection, key
+		// prefix, value signing and size cap.
+		store := vc.Store()
+		if !store.Signed() {
+			slog.Warn("VALKEY_HMAC_KEY is not set: Valkey cache contents (query approvals, metadata, masking inferences) are trusted without verification; anyone who can write to Valkey can influence approval and masking decisions",
+				"key_prefix", store.Prefix())
+		}
 
 		// Create metadata cache using the same Valkey client
-		metaCache := masking.NewValkeyMetadataCache(valkeyClient, "pgproxy:")
+		metaCache := masking.NewValkeyMetadataCacheWithStore(store)
 		slog.Info("metadata caching enabled via Valkey")
 
 		// Create inference cache using the same Valkey client
-		inferenceCache := masking.NewValkeyInferenceCache(valkeyClient, "pgproxy:masking-inference:")
+		inferenceCache := masking.NewValkeyInferenceCacheWithStore(store)
 		slog.Info("inference caching enabled via Valkey")
 
-		return vc, metaCache, inferenceCache, valkeyClient
+		return vc, metaCache, inferenceCache, store
 	}
 
 	slog.Info("using in-memory caches", "reason", "VALKEY_URL not set")
 	return cache.NewMemoryApprovalCache(), masking.NewMemoryMetadataCache(), masking.NewMemoryInferenceCache(), nil
 }
 
-func initAnalyzer(ctx context.Context, cfg *config.Config, db *sql.DB, valkeyClient redis.UniversalClient) agent.Agent {
+func initAnalyzer(ctx context.Context, cfg *config.Config, db *sql.DB, valkeyStore *vstore.Store) agent.Agent {
 	// If analysis is disabled, return nil
 	if !cfg.AnalysisEnabled {
 		slog.Info("query analysis disabled")
@@ -468,9 +477,9 @@ func initAnalyzer(ctx context.Context, cfg *config.Config, db *sql.DB, valkeyCli
 		// The pool uses BackendURL credentials as the base connection.
 		// These credentials must have permission to access all databases that clients may connect to.
 		var poolOpts *metadata.PoolOptions
-		if valkeyClient != nil {
+		if valkeyStore != nil {
 			poolOpts = &metadata.PoolOptions{
-				ValkeyClient: valkeyClient,
+				ValkeyStore:  valkeyStore,
 				CacheTTL:     cfg.MetadataCacheTTL,
 				Config:       cfg,
 				MaxDatabases: cfg.MetadataMaxDatabases,
@@ -498,12 +507,12 @@ func initAnalyzer(ctx context.Context, cfg *config.Config, db *sql.DB, valkeyCli
 
 	case "redshift":
 		var rsOpts *metadata.RedshiftCacheOptions
-		if valkeyClient != nil {
+		if valkeyStore != nil {
 			dbName := extractDatabaseName(cfg.BackendURL)
 			rsOpts = &metadata.RedshiftCacheOptions{
-				ValkeyClient: valkeyClient,
-				DBName:       dbName,
-				CacheTTL:     cfg.MetadataCacheTTL,
+				ValkeyStore: valkeyStore,
+				DBName:      dbName,
+				CacheTTL:    cfg.MetadataCacheTTL,
 			}
 			slog.Info("Redshift metadata caching enabled via Valkey",
 				"database", dbName,
