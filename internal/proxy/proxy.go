@@ -1898,6 +1898,8 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	// synthesises (for a blocked query) must report the real status, not 'I'.
 	var txStatus atomic.Uint32
 	txStatus.Store('I')
+	// Keeps refusals in order with the backend's replies to pipelined messages.
+	var order replyOrder
 
 	// Server -> Client (forwarding via channel and metrics tracking)
 	wg.Add(1)
@@ -1968,6 +1970,11 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				txStatus.Store(uint32(rfq.TxStatus))
 			}
 			logServerMessage(msg)
+			if refusal := order.beforeBackendMessage(msg); refusal != nil {
+				if !sendToClient(clientWrites, done, refusal) {
+					return
+				}
+			}
 			if encoded, err := msg.Encode(nil); err == nil {
 				select {
 				case clientWrites <- encoded:
@@ -1988,16 +1995,25 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 		// Postgres itself does after an error; forwarding them would run a
 		// previously prepared unnamed statement with the new parameters.
 		skipUntilSync := false
+		var syncRefusal []byte // refusal to deliver with the client's next Sync
+		// refuse answers msg with errResp, in its place among the backend's
+		// replies (see replyOrder).
 		refuse := func(msg pgproto3.FrontendMessage, errResp []byte) bool {
-			if !sendToClient(clientWrites, done, errResp) {
-				return false
-			}
 			if _, isParse := msg.(*pgproto3.Parse); isParse {
-				// The backend's ReadyForQuery for the client's Sync ends the cycle.
+				// The client's Sync ends the cycle; the backend's
+				// ReadyForQuery for it carries the refusal.
+				if syncRefusal == nil {
+					syncRefusal = errResp
+				}
 				skipUntilSync = true
 				return true
 			}
-			return sendToClient(clientWrites, done, createReadyForQueryStatus(byte(txStatus.Load())))
+			order.expect(errResp)
+			if _, err := serverConn.Write(syncMessage); err != nil {
+				closeDone("server write error: " + err.Error())
+				return false
+			}
+			return true
 		}
 		for {
 			msg, err := client.Receive()
@@ -2138,6 +2154,10 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			}
 
 			// Forward approved message to server
+			if producesReadyForQuery(msgToForward) {
+				order.expect(syncRefusal)
+				syncRefusal = nil
+			}
 			if encoded, err := msgToForward.Encode(nil); err == nil {
 				if _, err := serverConn.Write(encoded); err != nil {
 					if err != io.EOF {
@@ -2413,6 +2433,8 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	// Fast backend transaction status from its last ReadyForQuery.
 	var txStatus atomic.Uint32
 	txStatus.Store('I')
+	// Keeps refusals in order with the backend's replies to pipelined messages.
+	var order replyOrder
 
 	// Fast server -> Client forwarding
 	wg.Add(1)
@@ -2436,6 +2458,11 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				txStatus.Store(uint32(rfq.TxStatus))
 			}
 			logServerMessage(msg)
+			if refusal := order.beforeBackendMessage(msg); refusal != nil {
+				if !sendToClient(clientWrites, done, refusal) {
+					return
+				}
+			}
 			if encoded, err := msg.Encode(nil); err == nil {
 				select {
 				case clientWrites <- encoded:
@@ -2453,15 +2480,25 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 		defer recoverSession("client reader", closeDone)
 		// See proxyQueryPhase: after a refused Parse, discard until Sync.
 		skipUntilSync := false
+		var syncRefusal []byte // refusal to deliver with the client's next Sync
+		// refuse answers msg with errResp, in its place among the backend's
+		// replies (see replyOrder).
 		refuse := func(msg pgproto3.FrontendMessage, errResp []byte) bool {
-			if !sendToClient(clientWrites, done, errResp) {
-				return false
-			}
 			if _, isParse := msg.(*pgproto3.Parse); isParse {
+				// The client's Sync ends the cycle; the backend's
+				// ReadyForQuery for it carries the refusal.
+				if syncRefusal == nil {
+					syncRefusal = errResp
+				}
 				skipUntilSync = true
 				return true
 			}
-			return sendToClient(clientWrites, done, createReadyForQueryStatus(byte(txStatus.Load())))
+			order.expect(errResp)
+			if _, err := fastConn.Write(syncMessage); err != nil {
+				closeDone("server write error: " + err.Error())
+				return false
+			}
+			return true
 		}
 		for {
 			msg, err := client.Receive()
@@ -2591,6 +2628,10 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 			}
 
 			// Forward to fast server (default path for approved queries and non-query messages)
+			if producesReadyForQuery(msg) {
+				order.expect(syncRefusal)
+				syncRefusal = nil
+			}
 			if encoded, err := msg.Encode(nil); err == nil {
 				if _, err := fastConn.Write(encoded); err != nil {
 					if err != io.EOF {

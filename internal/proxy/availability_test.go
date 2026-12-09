@@ -261,7 +261,7 @@ func TestShuntUnavailableErrorIsGeneric(t *testing.T) {
 	proxyClient, peerClient := regTCPPair(t)
 	proxyServer, peerServer := regTCPPair(t)
 	defer func() { _ = peerClient.Close(); _ = peerServer.Close() }()
-	go drain(peerServer)
+	go answerSyncs(peerServer)
 	done := make(chan string, 1)
 	go func() { done <- p.proxyQueryPhaseShunt(proxyClient, proxyServer, "db") }()
 

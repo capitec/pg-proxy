@@ -210,7 +210,7 @@ func TestMaskingFailureKeepsSessionUsable(t *testing.T) {
 	proxyServer, peerServer := regTCPPair(t)
 	defer func() { _ = peerClient.Close() }()
 	defer func() { _ = peerServer.Close() }()
-	go func() { _, _ = io.Copy(io.Discard, peerServer) }()
+	go answerSyncs(peerServer)
 
 	gotRFQ := make(chan struct{}, 1)
 	go func() {

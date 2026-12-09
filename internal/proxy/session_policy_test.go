@@ -306,7 +306,7 @@ func TestSessionClosedWhenTokenExpires(t *testing.T) {
 	proxyServer, peerServer := regTCPPair(t)
 	defer func() { _ = peerClient.Close() }()
 	defer func() { _ = peerServer.Close() }()
-	go func() { _, _ = io.Copy(io.Discard, peerServer) }()
+	go answerSyncs(peerServer)
 	p.connContexts.Store(proxyClient, &connContext{expiresAt: time.Now().Add(100 * time.Millisecond)})
 
 	reasonCh := make(chan string, 1)
@@ -334,12 +334,18 @@ func TestFunctionCallRefusedInQueryPhase(t *testing.T) {
 	defer func() { _ = peerServer.Close() }()
 	forwarded := make(chan byte, 4)
 	go func() {
-		buf := make([]byte, 1)
+		be := pgproto3.NewBackend(peerServer, peerServer)
 		for {
-			if _, err := peerServer.Read(buf); err != nil {
+			m, err := be.Receive()
+			if err != nil {
 				return
 			}
-			forwarded <- buf[0]
+			switch m.(type) {
+			case *pgproto3.FunctionCall:
+				forwarded <- 'F'
+			case *pgproto3.Sync:
+				_, _ = peerServer.Write(regMsg(&pgproto3.ReadyForQuery{TxStatus: 'I'}))
+			}
 		}
 	}()
 	go p.proxyQueryPhase(proxyClient, proxyServer, "db")
