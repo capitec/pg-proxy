@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 	pg_query "github.com/pganalyze/pg_query_go/v6"
@@ -20,21 +21,22 @@ const (
 // sanitizeAppNameValue strips NUL bytes and ASCII control characters (< 0x20,
 // except tab) from a value before it is injected into a PostgreSQL startup
 // parameter. NUL bytes are key/value delimiters in the wire protocol and could
-// inject additional parameters (IPT-009). Result is truncated to 62 bytes so
-// the "jwt:" prefix fits within NAMEDATALEN (63).
+// inject additional parameters (IPT-009). Postgres keeps 63 bytes of
+// application_name (NAMEDATALEN-1), so the result is cut to 59 bytes, on a
+// UTF-8 boundary, for "jwt:"+value to fit whole.
 func sanitizeAppNameValue(s string) string {
+	const maxBytes = 63 - len("jwt:")
 	var b strings.Builder
 	for _, r := range s {
 		if r == 0 || (r < 0x20 && r != '\t') {
 			continue
 		}
+		if b.Len()+utf8.RuneLen(r) > maxBytes {
+			break
+		}
 		b.WriteRune(r)
 	}
-	result := b.String()
-	if len(result) > 62 {
-		result = result[:62]
-	}
-	return result
+	return b.String()
 }
 
 // shouldSkipAnalysis returns true for internal/system queries that should bypass analysis.
@@ -486,7 +488,8 @@ func injectApplicationName(body []byte, jwtUser string) []byte {
 }
 
 // jwtForwardedStartupParams are the startup parameters a JWT-authenticated
-// client may set on the backend session (compared lower-case).
+// client may set on the backend session (compared lower-case). search_path
+// is dropped as well when masking is on: see replaceStartupCredentials.
 var jwtForwardedStartupParams = map[string]bool{
 	"user":               true,
 	"database":           true,
@@ -502,7 +505,9 @@ var jwtForwardedStartupParams = map[string]bool{
 // replaceStartupCredentials replaces the user and database in a startup message with backend credentials.
 // Also injects the JWT user's email into application_name for audit visibility.
 // This is used with JWT auth where clients authenticate with tokens but the proxy connects to the backend with service account credentials.
-func replaceStartupCredentials(body []byte, backendUser, backendDatabase, jwtEmail string) []byte {
+// dropSearchPath removes a client search_path: masking resolves unqualified
+// table names against the default path, so a client path could hide a table from it.
+func replaceStartupCredentials(body []byte, backendUser, backendDatabase, jwtEmail string, dropSearchPath bool) []byte {
 	if len(body) < 4 {
 		return body
 	}
@@ -548,7 +553,8 @@ func replaceStartupCredentials(body []byte, backendUser, backendDatabase, jwtEma
 	// sends (replication, options="-c ...", protocol extensions) would run
 	// with the shared service account's rights, so it is dropped.
 	for key := range params.Options {
-		if !jwtForwardedStartupParams[strings.ToLower(key)] {
+		lk := strings.ToLower(key)
+		if !jwtForwardedStartupParams[lk] || (dropSearchPath && lk == "search_path") {
 			slog.Debug("dropping startup parameter in JWT mode", "param", key)
 			delete(params.Options, key)
 		}

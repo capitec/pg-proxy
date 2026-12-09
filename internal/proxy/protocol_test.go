@@ -206,7 +206,7 @@ func TestReplaceStartupCredentials(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := replaceStartupCredentials(tt.body, tt.backendUser, tt.backendDatabase, tt.jwtEmail)
+			result := replaceStartupCredentials(tt.body, tt.backendUser, tt.backendDatabase, tt.jwtEmail, false)
 
 			// Parse result
 			params := parseStartupParams(result)
@@ -918,7 +918,7 @@ func TestReplaceStartupCredentialsDropsPrivilegedParams(t *testing.T) {
 	}
 	body = append(body, 0)
 
-	got := parseStartupParams(replaceStartupCredentials(body, "svc", "sales", "a@example.com"))
+	got := parseStartupParams(replaceStartupCredentials(body, "svc", "sales", "a@example.com", false))
 	for _, k := range []string{"replication", "options", "_pq_.x"} {
 		if _, ok := got.Options[k]; ok {
 			t.Errorf("parameter %q was forwarded", k)
