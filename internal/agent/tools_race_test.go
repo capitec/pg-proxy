@@ -43,7 +43,7 @@ func fakeDB() *sql.DB {
 	return db
 }
 
-// Regression (CODE-REVIEW Part 2): tools iterate cache.Indexes / TableStats / ColumnStats maps
+// Regression: tools iterate cache.Indexes / TableStats / ColumnStats maps
 // without the cache lock while Reload swaps/populates them under c.mu.
 func TestRaceToolsVsReload(t *testing.T) {
 	ctx := context.Background()

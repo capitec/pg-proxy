@@ -1,7 +1,7 @@
 package proxy
 
-// Regression tests for the process-crash, leak and race findings in
-// CODE-REVIEW-2026-12-09.md (Part 2, C1/C2/C5 and the related items).
+// Regression tests for process crashes, leaks and races in the query and
+// startup phases.
 // Before the fixes, several of these panicked and killed the test binary.
 
 import (
