@@ -8,7 +8,7 @@ import (
 )
 
 // The in-memory inference cache was a plain map; concurrent use crashed the
-// process with "fatal error: concurrent map writes" (CODE-REVIEW Part 2, C3).
+// process with "fatal error: concurrent map writes".
 func TestMemoryInferenceCacheConcurrentUse(t *testing.T) {
 	ctx := context.Background()
 	c := NewMemoryInferenceCache()

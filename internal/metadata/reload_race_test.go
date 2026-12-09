@@ -45,7 +45,7 @@ func fakeDB() *sql.DB {
 	return db
 }
 
-// Regression (CODE-REVIEW Part 2): GetCacheForDatabase fast path reads cache.Tables (len) without cache.mu
+// Regression: GetCacheForDatabase fast path reads cache.Tables (len) without cache.mu
 // while concurrent synchronous TTL refreshes (no single-flight) rewrite it.
 func TestRacePoolFastPathVsRefresh(t *testing.T) {
 	ctx := context.Background()
@@ -69,7 +69,7 @@ func TestRacePoolFastPathVsRefresh(t *testing.T) {
 	wg.Wait()
 }
 
-// Regression (CODE-REVIEW Part 2): Refresh -> saveToValkey marshals c.Tables/Indexes/... without
+// Regression: Refresh -> saveToValkey marshals c.Tables/Indexes/... without
 // c.mu while a concurrent Refresh (sync TTL path or background) rewrites them.
 func TestRaceSaveToValkeyVsReload(t *testing.T) {
 	ctx := context.Background()
