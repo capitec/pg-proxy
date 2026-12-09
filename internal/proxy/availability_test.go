@@ -1,11 +1,18 @@
 package proxy
 
 import (
+	"context"
 	"encoding/binary"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pgproxy/internal/agent"
+	"pgproxy/internal/config"
+
+	"github.com/jackc/pgx/v5/pgproto3"
 )
 
 // countingListener accepts connections, counts them and holds them open
@@ -125,4 +132,55 @@ func TestConnectBackend_DialTimeoutApplied(t *testing.T) {
 	if New(Config{}).dialTimeout() != defaultBackendDialTimeout || New(Config{}).startupTimeout() != defaultBackendStartupTimeout {
 		t.Fatal("zero config must use the defaults")
 	}
+}
+
+type panicAgent struct{}
+
+func (panicAgent) AnalyzeQuery(context.Context, string, string) (*agent.QueryDecision, error) {
+	panic("analyzer bug")
+}
+func (panicAgent) WarmupDatabase(context.Context, string) error { return nil }
+func (panicAgent) Close() error                                 { return nil }
+
+// A panic in a query-phase goroutine used to kill the whole process (only
+// handleConnection recovered). It must end that session only.
+func TestQueryPhaseGoroutinePanicEndsSessionOnly(t *testing.T) {
+	for _, mode := range []config.ProxyMode{config.ModeBlocking, config.ModeShunt} {
+		t.Run(string(mode), func(t *testing.T) {
+			p := New(Config{Mode: mode, Analyzer: panicAgent{}})
+			cs, cc := net.Pipe()
+			ss, sc := net.Pipe()
+			go drain(cc)
+			go drain(sc)
+			done := make(chan string, 1)
+			go func() {
+				if mode == config.ModeShunt {
+					done <- p.proxyQueryPhaseShunt(cs, ss, "db")
+				} else {
+					done <- p.proxyQueryPhase(cs, ss, "db")
+				}
+			}()
+			_, _ = cc.Write(regMsg(&pgproto3.Query{String: "SELECT * FROM t"}))
+			select {
+			case reason := <-done:
+				if !strings.Contains(reason, "panic") {
+					t.Fatalf("close reason %q, want a panic reason", reason)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("session did not end after a goroutine panic")
+			}
+			_ = cc.Close()
+			_ = sc.Close()
+		})
+	}
+}
+
+func TestRecoverSessionWithoutCloseDone(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer recoverSession("metrics report", nil)
+		panic("boom")
+	}()
+	<-done
 }
