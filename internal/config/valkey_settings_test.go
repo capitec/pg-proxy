@@ -57,6 +57,9 @@ func TestLoadFromEnv_ValkeyDefaults(t *testing.T) {
 	if cfg.ValkeyMaxValueBytes != 64<<20 {
 		t.Errorf("ValkeyMaxValueBytes = %d", cfg.ValkeyMaxValueBytes)
 	}
+	if cfg.RedshiftSSLMode != "" {
+		t.Errorf("RedshiftSSLMode = %q", cfg.RedshiftSSLMode)
+	}
 }
 
 func TestLoadFromEnv_ValkeySettings(t *testing.T) {
@@ -107,6 +110,14 @@ func TestLoadFromEnv_ValkeySettings(t *testing.T) {
 			}},
 		{name: "max value bytes too small", env: map[string]string{"VALKEY_MAX_VALUE_BYTES": "10"}, wantErr: "VALKEY_MAX_VALUE_BYTES"},
 		{name: "max value bytes not a number", env: map[string]string{"VALKEY_MAX_VALUE_BYTES": "64MiB"}, wantErr: "VALKEY_MAX_VALUE_BYTES"},
+		{name: "redshift sslmode", env: map[string]string{"REDSHIFT_SSLMODE": "verify-ca"},
+			check: func(t *testing.T, c *Config) {
+				if c.RedshiftSSLMode != "verify-ca" {
+					t.Errorf("sslmode = %q", c.RedshiftSSLMode)
+				}
+			}},
+		{name: "redshift sslmode disable rejected", env: map[string]string{"REDSHIFT_SSLMODE": "disable"}, wantErr: "REDSHIFT_SSLMODE"},
+		{name: "redshift sslmode prefer rejected", env: map[string]string{"REDSHIFT_SSLMODE": "prefer"}, wantErr: "REDSHIFT_SSLMODE"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

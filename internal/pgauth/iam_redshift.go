@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"sync"
 	"time"
 
 	"pgproxy/internal/config"
@@ -23,6 +24,81 @@ type RedshiftCredentials struct {
 	Username string
 	Password string
 	Expiry   time.Time
+}
+
+var (
+	redshiftAWSConfigMu    sync.Mutex
+	redshiftAWSConfigCache = map[rdsAWSConfigKey]aws.Config{}
+
+	// loadRedshiftAWSConfig loads the AWS config for key. A variable so
+	// tests can count loads without real AWS credentials.
+	loadRedshiftAWSConfig = loadRedshiftAWSConfigFromEnv
+)
+
+// redshiftAWSConfig returns the AWS config (and so the credentials provider)
+// for cfg's Redshift IAM settings, loading it once and reusing it, as
+// rdsAWSConfig does for PostgreSQL. Its Credentials is an
+// aws.CredentialsCache, so base credentials and assumed-role sessions are
+// refreshed only when they near expiry instead of on every new connection.
+// Load failures are not cached.
+func redshiftAWSConfig(ctx context.Context, cfg *config.Config) (aws.Config, error) {
+	key := rdsAWSConfigKey{
+		region:      cfg.RedshiftAWSRegion,
+		roleARN:     cfg.RedshiftAssumeRoleARN,
+		externalID:  cfg.RedshiftAssumeRoleExternalID,
+		sessionName: cfg.RedshiftAssumeRoleSessionName,
+		duration:    cfg.RedshiftAssumeRoleDuration,
+	}
+
+	redshiftAWSConfigMu.Lock()
+	defer redshiftAWSConfigMu.Unlock()
+	if awsCfg, ok := redshiftAWSConfigCache[key]; ok {
+		return awsCfg, nil
+	}
+	awsCfg, err := loadRedshiftAWSConfig(ctx, key)
+	if err != nil {
+		return aws.Config{}, err
+	}
+	redshiftAWSConfigCache[key] = awsCfg
+	return awsCfg, nil
+}
+
+func loadRedshiftAWSConfigFromEnv(ctx context.Context, key rdsAWSConfigKey) (aws.Config, error) {
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(key.region))
+	if err != nil {
+		return aws.Config{}, fmt.Errorf("failed to load AWS config: %w", err)
+	}
+	if key.roleARN == "" {
+		return awsCfg, nil
+	}
+
+	// Optional cross-account role assumption
+	slog.Info("configuring AWS role assumption for Redshift",
+		"role_arn", key.roleARN,
+		"region", key.region,
+		"session_name", key.sessionName,
+		"duration_seconds", key.duration,
+		"has_external_id", key.externalID != "",
+	)
+
+	stsClient := sts.NewFromConfig(awsCfg)
+	provider := stscreds.NewAssumeRoleProvider(stsClient, key.roleARN,
+		func(o *stscreds.AssumeRoleOptions) {
+			o.RoleSessionName = key.sessionName
+			o.Duration = time.Duration(key.duration) * time.Second
+			if key.externalID != "" {
+				o.ExternalID = aws.String(key.externalID)
+			}
+		})
+
+	awsCfg, err = awsconfig.LoadDefaultConfig(ctx,
+		awsconfig.WithRegion(key.region),
+		awsconfig.WithCredentialsProvider(provider),
+	)
+	if err != nil {
+		return aws.Config{}, fmt.Errorf("failed to assume role %s: %w", key.roleARN, err)
+	}
+	return awsCfg, nil
 }
 
 // GetRedshiftCredentials calls redshift:GetClusterCredentials to obtain temporary
@@ -45,44 +121,9 @@ func GetRedshiftCredentials(ctx context.Context, cfg *config.Config) (*RedshiftC
 		return nil, fmt.Errorf("REDSHIFT_CLUSTER_ID is required for Redshift IAM authentication")
 	}
 
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(cfg.RedshiftAWSRegion))
+	awsCfg, err := redshiftAWSConfig(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load AWS config: %w", err)
-	}
-
-	// Optional cross-account role assumption
-	if cfg.RedshiftAssumeRoleARN != "" {
-		slog.Info("configuring AWS role assumption for Redshift",
-			"role_arn", cfg.RedshiftAssumeRoleARN,
-			"region", cfg.RedshiftAWSRegion,
-			"session_name", cfg.RedshiftAssumeRoleSessionName,
-			"duration_seconds", cfg.RedshiftAssumeRoleDuration,
-			"has_external_id", cfg.RedshiftAssumeRoleExternalID != "",
-		)
-
-		stsClient := sts.NewFromConfig(awsCfg)
-		provider := stscreds.NewAssumeRoleProvider(stsClient, cfg.RedshiftAssumeRoleARN,
-			func(o *stscreds.AssumeRoleOptions) {
-				o.RoleSessionName = cfg.RedshiftAssumeRoleSessionName
-				o.Duration = time.Duration(cfg.RedshiftAssumeRoleDuration) * time.Second
-				if cfg.RedshiftAssumeRoleExternalID != "" {
-					o.ExternalID = aws.String(cfg.RedshiftAssumeRoleExternalID)
-				}
-			})
-
-		awsCfg, err = awsconfig.LoadDefaultConfig(ctx,
-			awsconfig.WithRegion(cfg.RedshiftAWSRegion),
-			awsconfig.WithCredentialsProvider(provider),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("failed to assume role %s: %w", cfg.RedshiftAssumeRoleARN, err)
-		}
-
-		slog.Info("successfully assumed AWS role for Redshift",
-			"role_arn", cfg.RedshiftAssumeRoleARN,
-			"region", cfg.RedshiftAWSRegion,
-			"session_name", cfg.RedshiftAssumeRoleSessionName,
-		)
+		return nil, err
 	}
 
 	rsClient := redshift.NewFromConfig(awsCfg)
@@ -135,8 +176,8 @@ func GetRedshiftCredentials(ctx context.Context, cfg *config.Config) (*RedshiftC
 // temporary IAM credentials obtained from redshift:GetClusterCredentials.
 //
 // When RedshiftIAMAuth is false the string is returned unchanged (no-op).
-// TLS is enforced because Redshift requires an encrypted connection when using
-// IAM authentication.
+// TLS with certificate verification is enforced (see enforceRedshiftSSLMode),
+// because the temporary password is a bearer credential.
 func ApplyRedshiftIAMAuthToConnectionString(ctx context.Context, cfg *config.Config, connStr string) (string, error) {
 	if !cfg.RedshiftIAMAuth {
 		return connStr, nil
@@ -167,12 +208,8 @@ func ApplyRedshiftIAMAuthToConnectionString(ctx context.Context, cfg *config.Con
 	// via percent-encoding so the pgx driver receives the correct value.
 	u.User = url.UserPassword(creds.Username, creds.Password)
 
-	// Redshift requires TLS for IAM authentication.
+	enforceRedshiftSSLMode(u, cfg.RedshiftSSLMode)
 	query := u.Query()
-	if query.Get("sslmode") == "" || query.Get("sslmode") == "disable" {
-		query.Set("sslmode", "require")
-	}
-	u.RawQuery = query.Encode()
 
 	slog.Debug("Redshift IAM authentication applied to connection string",
 		"cluster", cfg.RedshiftClusterID,
@@ -183,4 +220,25 @@ func ApplyRedshiftIAMAuthToConnectionString(ctx context.Context, cfg *config.Con
 	)
 
 	return u.String(), nil
+}
+
+// enforceRedshiftSSLMode sets the sslmode of a URL that carries Redshift IAM
+// credentials. override (REDSHIFT_SSLMODE: require, verify-ca or
+// verify-full, validated at startup) wins when set. Otherwise verify-ca and
+// verify-full in the URL are kept and anything else becomes verify-full:
+// with sslmode=require the server certificate is not checked, so anyone on
+// the network path could present their own and collect the credentials.
+// verify-full checks the certificate against the system roots, which include
+// the Amazon roots Redshift certificates chain to.
+func enforceRedshiftSSLMode(u *url.URL, override string) {
+	query := u.Query()
+	switch {
+	case override != "":
+		query.Set("sslmode", override)
+	case query.Get("sslmode") == "verify-full", query.Get("sslmode") == "verify-ca":
+		// already verified
+	default:
+		query.Set("sslmode", "verify-full")
+	}
+	u.RawQuery = query.Encode()
 }
