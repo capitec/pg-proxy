@@ -14,6 +14,7 @@ import (
 
 	"pgproxy/internal/agent"
 	"pgproxy/internal/config"
+	"pgproxy/internal/redact"
 )
 
 // MaskingAgent handles query rewriting using hybrid deterministic + LLM approach
@@ -26,6 +27,10 @@ type MaskingAgent struct {
 
 	// columnLookup returns a table's column names; nil means getTableColumns.
 	columnLookup func(ctx context.Context, schema, table string) ([]string, error)
+
+	// sendRawQuery puts the query in the prompt verbatim
+	// (LLM_SEND_RAW_QUERY=true); by default it is normalized.
+	sendRawQuery bool
 }
 
 // NewMaskingAgent creates a new masking agent
@@ -41,6 +46,7 @@ func NewMaskingAgent(ctx context.Context, db *sql.DB, metadata *MaskingMetadata,
 		metadata:       metadata,
 		inferenceCache: inferenceCache,
 		dbName:         dbName,
+		sendRawQuery:   cfg.LLMSendRawQuery,
 	}, nil
 }
 
@@ -159,10 +165,23 @@ func (a *MaskingAgent) CompleteMasking(ctx context.Context, query string, result
 		return fallback("unknown_table_columns_unavailable")
 	}
 
+	// The query as the LLM may see it. By default its constants are replaced
+	// by $n placeholders (LLM_SEND_RAW_QUERY=true sends it verbatim). If it
+	// cannot be normalized nothing is sent: that is an LLM failure.
+	promptQuery := result.RewrittenQuery
+	if !a.sendRawQuery {
+		n, err := redact.NormalizeQuery(result.RewrittenQuery)
+		if err != nil {
+			slog.Warn("query could not be normalized for the LLM, nothing sent", "masking_unverified", true)
+			return fallback("llm_failure")
+		}
+		promptQuery = n
+	}
+
 	// Build LLM context
 	llmContext := a.metadata.FormatPartialMaskingContext(
 		result.OriginalQuery,
-		result.RewrittenQuery,
+		promptQuery,
 		result.MaskedColumns,
 		unknownTablesWithColumns,
 	)
@@ -177,6 +196,12 @@ func (a *MaskingAgent) CompleteMasking(ctx context.Context, query string, result
 	// it is the same path later (cached) executions take.
 	if out, ok := a.applyInference(query, unknownTablesWithColumns, inferred); ok {
 		return out
+	}
+
+	// The SQL the LLM wrote is based on the normalized query it was shown:
+	// its $n placeholders have no values, so it cannot be forwarded.
+	if !a.sendRawQuery {
+		return fallback("llm_classification_incomplete")
 	}
 
 	// The classification did not cover every table: fall back to the SQL the
@@ -269,10 +294,11 @@ func (m *MaskingMetadata) withInferredTables(unknownTables []UnknownTableInfo, i
 			if ic := inf.Columns[col]; ic != nil {
 				ci.Sensitive = ic.IsSensitive
 				ci.MaskType = ic.MaskType
-				ci.Params = ic.Params
-				if ci.Sensitive && ci.MaskType == "" {
+				if ci.Sensitive && !knownMaskTypes[ci.MaskType] {
 					ci.MaskType = MaskFull
 				}
+				// Inferred parameters are LLM output.
+				ci.Params = SanitizeMaskParams(ci.MaskType, ic.Params)
 			}
 			info.Columns[col] = ci
 		}
@@ -460,6 +486,7 @@ func (a *MaskingAgent) cacheInferenceResults(ctx context.Context, result *LLMCom
 
 	// Helper to find the right unknown table for an LLM response
 	findTable := func(llmTableName string) *UnknownTableInfo {
+		llmTableName = unquoteLLMName(llmTableName)
 		// Try exact match first
 		if t := tableMap[llmTableName]; t != nil {
 			return t
@@ -499,7 +526,7 @@ func (a *MaskingAgent) cacheInferenceResults(ctx context.Context, result *LLMCom
 			}
 		}
 
-		tableInferences[key].columns[mc.Column] = &InferredColumnMask{
+		tableInferences[key].columns[unquoteLLMName(mc.Column)] = &InferredColumnMask{
 			ColumnName:  mc.Column,
 			IsSensitive: true,
 			MaskType:    MaskType(mc.MaskType),
@@ -526,7 +553,7 @@ func (a *MaskingAgent) cacheInferenceResults(ctx context.Context, result *LLMCom
 			}
 		}
 
-		tableInferences[key].columns[uc.Column] = &InferredColumnMask{
+		tableInferences[key].columns[unquoteLLMName(uc.Column)] = &InferredColumnMask{
 			ColumnName:  uc.Column,
 			IsSensitive: false,
 			Reason:      uc.Reason,
@@ -634,10 +661,10 @@ func (a *MaskingAgent) InferTableMasking(ctx context.Context, schema, table stri
 	// Build context for LLM
 	var sb strings.Builder
 	sb.WriteString("Analyze the following table and determine which columns contain sensitive data:\n\n")
-	fmt.Fprintf(&sb, "Table: %s.%s\n", schema, table)
+	fmt.Fprintf(&sb, "Table: %s.%s\n", catalogName(schema), catalogName(table))
 	sb.WriteString("Columns:\n")
 	for _, col := range columns {
-		fmt.Fprintf(&sb, "  - %s\n", col)
+		fmt.Fprintf(&sb, "  - %s\n", catalogName(col))
 	}
 	sb.WriteString("\n")
 
@@ -679,7 +706,7 @@ func (a *MaskingAgent) InferTableMasking(ctx context.Context, schema, table stri
 	// Build InferredTableMasking
 	columnMasks := make(map[string]*InferredColumnMask)
 	for _, sc := range inferenceResult.SensitiveColumns {
-		columnMasks[sc.Column] = &InferredColumnMask{
+		columnMasks[unquoteLLMName(sc.Column)] = &InferredColumnMask{
 			ColumnName:  sc.Column,
 			IsSensitive: true,
 			MaskType:    MaskType(sc.MaskType),
@@ -688,7 +715,7 @@ func (a *MaskingAgent) InferTableMasking(ctx context.Context, schema, table stri
 		}
 	}
 	for _, nc := range inferenceResult.NonSensitiveColumns {
-		columnMasks[nc.Column] = &InferredColumnMask{
+		columnMasks[unquoteLLMName(nc.Column)] = &InferredColumnMask{
 			ColumnName:  nc.Column,
 			IsSensitive: false,
 			Reason:      nc.Reason,

@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 
@@ -17,6 +16,10 @@ type RedshiftAgent struct {
 	db    *sql.DB
 	cache *metadata.RedshiftCache // Redshift doesn't support multi-DB like PostgreSQL
 	tools *RedshiftTools          // Pre-initialized tools to avoid recreation on every query
+
+	// sendRawQuery sends query text and tool output to the LLM verbatim
+	// (LLM_SEND_RAW_QUERY=true). By default constants are stripped.
+	sendRawQuery bool
 }
 
 // NewRedshiftAgent creates a new Redshift query analysis agent
@@ -28,10 +31,11 @@ func NewRedshiftAgent(ctx context.Context, db *sql.DB, cache *metadata.RedshiftC
 	}
 
 	return &RedshiftAgent{
-		llm:   llm,
-		db:    db,
-		cache: cache,
-		tools: NewRedshiftTools(db, cache),
+		llm:          llm,
+		db:           db,
+		cache:        cache,
+		tools:        NewRedshiftTools(db, cache),
+		sendRawQuery: cfg.LLMSendRawQuery,
 	}, nil
 }
 
@@ -118,18 +122,26 @@ Be practical. A query that works efficiently at scale should pass. You are catch
 func (s *RedshiftAgent) AnalyzeQuery(ctx context.Context, database string, query string) (*QueryDecision, error) {
 	slog.Debug("analyzing query", "agent", "redshift", "database", database, "query", query)
 
-	// Use pre-initialized tools (avoids recreation on every query)
-	toolDefs := s.tools.GetToolDefinitions()
+	// What the LLM may see of the query. If it cannot be normalized, nothing
+	// is sent and the error is handled like an LLM failure (fail-open).
+	llmQuery, err := llmQueryText(query, s.sendRawQuery)
+	if err != nil {
+		return nil, err
+	}
+
+	// The shared tools are copied per call to carry this query.
+	tools := s.tools.forQuery(query, !s.sendRawQuery)
+	toolDefs := tools.GetToolDefinitions()
 
 	// Pre-fetch schema context for tables referenced in the query so the LLM has
 	// the information it needs without requiring a tool round-trip.
-	schemaCtx := s.tools.BuildSchemaContext(query)
+	schemaCtx := tools.BuildSchemaContext(query)
 
 	var userMsg string
 	if schemaCtx != "" {
-		userMsg = fmt.Sprintf("Analyze this Redshift SQL query for efficiency:\n\n```sql\n%s\n```\n\n%s\nUse the available tools to run EXPLAIN or fetch additional metadata if needed. Then provide your decision as JSON.", query, schemaCtx)
+		userMsg = fmt.Sprintf("Analyze this Redshift SQL query for efficiency:\n\n```sql\n%s\n```\n\n%s\nUse the available tools to run EXPLAIN or fetch additional metadata if needed. Then provide your decision as JSON.", llmQuery, schemaCtx)
 	} else {
-		userMsg = fmt.Sprintf("Analyze this Redshift SQL query for efficiency:\n\n```sql\n%s\n```\n\nUse the available tools to examine the schema, distribution keys, sort keys, and query plan. Then provide your decision as JSON.", query)
+		userMsg = fmt.Sprintf("Analyze this Redshift SQL query for efficiency:\n\n```sql\n%s\n```\n\nUse the available tools to examine the schema, distribution keys, sort keys, and query plan. Then provide your decision as JSON.", llmQuery)
 	}
 
 	// Build initial message
@@ -140,7 +152,7 @@ func (s *RedshiftAgent) AnalyzeQuery(ctx context.Context, database string, query
 	// Agentic loop - keep calling until we get a final answer
 	maxIterations := 10
 	for i := 0; i < maxIterations; i++ {
-		resp, err := s.llm.Converse(ctx, redshiftSystemPrompt, messages, toolDefs)
+		resp, err := s.llm.Converse(ctx, redshiftSystemPrompt+untrustedDataNotice, messages, toolDefs)
 		if err != nil {
 			return nil, fmt.Errorf("converse failed: %w", err)
 		}
@@ -157,9 +169,9 @@ func (s *RedshiftAgent) AnalyzeQuery(ctx context.Context, database string, query
 		toolResults := make(map[string]string)
 		for _, call := range resp.ToolCalls {
 			slog.Debug("calling tool", "agent", "redshift", "database", database, "tool", call.Name)
-			result, err := s.tools.CallTool(ctx, call.Name, call.Input)
+			result, err := tools.CallTool(ctx, call.Name, call.Input)
 			if err != nil {
-				result = fmt.Sprintf("Error: %v", err)
+				result = toolErrorText(err, tools.redact)
 			}
 			toolResults[call.ID] = result
 		}
@@ -172,44 +184,18 @@ func (s *RedshiftAgent) AnalyzeQuery(ctx context.Context, database string, query
 	return nil, fmt.Errorf("agent exceeded maximum iterations")
 }
 
+// parseDecisionRedshift parses the LLM's final answer strictly; see
+// parseVerdict. An error is handled by the proxy as an LLM failure.
 func parseDecisionRedshift(text string) (*QueryDecision, error) {
-	// Try to find JSON in the response
-	start := -1
-	end := -1
-	braceCount := 0
-
-	for i, c := range text {
-		if c == '{' {
-			if start == -1 {
-				start = i
-			}
-			braceCount++
-		} else if c == '}' {
-			braceCount--
-			if braceCount == 0 && start != -1 {
-				end = i + 1
-				break
-			}
-		}
+	decision, err := parseVerdict(text)
+	if err != nil {
+		return nil, err
 	}
-
-	if start == -1 || end == -1 {
-		return nil, fmt.Errorf("could not find JSON decision in response: %s", text)
-	}
-
-	jsonStr := text[start:end]
-	var decision QueryDecision
-	if err := json.Unmarshal([]byte(jsonStr), &decision); err != nil {
-		return nil, fmt.Errorf("failed to parse decision JSON: %w", err)
-	}
-
-	// Log the analysis result
 	slog.Debug("redshift analysis result",
 		"approved", decision.Approved,
 		"reason", decision.Reason,
 		"details", decision.Details,
 		"suggested_fix", decision.SuggestedFix,
 	)
-
-	return &decision, nil
+	return decision, nil
 }

@@ -361,6 +361,9 @@ func initReporter(ctx context.Context, cfg *config.Config) reporter.Reporter {
 			os.Exit(1)
 		}
 		slog.Info("PostgreSQL reporter initialized", "table", cfg.ReporterTableName)
+		reporter.WarnSharedReporterDB(cfg.ReporterDBURL, cfg.BackendURL, cfg.ReporterDBURLSet)
+		reporter.StartRetention(ctx, reporterDB, []string{cfg.ReporterTableName, "query_metrics"},
+			cfg.ReporterRetentionDays, reporter.RetentionInterval)
 		return rep
 
 	case "log":

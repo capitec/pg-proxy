@@ -6,13 +6,16 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"pgproxy/internal/config"
 
@@ -54,6 +57,9 @@ func createHeaders(apiKey, virtualKey string, metadata map[string]any) map[strin
 func NewPortkeyClient(cfg *config.Config) (*PortkeyClient, error) {
 	if cfg.PortkeyBaseURL == "" {
 		return nil, fmt.Errorf("PORTKEY_BASE_URL is required")
+	}
+	if err := checkPortkeyURL(cfg.PortkeyBaseURL, cfg.PortkeyAllowHTTP); err != nil {
+		return nil, err
 	}
 
 	headers := createHeaders(
@@ -110,7 +116,54 @@ func newHTTPClient(caCertPath string) (*http.Client, error) {
 	return &http.Client{
 		Timeout:   120 * time.Second,
 		Transport: transport,
+		// Never follow a redirect: it would re-send the API key headers and
+		// the prompt to wherever the gateway (or anything in between)
+		// points. A redirect is returned as an error instead.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return errPortkeyRedirect
+		},
 	}, nil
+}
+
+var errPortkeyRedirect = errors.New("portkey: redirect refused")
+
+// checkPortkeyURL requires an absolute https URL, or http when allowHTTP is
+// set (PORTKEY_ALLOW_HTTP, for local development).
+func checkPortkeyURL(raw string, allowHTTP bool) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid PORTKEY_BASE_URL: %w", err)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("invalid PORTKEY_BASE_URL: no host")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if allowHTTP {
+			slog.Warn("PORTKEY_BASE_URL uses plain http (PORTKEY_ALLOW_HTTP=true): the API key and prompts are sent unencrypted")
+			return nil
+		}
+		return fmt.Errorf("PORTKEY_BASE_URL must use https (set PORTKEY_ALLOW_HTTP=true to allow http for development)")
+	default:
+		return fmt.Errorf("invalid PORTKEY_BASE_URL scheme %q (must be https)", u.Scheme)
+	}
+}
+
+// maxErrorBody bounds how much of a gateway error body is logged or
+// wrapped into an error. Error bodies can echo the request, prompt included.
+const maxErrorBody = 2 << 10
+
+func truncateBody(b []byte) string {
+	if len(b) <= maxErrorBody {
+		return string(b)
+	}
+	cut := maxErrorBody
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	return string(b[:cut]) + fmt.Sprintf("...[truncated %d bytes]", len(b)-cut)
 }
 
 // ── OpenAI Chat Completions wire types ───────────────────────────────────────
@@ -246,7 +299,7 @@ func (pc *PortkeyClient) Converse(
 		return nil, fmt.Errorf("portkey: read response: %w", err)
 	}
 	if httpResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("portkey: HTTP %d: %s", httpResp.StatusCode, string(respBody))
+		return nil, fmt.Errorf("portkey: HTTP %d: %s", httpResp.StatusCode, truncateBody(respBody))
 	}
 
 	var ar openAIResponse
@@ -254,7 +307,7 @@ func (pc *PortkeyClient) Converse(
 		return nil, fmt.Errorf("portkey: parse response: %w", err)
 	}
 	if ar.Error != nil {
-		return nil, fmt.Errorf("portkey: %s: %s", ar.Error.Type, ar.Error.Message)
+		return nil, fmt.Errorf("portkey: %s: %s", truncateBody([]byte(ar.Error.Type)), truncateBody([]byte(ar.Error.Message)))
 	}
 	if len(ar.Choices) == 0 {
 		return nil, fmt.Errorf("portkey: empty choices in response")

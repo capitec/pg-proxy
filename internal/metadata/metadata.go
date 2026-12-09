@@ -59,13 +59,11 @@ type TableStats struct {
 
 // ColumnStats represents column statistics
 type ColumnStats struct {
-	Schema          string
-	Table           string
-	Column          string
-	NullFraction    float64
-	DistinctValues  float64
-	MostCommonVals  []string
-	MostCommonFreqs []float64
+	Schema         string
+	Table          string
+	Column         string
+	NullFraction   float64
+	DistinctValues float64
 }
 
 // PGSetting represents a PostgreSQL configuration setting
@@ -576,21 +574,22 @@ func (c *Cache) loadTableStats(ctx context.Context) error {
 	return rows.Err()
 }
 
-func (c *Cache) loadColumnStats(ctx context.Context) error {
-	query := `
+// columnStatsQuery reads per-column planner statistics. It deliberately does
+// not select most_common_vals or histogram_bounds: those are samples of the
+// stored values themselves, and nothing here needs them.
+const columnStatsQuery = `
 		SELECT
 			schemaname,
 			tablename,
 			attname,
 			null_frac,
-			n_distinct,
-			most_common_vals::text,
-			most_common_freqs::text
+			n_distinct
 		FROM pg_stats
 		WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
 	`
 
-	rows, err := c.db.QueryContext(ctx, query)
+func (c *Cache) loadColumnStats(ctx context.Context) error {
+	rows, err := c.db.QueryContext(ctx, columnStatsQuery)
 	if err != nil {
 		return err
 	}
@@ -612,9 +611,8 @@ func (c *Cache) loadColumnStats(ctx context.Context) error {
 
 		var schema, tableName, colName string
 		var nullFrac, nDistinct float64
-		var commonVals, commonFreqs *string
 
-		if err := rows.Scan(&schema, &tableName, &colName, &nullFrac, &nDistinct, &commonVals, &commonFreqs); err != nil {
+		if err := rows.Scan(&schema, &tableName, &colName, &nullFrac, &nDistinct); err != nil {
 			return err
 		}
 
@@ -625,7 +623,6 @@ func (c *Cache) loadColumnStats(ctx context.Context) error {
 			Column:         colName,
 			NullFraction:   nullFrac,
 			DistinctValues: nDistinct,
-			// TODO: parse commonVals and commonFreqs arrays if needed
 		}
 	}
 
