@@ -444,6 +444,12 @@ func LoadFromEnv() (*Config, error) {
 		return nil, fmt.Errorf("invalid REPORTER_TABLE_NAME: %q (must be a valid SQL identifier: start with letter/underscore, contain only letters, digits, underscores)", cfg.ReporterTableName)
 	}
 
+	// Validate message size: it is converted to uint32 bytes, so negative or
+	// very large values wrapped around (-1 became ~4 GiB, 4096 became 0).
+	if cfg.MaxMessageSizeMB < 1 || cfg.MaxMessageSizeMB > 1024 {
+		return nil, fmt.Errorf("invalid MAX_MESSAGE_SIZE_MB: %d (must be between 1 and 1024)", cfg.MaxMessageSizeMB)
+	}
+
 	// If reporter DB URL not set, use backend URL
 	if cfg.ReporterDBURL == "" {
 		cfg.ReporterDBURL = cfg.BackendURL
