@@ -394,3 +394,106 @@ func TestStorableQueryHonoursStoreRawQuery(t *testing.T) {
 		t.Fatalf("raw SQL not stored with STORE_RAW_QUERY on: %q", got)
 	}
 }
+
+type rejectAgent struct{}
+
+func (rejectAgent) AnalyzeQuery(ctx context.Context, db, q string) (*agent.QueryDecision, error) {
+	return &agent.QueryDecision{Approved: false, Reason: "too slow"}, nil
+}
+func (rejectAgent) WarmupDatabase(context.Context, string) error { return nil }
+func (rejectAgent) Close() error                                 { return nil }
+
+// A refused Parse used to answer ErrorResponse+ReadyForQuery at once while the
+// client's Bind/Execute still reached the backend, where they ran a previously
+// prepared unnamed statement with the new parameters. They must be discarded
+// until Sync, and only the backend's ReadyForQuery (for that Sync) is sent.
+func TestRefusedParseSkipsUntilSync(t *testing.T) {
+	p := New(Config{Mode: config.ModeBlocking, Analyzer: rejectAgent{}})
+	proxyClient, peerClient := regTCPPair(t)
+	proxyServer, peerServer := regTCPPair(t)
+	defer func() { _ = peerClient.Close(); _ = peerServer.Close() }()
+
+	// Fake backend: record message types; answer Sync with ReadyForQuery 'T'.
+	got := make(chan byte, 32)
+	go func() {
+		be := pgproto3.NewBackend(peerServer, peerServer)
+		for {
+			m, err := be.Receive()
+			if err != nil {
+				close(got)
+				return
+			}
+			switch m.(type) {
+			case *pgproto3.Parse:
+				got <- 'P'
+			case *pgproto3.Bind:
+				got <- 'B'
+			case *pgproto3.Execute:
+				got <- 'E'
+			case *pgproto3.Sync:
+				got <- 'S'
+				_, _ = peerServer.Write(regMsg(&pgproto3.ReadyForQuery{TxStatus: 'T'}))
+			case *pgproto3.Terminate:
+				got <- 'X'
+			}
+		}
+	}()
+
+	var rfqs []byte
+	var errs int
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		fe := pgproto3.NewFrontend(peerClient, peerClient)
+		for {
+			m, err := fe.Receive()
+			if err != nil {
+				return
+			}
+			switch v := m.(type) {
+			case *pgproto3.ErrorResponse:
+				errs++
+			case *pgproto3.ReadyForQuery:
+				rfqs = append(rfqs, v.TxStatus)
+				_, _ = peerClient.Write(regTerminate)
+			}
+		}
+	}()
+
+	var batch []byte
+	for _, m := range []pgproto3.FrontendMessage{
+		&pgproto3.Parse{Query: "SELECT * FROM big a CROSS JOIN big b WHERE a.id = $1"},
+		&pgproto3.Bind{Parameters: [][]byte{[]byte("1")}},
+		&pgproto3.Execute{},
+		&pgproto3.Sync{},
+	} {
+		batch = append(batch, regMsg(m)...)
+	}
+	_, _ = peerClient.Write(batch)
+
+	reason := p.proxyQueryPhase(proxyClient, proxyServer, "db")
+	_ = peerClient.Close()
+	<-clientDone
+
+	var seen []byte
+	for {
+		select {
+		case b, ok := <-got:
+			if !ok {
+				goto checked
+			}
+			seen = append(seen, b)
+		case <-time.After(2 * time.Second):
+			goto checked
+		}
+	}
+checked:
+	for _, b := range seen {
+		if b == 'P' || b == 'B' || b == 'E' {
+			t.Fatalf("backend received %q from a refused batch (all: %q)", b, seen)
+		}
+	}
+	if errs != 1 || len(rfqs) != 1 || rfqs[0] != 'T' {
+		t.Fatalf("client got %d errors and ReadyForQuery %q, want 1 error and one RFQ 'T' (reason %q)", errs, rfqs, reason)
+	}
+}

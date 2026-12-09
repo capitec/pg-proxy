@@ -19,6 +19,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pgproxy/internal/agent"
@@ -1669,6 +1670,11 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 		runClientWriter(clientConn, clientWrites, done, closeDone)
 	}()
 
+	// Backend transaction status from its last ReadyForQuery. Replies the proxy
+	// synthesises (for a blocked query) must report the real status, not 'I'.
+	var txStatus atomic.Uint32
+	txStatus.Store('I')
+
 	// Server -> Client (forwarding via channel and metrics tracking)
 	wg.Add(1)
 	go func() {
@@ -1732,6 +1738,9 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			}
 			currentQueryMu.Unlock()
 
+			if rfq, ok := msg.(*pgproto3.ReadyForQuery); ok {
+				txStatus.Store(uint32(rfq.TxStatus))
+			}
 			logServerMessage(msg)
 			if encoded, err := msg.Encode(nil); err == nil {
 				select {
@@ -1747,6 +1756,22 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		// After a refused Parse, the client's following Bind/Describe/Execute
+		// belong to the refused statement. They are discarded until Sync, as
+		// Postgres itself does after an error; forwarding them would run a
+		// previously prepared unnamed statement with the new parameters.
+		skipUntilSync := false
+		refuse := func(msg pgproto3.FrontendMessage, errResp []byte) bool {
+			if !sendToClient(clientWrites, done, errResp) {
+				return false
+			}
+			if _, isParse := msg.(*pgproto3.Parse); isParse {
+				// The backend's ReadyForQuery for the client's Sync ends the cycle.
+				skipUntilSync = true
+				return true
+			}
+			return sendToClient(clientWrites, done, createReadyForQueryStatus(byte(txStatus.Load())))
+		}
 		for {
 			msg, err := client.Receive()
 			if err != nil {
@@ -1759,6 +1784,17 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 					closeDone("client read error: " + err.Error())
 				}
 				return
+			}
+
+			if skipUntilSync {
+				switch msg.(type) {
+				case *pgproto3.Sync:
+					skipUntilSync = false // forward it: the backend answers with ReadyForQuery
+				case *pgproto3.Terminate:
+					// handled below
+				default:
+					continue
+				}
 			}
 
 			// Check if this is a query that needs analysis
@@ -1831,18 +1867,11 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 					}(query, llmLatency, queryStart)
 				}
 
-				// Send error response to client via channel (thread-safe)
-				select {
-				case clientWrites <- createErrorResponse(reason, details, hint):
-				case <-done:
+				// Send error response to client via channel (thread-safe).
+				// Don't forward to server - query is blocked.
+				if !refuse(msg, createErrorResponse(reason, details, hint)) {
 					return
 				}
-				select {
-				case clientWrites <- createReadyForQuery():
-				case <-done:
-					return
-				}
-				// Don't forward to server - query is blocked
 				continue
 			}
 
@@ -1861,7 +1890,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 					// and the old 5s write deadline was never cleared, so it killed the
 					// session on its next write. ReadyForQuery lets the client continue.
 					errResp := createErrorResponse("query blocked: masking failed", "Masking encountered a parse error on this query.", "Check query syntax or contact your DBA")
-					if !sendToClient(clientWrites, done, errResp) || !sendToClient(clientWrites, done, createReadyForQuery()) {
+					if !refuse(msg, errResp) {
 						return
 					}
 					continue
@@ -2117,6 +2146,10 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 		runClientWriter(clientConn, clientWrites, done, closeDone)
 	}()
 
+	// Fast backend transaction status from its last ReadyForQuery.
+	var txStatus atomic.Uint32
+	txStatus.Store('I')
+
 	// Fast server -> Client forwarding
 	wg.Add(1)
 	go func() {
@@ -2134,6 +2167,9 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				}
 				return
 			}
+			if rfq, ok := msg.(*pgproto3.ReadyForQuery); ok {
+				txStatus.Store(uint32(rfq.TxStatus))
+			}
 			logServerMessage(msg)
 			if encoded, err := msg.Encode(nil); err == nil {
 				select {
@@ -2149,6 +2185,18 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		// See proxyQueryPhase: after a refused Parse, discard until Sync.
+		skipUntilSync := false
+		refuse := func(msg pgproto3.FrontendMessage, errResp []byte) bool {
+			if !sendToClient(clientWrites, done, errResp) {
+				return false
+			}
+			if _, isParse := msg.(*pgproto3.Parse); isParse {
+				skipUntilSync = true
+				return true
+			}
+			return sendToClient(clientWrites, done, createReadyForQueryStatus(byte(txStatus.Load())))
+		}
 		for {
 			msg, err := client.Receive()
 			if err != nil {
@@ -2161,6 +2209,16 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 					closeDone("client read error: " + err.Error())
 				}
 				return
+			}
+
+			if skipUntilSync {
+				switch msg.(type) {
+				case *pgproto3.Sync:
+					skipUntilSync = false // forward it to the fast node, which answers with ReadyForQuery
+				case *pgproto3.Terminate:
+				default:
+					continue
+				}
 			}
 
 			var query string
@@ -2187,14 +2245,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				if isWriteQuery(query) {
 					slog.Warn("blocking write query in shunt mode", "fingerprint", fingerprintQuery(query))
 					slog.Debug("blocked query text", "query", query)
-					select {
-					case clientWrites <- createShuntBlockedError("write operations not allowed"):
-					case <-done:
-						return
-					}
-					select {
-					case clientWrites <- createReadyForQuery():
-					case <-done:
+					if !refuse(msg, createShuntBlockedError("write operations not allowed")) {
 						return
 					}
 					continue
@@ -2203,14 +2254,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				// Block transactions in shunt mode
 				if isTransactionQuery(query) {
 					slog.Warn("blocking transaction in shunt mode", "fingerprint", fingerprintQuery(query))
-					select {
-					case clientWrites <- createShuntBlockedError("transactions not allowed"):
-					case <-done:
-						return
-					}
-					select {
-					case clientWrites <- createReadyForQuery():
-					case <-done:
+					if !refuse(msg, createShuntBlockedError("transactions not allowed")) {
 						return
 					}
 					continue
@@ -2225,14 +2269,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 					sc, ss, err := getShuntConn()
 					if err != nil {
 						slog.Error("failed to get shunt connection, blocking query", "error", err)
-						select {
-						case clientWrites <- createErrorResponse("shunt node unavailable", err.Error(), ""):
-						case <-done:
-							return
-						}
-						select {
-						case clientWrites <- createReadyForQuery():
-						case <-done:
+						if !refuse(msg, createErrorResponse("shunt node unavailable", err.Error(), "")) {
 							return
 						}
 						continue
@@ -2245,14 +2282,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 								slog.Error("error writing to shunt server", "error", err)
 							}
 							// Don't close done here, just report error to client
-							select {
-							case clientWrites <- createErrorResponse("shunt node error", err.Error(), ""):
-							case <-done:
-								return
-							}
-							select {
-							case clientWrites <- createReadyForQuery():
-							case <-done:
+							if !refuse(msg, createErrorResponse("shunt node error", err.Error(), "")) {
 								return
 							}
 							continue
@@ -2266,14 +2296,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				if !approved {
 					// This shouldn't happen in shunt mode (rejected = shunted), but handle it
 					slog.Warn("query rejected but not shunted, blocking", "fingerprint", fingerprintQuery(query), "reason", reason)
-					select {
-					case clientWrites <- createErrorResponse(reason, "", ""):
-					case <-done:
-						return
-					}
-					select {
-					case clientWrites <- createReadyForQuery():
-					case <-done:
+					if !refuse(msg, createErrorResponse(reason, "", "")) {
 						return
 					}
 					continue
