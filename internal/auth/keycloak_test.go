@@ -61,9 +61,10 @@ func TestValidateToken(t *testing.T) {
 
 	// Create auth provider
 	auth, err := NewKeycloakAuth(KeycloakConfig{
-		DiscoveryURL: mockServer.URL + "/.well-known/openid-configuration",
-		Audiences:    []string{"YODA", "test-audience"},
-		AllowedRoles: []string{"CECContHandOverServiceClient", "admin"},
+		DiscoveryURL:       mockServer.URL + "/.well-known/openid-configuration",
+		AllowHTTPDiscovery: true,
+		Audiences:          []string{"YODA", "test-audience"},
+		AllowedRoles:       []string{"CECContHandOverServiceClient", "admin"},
 	})
 	if err != nil {
 		t.Fatalf("failed to create auth: %v", err)
@@ -230,10 +231,11 @@ func TestValidateToken(t *testing.T) {
 	t.Run("issuer override for EntraID", func(t *testing.T) {
 		// Create auth provider with issuer override (simulating EntraID scenario)
 		authWithOverride, err := NewKeycloakAuth(KeycloakConfig{
-			DiscoveryURL:   mockServer.URL + "/.well-known/openid-configuration",
-			IssuerOverride: "https://sts.windows.net/a428b46f-c29b-4a6c-85f1-8e05c10b6671/",
-			Audiences:      []string{"YODA"},
-			AllowedRoles:   []string{"CECContHandOverServiceClient"},
+			DiscoveryURL:       mockServer.URL + "/.well-known/openid-configuration",
+			AllowHTTPDiscovery: true,
+			IssuerOverride:     "https://sts.windows.net/a428b46f-c29b-4a6c-85f1-8e05c10b6671/",
+			Audiences:          []string{"YODA"},
+			AllowedRoles:       []string{"CECContHandOverServiceClient"},
 		})
 		if err != nil {
 			t.Fatalf("failed to create auth with override: %v", err)
@@ -276,7 +278,7 @@ func TestValidateToken(t *testing.T) {
 }
 
 func TestExtractRoles(t *testing.T) {
-	auth := &KeycloakAuth{}
+	auth := &KeycloakAuth{config: KeycloakConfig{ClientID: "my-client"}, roleClientID: "my-client"}
 
 	tests := []struct {
 		name     string
@@ -298,6 +300,17 @@ func TestExtractRoles(t *testing.T) {
 				"roles": []interface{}{"role3", "role4"},
 			},
 			expected: []string{"role3", "role4"},
+		},
+		{
+			name: "other client's roles ignored",
+			claims: jwt.MapClaims{
+				"resource_access": map[string]interface{}{
+					"other-client": map[string]interface{}{
+						"roles": []interface{}{"admin"},
+					},
+				},
+			},
+			expected: nil,
 		},
 		{
 			name: "resource_access roles",
@@ -505,9 +518,10 @@ func TestSessionCaching(t *testing.T) {
 	serverURL = mockServer.URL
 
 	auth, err := NewKeycloakAuth(KeycloakConfig{
-		DiscoveryURL: mockServer.URL + "/.well-known/openid-configuration",
-		Audiences:    []string{"YODA"},
-		AllowedRoles: []string{"admin"},
+		DiscoveryURL:       mockServer.URL + "/.well-known/openid-configuration",
+		AllowHTTPDiscovery: true,
+		Audiences:          []string{"YODA"},
+		AllowedRoles:       []string{"admin"},
 	})
 	if err != nil {
 		t.Fatalf("failed to create auth: %v", err)

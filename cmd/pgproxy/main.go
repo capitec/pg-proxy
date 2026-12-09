@@ -167,6 +167,7 @@ func main() {
 		BackendDialTimeout:           cfg.BackendDialTimeout,
 		BackendStartupTimeout:        cfg.BackendStartupTimeout,
 		ProxyProtocolTrustedCIDRs:    cfg.ProxyProtocolTrustedCIDRs,
+		AnalysisFailClosed:           cfg.AnalysisFailureMode == config.AnalysisFailClosed,
 	}
 	if len(cfg.ProxyProtocolTrustedCIDRs) > 0 {
 		slog.Info("PROXY protocol enabled for trusted peers", "cidrs", cfg.ProxyProtocolTrustedCIDRs)
@@ -177,6 +178,13 @@ func main() {
 	if authenticator != nil {
 		proxyCfg.Authenticator = authenticator
 		proxyCfg.AllowedDatabases = cfg.OIDCAllowedDatabases
+		proxyCfg.Session = proxy.SessionPolicy{
+			AllowJWTWithoutTLS: cfg.AllowJWTWithoutTLS,
+			MaxSessionLifetime: cfg.MaxSessionLifetime,
+			RoleClaim:          cfg.OIDCRoleClaim,
+			RoleMap:            cfg.OIDCRoleMap,
+			AllowedPGRoles:     cfg.OIDCAllowedPGRoles,
+		}
 	}
 	if queryFilter != nil {
 		proxyCfg.QueryFilter = queryFilter
@@ -208,6 +216,18 @@ func main() {
 	}
 	if cfg.AuthEnabled && len(cfg.OIDCAllowedDatabases) == 0 {
 		slog.Warn("SECURITY: OIDC_ALLOWED_DATABASES not set — JWT users can access any database the service account can reach")
+	}
+	if cfg.AuthEnabled && cfg.AllowJWTWithoutTLS {
+		slog.Warn("SECURITY: ALLOW_JWT_WITHOUT_TLS=true — clients may send their JWT over an unencrypted connection")
+	}
+	if cfg.AuthEnabled && cfg.OIDCAllowHTTPDiscovery {
+		slog.Warn("SECURITY: OIDC_ALLOW_HTTP_DISCOVERY=true — the OIDC discovery document may be fetched over plain http")
+	}
+	if cfg.AuthEnabled && cfg.OIDCRoleClaim == "" {
+		slog.Info("JWT users share the backend service role; server activity views and backend signal functions are refused (set OIDC_ROLE_CLAIM for per-user roles)")
+	}
+	if cfg.AnalysisEnabled && cfg.AnalysisFailureMode == config.AnalysisFailClosed {
+		slog.Warn("ANALYSIS_FAILURE_MODE=closed — queries are refused whenever LLM analysis fails or times out")
 	}
 	if !cfg.TLSEnabled {
 		slog.Warn("SECURITY: client TLS is disabled — connections are unencrypted")
@@ -525,6 +545,7 @@ func initMasking(ctx context.Context, cfg *config.Config, db *sql.DB, metadataCa
 		InferenceCache:   inferenceCache, // Cache LLM-inferred masking decisions
 		DatabaseName:     dbName,         // Masking operates on single database extracted from BackendURL
 		MetadataCacheTTL: cfg.MetadataCacheTTL,
+		UnsafeMode:       cfg.MaskingUnsafeMode,
 	}, cfg)
 	if err != nil {
 		slog.Warn("failed to create masking service, masking disabled", "error", err)
@@ -567,11 +588,13 @@ func initAuth(ctx context.Context, cfg *config.Config) proxy.Authenticator {
 	}
 
 	keycloakAuth, err := auth.NewKeycloakAuth(auth.KeycloakConfig{
-		DiscoveryURL:   cfg.OIDCDiscoveryURL,
-		IssuerOverride: cfg.OIDCIssuerOverride,
-		Audiences:      cfg.OIDCAudiences,
-		AllowedRoles:   cfg.OIDCAllowedRoles,
-		CertPath:       cfg.OIDCCertPath,
+		DiscoveryURL:       cfg.OIDCDiscoveryURL,
+		IssuerOverride:     cfg.OIDCIssuerOverride,
+		Audiences:          cfg.OIDCAudiences,
+		AllowedRoles:       cfg.OIDCAllowedRoles,
+		CertPath:           cfg.OIDCCertPath,
+		ClientID:           cfg.OIDCClientID,
+		AllowHTTPDiscovery: cfg.OIDCAllowHTTPDiscovery,
 	})
 	if err != nil {
 		slog.Error("failed to create Keycloak auth", "error", err)
@@ -588,6 +611,9 @@ func initAuth(ctx context.Context, cfg *config.Config) proxy.Authenticator {
 		"audiences", cfg.OIDCAudiences,
 		"allowed_roles", cfg.OIDCAllowedRoles,
 		"allowed_databases", cfg.OIDCAllowedDatabases,
+		"client_id", cfg.OIDCClientID,
+		"role_claim", cfg.OIDCRoleClaim,
+		"allowed_pg_roles", cfg.OIDCAllowedPGRoles,
 	)
 
 	return &keycloakAuthAdapter{auth: keycloakAuth}
