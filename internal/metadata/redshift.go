@@ -178,6 +178,9 @@ func (c *RedshiftCache) Reload(ctx context.Context) error {
 	return nil
 }
 
+// maxRedshiftMetadataBytes caps the decompressed metadata read from Valkey.
+var maxRedshiftMetadataBytes = 256 << 20 // var so tests can lower it
+
 // loadFromValkey restores metadata from Valkey. Returns an error (cache miss or
 // Valkey unavailable) so the caller can fall through to loading from Redshift.
 func (c *RedshiftCache) loadFromValkey(ctx context.Context) error {
@@ -203,9 +206,15 @@ func (c *RedshiftCache) loadFromValkey(ctx context.Context) error {
 		return fmt.Errorf("failed to create gzip reader for Redshift metadata: %w", err)
 	}
 	defer func() { _ = gr.Close() }()
-	raw, err := io.ReadAll(gr)
+	// Bound the decompressed size: a small gzip value can expand to gigabytes,
+	// and anything that can write to Valkey could otherwise exhaust memory on
+	// every start. Past the limit, fall through to loading from Redshift.
+	raw, err := io.ReadAll(io.LimitReader(gr, int64(maxRedshiftMetadataBytes)+1))
 	if err != nil {
 		return fmt.Errorf("failed to decompress Redshift metadata: %w", err)
+	}
+	if len(raw) > maxRedshiftMetadataBytes {
+		return fmt.Errorf("cached Redshift metadata exceeds %d bytes; ignoring it", maxRedshiftMetadataBytes)
 	}
 
 	var cached redshiftCacheData
