@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -342,53 +343,57 @@ func LoadFromEnv() (*Config, error) {
 		}
 	}
 
+	// Booleans, integers and durations are parsed strictly: an unparseable
+	// value is a startup error naming the variable, never a silent default.
+	env := &envParser{}
+
 	cfg := &Config{
-		ListenAddr:             getEnvOrDefault("LISTEN_ADDR", ":5432"),
-		HealthCheckAddr:        getEnvOrDefault("HEALTH_CHECK_ADDR", ":8080"),
-		BackendURL:             backendURL,
-		PostgreSQLIAMAuth:      getEnvOrDefault("PG_IAM_AUTH", "false") == "true",
-		PostgreSQLIAMUsername:  os.Getenv("PG_IAM_USERNAME"),
-		PostgreSQLAWSRegion:    os.Getenv("PG_AWS_REGION"),
-		PostgreSQLAssumeRoleARN: os.Getenv("PG_ASSUME_ROLE_ARN"),
-		PostgreSQLAssumeRoleExternalID: os.Getenv("PG_ASSUME_ROLE_EXTERNAL_ID"),
+		ListenAddr:                      getEnvOrDefault("LISTEN_ADDR", ":5432"),
+		HealthCheckAddr:                 getEnvOrDefault("HEALTH_CHECK_ADDR", ":8080"),
+		BackendURL:                      backendURL,
+		PostgreSQLIAMAuth:               env.boolean("PG_IAM_AUTH", false),
+		PostgreSQLIAMUsername:           os.Getenv("PG_IAM_USERNAME"),
+		PostgreSQLAWSRegion:             os.Getenv("PG_AWS_REGION"),
+		PostgreSQLAssumeRoleARN:         os.Getenv("PG_ASSUME_ROLE_ARN"),
+		PostgreSQLAssumeRoleExternalID:  os.Getenv("PG_ASSUME_ROLE_EXTERNAL_ID"),
 		PostgreSQLAssumeRoleSessionName: os.Getenv("PG_ASSUME_ROLE_SESSION_NAME"),
-		PostgreSQLAssumeRoleDuration: parseIntOrDefault(os.Getenv("PG_ASSUME_ROLE_DURATION"), 3600),
-		RedshiftIAMAuth:               getEnvOrDefault("REDSHIFT_IAM_AUTH", "false") == "true",
-		RedshiftIAMUsername:           os.Getenv("REDSHIFT_IAM_USERNAME"),
-		RedshiftAWSRegion:             os.Getenv("REDSHIFT_AWS_REGION"),
-		RedshiftClusterID:             os.Getenv("REDSHIFT_CLUSTER_ID"),
-		RedshiftDBName:                os.Getenv("REDSHIFT_DB_NAME"),
-		RedshiftCredentialsDuration:   parseIntOrDefault(os.Getenv("REDSHIFT_CREDENTIALS_DURATION"), 900),
-		RedshiftAssumeRoleARN:         os.Getenv("REDSHIFT_ASSUME_ROLE_ARN"),
-		RedshiftAssumeRoleExternalID:  os.Getenv("REDSHIFT_ASSUME_ROLE_EXTERNAL_ID"),
-		RedshiftAssumeRoleSessionName: os.Getenv("REDSHIFT_ASSUME_ROLE_SESSION_NAME"),
-		RedshiftAssumeRoleDuration:    parseIntOrDefault(os.Getenv("REDSHIFT_ASSUME_ROLE_DURATION"), 3600),
-		Mode:                   ProxyMode(getEnvOrDefault("PROXY_MODE", "blocking")),
-		DatabaseType:           getEnvOrDefault("DATABASE_TYPE", "postgresql"),
-		ValkeyURL:              os.Getenv("VALKEY_URL"),
-		ValkeyClusterMode:      getEnvOrDefault("VALKEY_CLUSTER_MODE", "true") == "true",
-		ValkeyIAMAuth:          getEnvOrDefault("VALKEY_IAM_AUTH", "false") == "true",
-		ValkeyIAMUsername:      os.Getenv("VALKEY_IAM_USERNAME"),
-		ValkeyAWSRegion:        os.Getenv("VALKEY_AWS_REGION"),
-		ValkeyCacheName:        os.Getenv("VALKEY_CACHE_NAME"),
-		ValkeyAssumeRoleARN:    os.Getenv("VALKEY_ASSUME_ROLE_ARN"),
-		ValkeyAssumeRoleExternalID: os.Getenv("VALKEY_ASSUME_ROLE_EXTERNAL_ID"),
-		ValkeyAssumeRoleSessionName: os.Getenv("VALKEY_ASSUME_ROLE_SESSION_NAME"),
-		ValkeyAssumeRoleDuration: parseIntOrDefault(os.Getenv("VALKEY_ASSUME_ROLE_DURATION"), 3600),
-		ReporterType:           getEnvOrDefault("REPORTER_TYPE", "log"),
-		ReporterDBURL:          reporterDBURL,
-		ReporterTableName:      getEnvOrDefault("REPORTER_TABLE_NAME", "query_issues"),
-		LogLevel:               getEnvOrDefault("LOG_LEVEL", "info"),
-		LogFormat:              getEnvOrDefault("LOG_FORMAT", "text"),
-		AnalysisEnabled:        getEnvOrDefault("ANALYSIS_ENABLED", "true") == "true",
-		MaskingEnabled:         getEnvOrDefault("MASKING_ENABLED", "false") == "true",
-		MaskingConfigPath:      os.Getenv("MASKING_CONFIG_PATH"),
-		MetadataCacheTTL:       parseDurationOrDefault(os.Getenv("METADATA_CACHE_TTL"), 1*time.Hour),
-		ConfigGeneratorMode:    getEnvOrDefault("CONFIG_GENERATOR_MODE", "false") == "true",
-		ConfigGeneratorSchemas: parseSchemaList(os.Getenv("CONFIG_GENERATOR_SCHEMAS")),
-		ShuntNodeURL:           shuntNodeURL,
+		PostgreSQLAssumeRoleDuration:    env.integer("PG_ASSUME_ROLE_DURATION", 3600),
+		RedshiftIAMAuth:                 env.boolean("REDSHIFT_IAM_AUTH", false),
+		RedshiftIAMUsername:             os.Getenv("REDSHIFT_IAM_USERNAME"),
+		RedshiftAWSRegion:               os.Getenv("REDSHIFT_AWS_REGION"),
+		RedshiftClusterID:               os.Getenv("REDSHIFT_CLUSTER_ID"),
+		RedshiftDBName:                  os.Getenv("REDSHIFT_DB_NAME"),
+		RedshiftCredentialsDuration:     env.integer("REDSHIFT_CREDENTIALS_DURATION", 900),
+		RedshiftAssumeRoleARN:           os.Getenv("REDSHIFT_ASSUME_ROLE_ARN"),
+		RedshiftAssumeRoleExternalID:    os.Getenv("REDSHIFT_ASSUME_ROLE_EXTERNAL_ID"),
+		RedshiftAssumeRoleSessionName:   os.Getenv("REDSHIFT_ASSUME_ROLE_SESSION_NAME"),
+		RedshiftAssumeRoleDuration:      env.integer("REDSHIFT_ASSUME_ROLE_DURATION", 3600),
+		Mode:                            ProxyMode(getEnvOrDefault("PROXY_MODE", "blocking")),
+		DatabaseType:                    getEnvOrDefault("DATABASE_TYPE", "postgresql"),
+		ValkeyURL:                       os.Getenv("VALKEY_URL"),
+		ValkeyClusterMode:               env.boolean("VALKEY_CLUSTER_MODE", true),
+		ValkeyIAMAuth:                   env.boolean("VALKEY_IAM_AUTH", false),
+		ValkeyIAMUsername:               os.Getenv("VALKEY_IAM_USERNAME"),
+		ValkeyAWSRegion:                 os.Getenv("VALKEY_AWS_REGION"),
+		ValkeyCacheName:                 os.Getenv("VALKEY_CACHE_NAME"),
+		ValkeyAssumeRoleARN:             os.Getenv("VALKEY_ASSUME_ROLE_ARN"),
+		ValkeyAssumeRoleExternalID:      os.Getenv("VALKEY_ASSUME_ROLE_EXTERNAL_ID"),
+		ValkeyAssumeRoleSessionName:     os.Getenv("VALKEY_ASSUME_ROLE_SESSION_NAME"),
+		ValkeyAssumeRoleDuration:        env.integer("VALKEY_ASSUME_ROLE_DURATION", 3600),
+		ReporterType:                    getEnvOrDefault("REPORTER_TYPE", "log"),
+		ReporterDBURL:                   reporterDBURL,
+		ReporterTableName:               getEnvOrDefault("REPORTER_TABLE_NAME", "query_issues"),
+		LogLevel:                        getEnvOrDefault("LOG_LEVEL", "info"),
+		LogFormat:                       getEnvOrDefault("LOG_FORMAT", "text"),
+		AnalysisEnabled:                 env.boolean("ANALYSIS_ENABLED", true),
+		MaskingEnabled:                  env.boolean("MASKING_ENABLED", false),
+		MaskingConfigPath:               os.Getenv("MASKING_CONFIG_PATH"),
+		MetadataCacheTTL:                env.duration("METADATA_CACHE_TTL", 1*time.Hour),
+		ConfigGeneratorMode:             env.boolean("CONFIG_GENERATOR_MODE", false),
+		ConfigGeneratorSchemas:          parseSchemaList(os.Getenv("CONFIG_GENERATOR_SCHEMAS")),
+		ShuntNodeURL:                    shuntNodeURL,
 		// OIDC Authentication
-		AuthEnabled:          getEnvOrDefault("OIDC_AUTH", "false") == "true",
+		AuthEnabled:          env.boolean("OIDC_AUTH", false),
 		OIDCDiscoveryURL:     os.Getenv("OIDC_DISCOVERY_URL"),
 		OIDCIssuerOverride:   os.Getenv("OIDC_ISSUER_OVERRIDE"),
 		OIDCAudiences:        splitAndTrim(os.Getenv("OIDC_AUDIENCE")),
@@ -396,18 +401,18 @@ func LoadFromEnv() (*Config, error) {
 		OIDCAllowedDatabases: splitAndTrim(os.Getenv("OIDC_ALLOWED_DATABASES")),
 		OIDCCertPath:         os.Getenv("OIDC_CERT_PATH"),
 		// TLS
-		TLSEnabled:        getEnvOrDefault("TLS_ENABLED", "false") == "true",
-		TLSCertPath:       os.Getenv("TLS_CERT_PATH"),
-		TLSKeyPath:        os.Getenv("TLS_KEY_PATH"),
-		RequireClientTLS:    getEnvOrDefault("REQUIRE_CLIENT_TLS", "false") == "true",
-		RequireBackendTLS:   getEnvOrDefault("REQUIRE_BACKEND_TLS", "false") == "true",
-		BackendCAPath:       os.Getenv("PG_BACKEND_CA_PATH"),
-		MaxConnsPerIPPerMin: parseIntOrDefault(os.Getenv("MAX_CONNS_PER_IP_PER_MIN"), 60),
-		MaxMessageSizeMB:    parseIntOrDefault(os.Getenv("MAX_MESSAGE_SIZE_MB"), 4),
-		StoreRawQuery:       os.Getenv("STORE_RAW_QUERY") == "true",
-		AllowMD5Auth:        os.Getenv("ALLOW_MD5_AUTH") == "true",
-		AllowInsecureBackendPassword: os.Getenv("ALLOW_INSECURE_BACKEND_PASSWORD") == "true",
-		ValkeyTLSSkipVerify: os.Getenv("VALKEY_TLS_SKIP_VERIFY") == "true",
+		TLSEnabled:                   env.boolean("TLS_ENABLED", false),
+		TLSCertPath:                  os.Getenv("TLS_CERT_PATH"),
+		TLSKeyPath:                   os.Getenv("TLS_KEY_PATH"),
+		RequireClientTLS:             env.boolean("REQUIRE_CLIENT_TLS", false),
+		RequireBackendTLS:            env.boolean("REQUIRE_BACKEND_TLS", false),
+		BackendCAPath:                os.Getenv("PG_BACKEND_CA_PATH"),
+		MaxConnsPerIPPerMin:          env.integer("MAX_CONNS_PER_IP_PER_MIN", 60),
+		MaxMessageSizeMB:             env.integer("MAX_MESSAGE_SIZE_MB", 4),
+		StoreRawQuery:                env.boolean("STORE_RAW_QUERY", false),
+		AllowMD5Auth:                 env.boolean("ALLOW_MD5_AUTH", false),
+		AllowInsecureBackendPassword: env.boolean("ALLOW_INSECURE_BACKEND_PASSWORD", false),
+		ValkeyTLSSkipVerify:          env.boolean("VALKEY_TLS_SKIP_VERIFY", false),
 		// Query Filter
 		QueryFilterPatterns: splitAndTrim(os.Getenv("QUERY_FILTER_PATTERNS")),
 		// Portkey
@@ -417,6 +422,10 @@ func LoadFromEnv() (*Config, error) {
 		PortkeyUser:       getEnvOrDefault("PORTKEY_USER", "pgproxy"),
 		PortkeyModelID:    getEnvOrDefault("PORTKEY_MODEL_ID", ""),
 		PortkeyCACertPath: getEnvOrDefault("PORTKEY_CA_CERT_PATH", "asgard.capi.pem"),
+	}
+
+	if err := env.err(); err != nil {
+		return nil, err
 	}
 
 	// Set defaults for ValkeyAWSRegion if not specified
@@ -464,6 +473,11 @@ func LoadFromEnv() (*Config, error) {
 	// Validate auth settings
 	if cfg.AuthEnabled && cfg.OIDCDiscoveryURL == "" {
 		return nil, fmt.Errorf("OIDC_DISCOVERY_URL is required when OIDC_AUTH is true")
+	}
+	// Without an audience, any token minted by the same issuer for any other
+	// client application would be accepted here.
+	if cfg.AuthEnabled && len(cfg.OIDCAudiences) == 0 {
+		return nil, fmt.Errorf("OIDC_AUDIENCE is required when OIDC_AUTH is true")
 	}
 
 	// Validate TLS settings
@@ -585,25 +599,50 @@ func LoadFromEnv() (*Config, error) {
 
 // validateBackendTLS checks if a database URL has proper TLS verification enabled.
 // It requires sslmode=verify-full or sslmode=verify-ca to prevent man-in-the-middle attacks.
-func validateBackendTLS(url, envVar string) error {
-	// Check for secure sslmode values
-	secureSSLModes := []string{"sslmode=verify-full", "sslmode=verify-ca"}
-	for _, mode := range secureSSLModes {
-		if strings.Contains(url, mode) {
-			return nil
+// The sslmode query parameter is parsed properly (see SSLModeFromURL): a
+// substring such as "application_name=sslmode=verify-full" does not count.
+func validateBackendTLS(rawURL, envVar string) error {
+	mode, err := SSLModeFromURL(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid %s: %w", envVar, err)
+	}
+	switch mode {
+	case "verify-full", "verify-ca":
+		return nil
+	case "":
+		// No sslmode specified - likely using library default which may be insecure
+		return fmt.Errorf("%s missing sslmode parameter (add sslmode=verify-full or sslmode=verify-ca when REQUIRE_BACKEND_TLS=true)", envVar)
+	default:
+		return fmt.Errorf("%s has insecure TLS setting: sslmode=%s (use sslmode=verify-full or sslmode=verify-ca when REQUIRE_BACKEND_TLS=true)", envVar, mode)
+	}
+}
+
+// SSLModeFromURL returns the sslmode query parameter of a postgres:// URL, or
+// "" when it is absent. The value is returned as written (pgx and the proxy
+// both match it case-sensitively). A URL that repeats sslmode with different
+// values is an error: pgx uses the first occurrence and other parsers the
+// last, so the setting would be ambiguous.
+//
+// Errors never include the URL, which may contain a password.
+func SSLModeFromURL(rawURL string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("cannot parse connection URL")
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("cannot parse connection URL query")
+	}
+	modes := q["sslmode"]
+	if len(modes) == 0 {
+		return "", nil
+	}
+	for _, m := range modes[1:] {
+		if m != modes[0] {
+			return "", fmt.Errorf("sslmode is specified more than once with different values")
 		}
 	}
-
-	// Check for explicitly insecure modes
-	insecureModes := []string{"sslmode=disable", "sslmode=allow", "sslmode=prefer", "sslmode=require"}
-	for _, mode := range insecureModes {
-		if strings.Contains(url, mode) {
-			return fmt.Errorf("%s has insecure TLS setting: %s (use sslmode=verify-full or sslmode=verify-ca when REQUIRE_BACKEND_TLS=true)", envVar, mode)
-		}
-	}
-
-	// No sslmode specified - likely using library default which may be insecure
-	return fmt.Errorf("%s missing sslmode parameter (add sslmode=verify-full or sslmode=verify-ca when REQUIRE_BACKEND_TLS=true)", envVar)
+	return modes[0], nil
 }
 
 func getEnvOrDefault(key, defaultValue string) string {
@@ -613,29 +652,60 @@ func getEnvOrDefault(key, defaultValue string) string {
 	return defaultValue
 }
 
-// parseIntOrDefault parses a string as an integer, returning defaultValue if empty or invalid
-func parseIntOrDefault(s string, defaultValue int) int {
-	if s == "" {
-		return defaultValue
-	}
-	i, err := strconv.Atoi(s)
-	if err != nil {
-		return defaultValue
-	}
-	return i
+// envParser reads typed environment variables strictly. Unset or empty
+// variables yield the default; anything that does not parse is recorded as an
+// error naming the variable, so a typo such as REQUIRE_BACKEND_TLS=yes fails
+// startup instead of silently meaning false.
+type envParser struct {
+	errs []error
 }
 
-// parseDurationOrDefault parses a string as a time.Duration, returning defaultValue if empty or invalid
-// Accepts formats like "1h", "30m", "24h", "1h30m"
-func parseDurationOrDefault(s string, defaultValue time.Duration) time.Duration {
-	if s == "" {
+// boolean parses key with strconv.ParseBool (1, t, T, TRUE, true, True,
+// 0, f, F, FALSE, false, False). Surrounding whitespace is ignored.
+func (p *envParser) boolean(key string, defaultValue bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
 		return defaultValue
 	}
-	d, err := time.ParseDuration(s)
+	v, err := strconv.ParseBool(raw)
 	if err != nil {
+		p.errs = append(p.errs, fmt.Errorf("invalid %s: %q (must be a boolean such as true/false or 1/0)", key, raw))
 		return defaultValue
 	}
-	return d
+	return v
+}
+
+// integer parses key as a base-10 integer.
+func (p *envParser) integer(key string, defaultValue int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return defaultValue
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		p.errs = append(p.errs, fmt.Errorf("invalid %s: %q (must be an integer)", key, raw))
+		return defaultValue
+	}
+	return v
+}
+
+// duration parses key with time.ParseDuration (e.g. "30m", "1h30m").
+func (p *envParser) duration(key string, defaultValue time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return defaultValue
+	}
+	v, err := time.ParseDuration(raw)
+	if err != nil {
+		p.errs = append(p.errs, fmt.Errorf("invalid %s: %q (must be a duration such as 30m or 1h)", key, raw))
+		return defaultValue
+	}
+	return v
+}
+
+// err returns all parse errors joined, or nil.
+func (p *envParser) err() error {
+	return errors.Join(p.errs...)
 }
 
 // parseSchemaList parses a comma-separated list of schemas
@@ -668,6 +738,27 @@ func maskURL(url string) string {
 		return "(not set)"
 	}
 	return "(set)"
+}
+
+// RedactURL returns rawURL with any password replaced by "xxxxx", keeping the
+// scheme, user, host, path and query so the value is still useful in logs.
+// A comma-separated list (Valkey cluster endpoints) is redacted element by
+// element. If any element cannot be parsed the whole value is replaced by the
+// same "(set)"/"(not set)" marker as String(), so a secret is never logged
+// verbatim.
+func RedactURL(rawURL string) string {
+	if strings.TrimSpace(rawURL) == "" {
+		return maskURL("")
+	}
+	parts := strings.Split(rawURL, ",")
+	for i, part := range parts {
+		u, err := url.Parse(strings.TrimSpace(part))
+		if err != nil || u.Host == "" {
+			return maskURL(rawURL)
+		}
+		parts[i] = u.Redacted()
+	}
+	return strings.Join(parts, ",")
 }
 
 // IsValidIdentifier checks if a string is a valid SQL identifier.
