@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,11 @@ const approvalCacheTTL = 24 * time.Hour
 // Configurable via MAX_MESSAGE_SIZE_MB. PostgreSQL's protocol allows up to 1 GiB,
 // but a 4 MiB default matches typical OLTP workloads and limits DoS amplification (IPT-013).
 const defaultMaxMessageSize = 4 * 1024 * 1024 // 4MB
+
+// minStartupMessageLen is the smallest valid startup message: a 4-byte length
+// followed by a 4-byte protocol version. Anything shorter would make the
+// protocol-version read index past the end of the body and panic.
+const minStartupMessageLen = 8
 
 // Connection limit constants to prevent DoS attacks
 const (
@@ -336,6 +342,13 @@ func (p *Proxy) acquireConnection() bool {
 	return true
 }
 
+// activeConnCount returns the current number of active connections.
+func (p *Proxy) activeConnCount() int {
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	return p.activeConns
+}
+
 // releaseConnection releases a connection slot.
 func (p *Proxy) releaseConnection() {
 	p.connMu.Lock()
@@ -519,7 +532,18 @@ func (p *Proxy) connectBackend(addr, sslMode string, tlsConfig *tls.Config) (net
 	return tlsConn, nil
 }
 
-func (p *Proxy) handleConnection(clientConn net.Conn) {
+func (p *Proxy) handleConnection(rawConn net.Conn) {
+	clientAddr := rawConn.RemoteAddr().String()
+
+	// A panic in one connection must never take down the whole proxy. This defer
+	// is registered first so it runs last, after the cleanup defers below.
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("panic in connection handler", "client", clientAddr, "panic", r, "stack", string(debug.Stack()))
+		}
+	}()
+
+	clientConn := rawConn
 	defer func() {
 		if clientConn != nil {
 			// Clean up connection context to prevent memory leaks
@@ -529,8 +553,12 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 				slog.Debug("failed to close client connection", "error", err)
 			}
 		}
+		// handleSSLNegotiation returns a nil or wrapping conn; always close the
+		// original socket too, or it leaks until the garbage collector finds it.
+		if clientConn != rawConn {
+			_ = rawConn.Close()
+		}
 	}()
-	clientAddr := clientConn.RemoteAddr().String()
 
 	// Per-IP rate limit — checked before TLS handshake or backend dial (IPT-012).
 	if p.maxConnsPerIPpm > 0 {
@@ -550,7 +578,7 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 	if !p.acquireConnection() {
 		slog.Warn("connection rejected: max connections reached",
 			"client", clientAddr,
-			"active", p.activeConns,
+			"active", p.activeConnCount(),
 			"max", p.maxConns,
 		)
 		// Send error to client before closing
@@ -560,7 +588,7 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 	}
 	defer p.releaseConnection()
 
-	slog.Debug("new connection", "client", clientAddr, "mode", p.mode, "active_conns", p.activeConns)
+	slog.Debug("new connection", "client", clientAddr, "mode", p.mode, "active_conns", p.activeConnCount())
 
 	// Set authentication timeout to prevent slowloris attacks
 	_ = clientConn.SetDeadline(time.Now().Add(authTimeout))
@@ -681,7 +709,7 @@ func (p *Proxy) proxyStartupPhase(clientConn, serverConn net.Conn) (string, erro
 		return "", err
 	}
 	startupLen := binary.BigEndian.Uint32(lenBuf)
-	if startupLen < 4 || startupLen > p.msgSizeLimit() {
+	if startupLen < minStartupMessageLen || startupLen > p.msgSizeLimit() {
 		return "", fmt.Errorf("invalid startup message size: %d", startupLen)
 	}
 
@@ -703,7 +731,7 @@ func (p *Proxy) proxyStartupPhase(clientConn, serverConn net.Conn) (string, erro
 			return "", err
 		}
 		startupLen = binary.BigEndian.Uint32(lenBuf)
-		if startupLen < 4 || startupLen > p.msgSizeLimit() {
+		if startupLen < minStartupMessageLen || startupLen > p.msgSizeLimit() {
 			return "", fmt.Errorf("invalid startup message size: %d", startupLen)
 		}
 		startupBody = make([]byte, startupLen-4)
@@ -898,7 +926,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 		return nil, nil, nil, fmt.Errorf("failed to read startup length: %w", err)
 	}
 	startupLen := binary.BigEndian.Uint32(lenBuf)
-	if startupLen < 4 || startupLen > p.msgSizeLimit() {
+	if startupLen < minStartupMessageLen || startupLen > p.msgSizeLimit() {
 		return nil, nil, nil, fmt.Errorf("invalid startup message size: %d", startupLen)
 	}
 
@@ -920,7 +948,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 			return nil, nil, nil, fmt.Errorf("failed to read startup length after SSL: %w", err)
 		}
 		startupLen = binary.BigEndian.Uint32(lenBuf)
-		if startupLen < 4 || startupLen > p.msgSizeLimit() {
+		if startupLen < minStartupMessageLen || startupLen > p.msgSizeLimit() {
 			return nil, nil, nil, fmt.Errorf("invalid startup message size: %d", startupLen)
 		}
 		startupBody = make([]byte, startupLen-4)
@@ -1564,6 +1592,9 @@ func xorBytes(a, b []byte) []byte {
 // database is the client's connected database for proper metadata lookup.
 func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string) string {
 	client := pgproto3.NewBackend(clientConn, clientConn)
+	// Without a limit pgproto3 allocates whatever length the client declares,
+	// before any body bytes arrive (a 5-byte header could force a 2 GiB allocation).
+	client.SetMaxBodyLen(int(p.msgSizeLimit()))
 	server := pgproto3.NewFrontend(serverConn, serverConn)
 
 	// Retrieve connection context for audit trail
@@ -1615,15 +1646,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for data := range clientWrites {
-			if _, err := clientConn.Write(data); err != nil {
-				if err != io.EOF {
-					slog.Error("error writing to client", "error", err)
-				}
-				closeDone("client write error: " + err.Error())
-				return
-			}
-		}
+		runClientWriter(clientConn, clientWrites, done, closeDone)
 	}()
 
 	// Server -> Client (forwarding via channel and metrics tracking)
@@ -1813,9 +1836,12 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 					// Masking is a privacy control — fail closed so a parser edge-case
 					// cannot be exploited to bypass masking (IPT-019).
 					slog.Error("masking failed, blocking query to protect sensitive data", "error", err)
+					// Go through the single writer: a direct clientConn write raced it,
+					// and the old 5s write deadline was never cleared, so it killed the
+					// session on its next write. ReadyForQuery lets the client continue.
 					errResp := createErrorResponse("query blocked: masking failed", "Masking encountered a parse error on this query.", "Check query syntax or contact your DBA")
-					if writeErr := clientConn.SetWriteDeadline(time.Now().Add(5 * time.Second)); writeErr == nil {
-						_, _ = clientConn.Write(errResp)
+					if !sendToClient(clientWrites, done, errResp) || !sendToClient(clientWrites, done, createReadyForQuery()) {
+						return
 					}
 					continue
 				} else if rewrittenQuery != query {
@@ -1866,12 +1892,65 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	}()
 
 	<-done
-	// Unblock any goroutines stuck in Receive() by setting immediate deadline
+	// Unblock any goroutines stuck in Receive() by setting immediate deadline.
+	// clientWrites is deliberately never closed: other goroutines may still be
+	// selecting on a send to it, and a send on a closed channel panics. Every
+	// sender also selects on done, and the writer exits on done.
 	_ = clientConn.SetReadDeadline(time.Now())
 	_ = serverConn.SetReadDeadline(time.Now())
-	close(clientWrites) // Signal writer goroutine to exit
-	wg.Wait()           // Wait for all goroutines to finish
+	wg.Wait() // Wait for all goroutines to finish
 	return closeReason
+}
+
+// clientWriteDrainTimeout bounds how long the writer spends flushing queued
+// messages to the client after the session has ended.
+const clientWriteDrainTimeout = 2 * time.Second
+
+// runClientWriter is the sole writer to clientConn. It exits when done is closed,
+// after a bounded best-effort flush of anything already queued (for example the
+// backend's final ErrorResponse before it closed).
+func runClientWriter(clientConn net.Conn, clientWrites <-chan []byte, done <-chan struct{}, closeDone func(string)) {
+	write := func(data []byte) bool {
+		if _, err := clientConn.Write(data); err != nil {
+			if err != io.EOF {
+				slog.Error("error writing to client", "error", err)
+			}
+			closeDone("client write error: " + err.Error())
+			return false
+		}
+		return true
+	}
+	for {
+		select {
+		case data := <-clientWrites:
+			if !write(data) {
+				return
+			}
+		case <-done:
+			_ = clientConn.SetWriteDeadline(time.Now().Add(clientWriteDrainTimeout))
+			for {
+				select {
+				case data := <-clientWrites:
+					if !write(data) {
+						return
+					}
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+// sendToClient queues data for the client writer. It returns false if the
+// session has ended. It never panics: clientWrites is never closed.
+func sendToClient(clientWrites chan<- []byte, done <-chan struct{}, data []byte) bool {
+	select {
+	case clientWrites <- data:
+		return true
+	case <-done:
+		return false
+	}
 }
 
 // proxyQueryPhaseShunt handles the query phase in shunt mode with dual backend connections.
@@ -1880,6 +1959,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 // database is the client's connected database for proper metadata lookup.
 func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database string) string {
 	client := pgproto3.NewBackend(clientConn, clientConn)
+	client.SetMaxBodyLen(int(p.msgSizeLimit()))
 	fastServer := pgproto3.NewFrontend(fastConn, fastConn)
 
 	// Retrieve connection context for audit trail
@@ -1924,6 +2004,15 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 		shuntMu.Lock()
 		defer shuntMu.Unlock()
 
+		// Never open a shunt connection once the session is tearing down: the
+		// teardown would not see it, so it and its reader goroutine would leak
+		// (and the reader could block wg.Wait forever).
+		select {
+		case <-done:
+			return nil, nil, errors.New("session closed")
+		default:
+		}
+
 		if shuntConn != nil {
 			return shuntConn, shuntServer, nil
 		}
@@ -1941,19 +2030,37 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 			return nil, nil, fmt.Errorf("shunt node auth failed: %w", err)
 		}
 
+		// The startup above can take a while; re-check under the same lock.
+		select {
+		case <-done:
+			_ = conn.Close()
+			return nil, nil, errors.New("session closed")
+		default:
+		}
+
 		shuntConn = conn
 		shuntServer = pgproto3.NewFrontend(conn, conn)
+		reader := shuntServer
 
 		// Start shunt server -> client forwarding goroutine
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for {
-				msg, err := shuntServer.Receive()
+				msg, err := reader.Receive()
 				if err != nil {
 					if err != io.EOF {
 						slog.Debug("error receiving from shunt server", "error", err)
 					}
+					// Forget the dead connection so the next shunted query reconnects
+					// instead of writing into a closed socket for the rest of the session.
+					shuntMu.Lock()
+					if shuntConn == conn {
+						shuntConn = nil
+						shuntServer = nil
+					}
+					shuntMu.Unlock()
+					_ = conn.Close()
 					return
 				}
 				slog.Debug("shunt server message", "type", fmt.Sprintf("%T", msg))
@@ -1985,15 +2092,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for data := range clientWrites {
-			if _, err := clientConn.Write(data); err != nil {
-				if err != io.EOF {
-					slog.Error("error writing to client", "error", err)
-				}
-				closeDone("client write error: " + err.Error())
-				return
-			}
-		}
+		runClientWriter(clientConn, clientWrites, done, closeDone)
 	}()
 
 	// Fast server -> Client forwarding
@@ -2183,7 +2282,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 		_ = shuntConn.Close()
 	}
 	shuntMu.Unlock()
-	close(clientWrites)
+	// clientWrites is never closed; see proxyQueryPhase.
 	wg.Wait()
 	return closeReason
 }

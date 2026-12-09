@@ -631,3 +631,19 @@ func containsHelper(s, substr string) bool {
 	}
 	return false
 }
+
+func TestMaxMessageSizeMBRange(t *testing.T) {
+	for _, tc := range []struct {
+		val     string
+		wantErr bool
+	}{{"-1", true}, {"0", true}, {"4096", true}, {"1", false}, {"4", false}, {"1024", false}} {
+		t.Run(tc.val, func(t *testing.T) {
+			t.Setenv("PG_BACKEND_URL", "postgres://u:p@localhost:5432/db")
+			t.Setenv("MAX_MESSAGE_SIZE_MB", tc.val)
+			_, err := LoadFromEnv()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("MAX_MESSAGE_SIZE_MB=%s: err=%v, wantErr=%v", tc.val, err, tc.wantErr)
+			}
+		})
+	}
+}
