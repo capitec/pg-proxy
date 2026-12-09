@@ -356,6 +356,17 @@ func TestAnalyzeQueryShunt_CachesRoutingDecision(t *testing.T) {
 	if _, shunted, _ := p.analyzeQueryShunt("db", q, "", ""); !shunted || fc.sets != 1 {
 		t.Fatalf("cache outage: shunted=%v sets=%d", shunted, fc.sets)
 	}
+
+	// The query filter applies in shunt mode too: a match goes to the fast
+	// node without analysis.
+	filter, err := NewQueryFilter([]string{`(?i)CROSS JOIN big`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p = New(Config{Mode: config.ModeShunt, Analyzer: panicAgent{}, QueryFilter: filter})
+	if ok, shunted, reason := p.analyzeQueryShunt("db", q, "", ""); !ok || shunted || reason != "matched filter pattern" {
+		t.Fatalf("filter: approved=%v shunted=%v reason=%q", ok, shunted, reason)
+	}
 }
 
 func TestMaskMessage_QueryAndOtherMessages(t *testing.T) {
