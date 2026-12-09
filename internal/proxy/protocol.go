@@ -485,6 +485,20 @@ func injectApplicationName(body []byte, jwtUser string) []byte {
 	return result
 }
 
+// jwtForwardedStartupParams are the startup parameters a JWT-authenticated
+// client may set on the backend session (compared lower-case).
+var jwtForwardedStartupParams = map[string]bool{
+	"user":               true,
+	"database":           true,
+	"application_name":   true,
+	"client_encoding":    true,
+	"datestyle":          true,
+	"timezone":           true,
+	"intervalstyle":      true,
+	"extra_float_digits": true,
+	"search_path":        true,
+}
+
 // replaceStartupCredentials replaces the user and database in a startup message with backend credentials.
 // Also injects the JWT user's email into application_name for audit visibility.
 // This is used with JWT auth where clients authenticate with tokens but the proxy connects to the backend with service account credentials.
@@ -527,6 +541,16 @@ func replaceStartupCredentials(body []byte, backendUser, backendDatabase, jwtEma
 		// (it should already be there from parsing, but make sure)
 		if originalDatabase != "" {
 			params.Options["database"] = originalDatabase
+		}
+	}
+
+	// Forward only ordinary session parameters. Everything else the client
+	// sends (replication, options="-c ...", protocol extensions) would run
+	// with the shared service account's rights, so it is dropped.
+	for key := range params.Options {
+		if !jwtForwardedStartupParams[strings.ToLower(key)] {
+			slog.Debug("dropping startup parameter in JWT mode", "param", key)
+			delete(params.Options, key)
 		}
 	}
 
