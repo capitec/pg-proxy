@@ -197,6 +197,11 @@ type Config struct {
 	// Default: 1h. Set to 0 to disable caching. Format: "1h", "30m", "24h"
 	MetadataCacheTTL time.Duration
 
+	// MetadataMaxDatabases bounds how many databases' metadata (each with its
+	// own small connection pool) the proxy keeps; the least recently used is
+	// evicted beyond it. Configured via METADATA_MAX_DATABASES (default: 1000).
+	MetadataMaxDatabases int
+
 	// ConfigGeneratorMode enables config generation mode (scans DB and generates masking config)
 	ConfigGeneratorMode bool
 
@@ -427,6 +432,7 @@ func LoadFromEnv() (*Config, error) {
 		BackendCAPath:                os.Getenv("PG_BACKEND_CA_PATH"),
 		MaxConnsPerIPPerMin:          env.integer("MAX_CONNS_PER_IP_PER_MIN", 60),
 		BackendDialTimeout:           env.duration("BACKEND_DIAL_TIMEOUT", 10*time.Second),
+		MetadataMaxDatabases:         env.integer("METADATA_MAX_DATABASES", 1000),
 		BackendStartupTimeout:        env.duration("BACKEND_STARTUP_TIMEOUT", 30*time.Second),
 		MaxMessageSizeMB:             env.integer("MAX_MESSAGE_SIZE_MB", 4),
 		StoreRawQuery:                env.boolean("STORE_RAW_QUERY", false),
@@ -490,6 +496,9 @@ func LoadFromEnv() (*Config, error) {
 		return nil, fmt.Errorf("invalid PROXY_PROTOCOL_TRUSTED_CIDRS: %w", err)
 	}
 
+	if cfg.MetadataMaxDatabases < 1 {
+		return nil, fmt.Errorf("invalid METADATA_MAX_DATABASES: %d (must be at least 1)", cfg.MetadataMaxDatabases)
+	}
 	if cfg.BackendDialTimeout <= 0 {
 		return nil, fmt.Errorf("invalid BACKEND_DIAL_TIMEOUT: %s (must be positive)", cfg.BackendDialTimeout)
 	}

@@ -33,6 +33,21 @@ func TestLoadFromEnv_ProxyProtocolTrustedCIDRs(t *testing.T) {
 	}
 }
 
+func TestLoadFromEnv_MetadataMaxDatabases(t *testing.T) {
+	t.Setenv("PG_BACKEND_URL", testBackendURL)
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MetadataMaxDatabases != 1000 {
+		t.Fatalf("default %d, want 1000", cfg.MetadataMaxDatabases)
+	}
+	t.Setenv("METADATA_MAX_DATABASES", "0")
+	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "METADATA_MAX_DATABASES") {
+		t.Fatalf("expected an error naming METADATA_MAX_DATABASES, got %v", err)
+	}
+}
+
 func TestLoadFromEnv_BackendTimeouts(t *testing.T) {
 	t.Setenv("PG_BACKEND_URL", testBackendURL)
 	cfg, err := LoadFromEnv()
