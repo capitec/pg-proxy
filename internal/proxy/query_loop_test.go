@@ -247,8 +247,9 @@ func TestQueryPhase_AnalysisFailureMode(t *testing.T) {
 		t.Fatalf("closed: client got %q", got)
 	}
 	closed.terminate(t)
-	if got := waitSeen(t, closed.backend, 1); !equalStrings(got, []string{"X"}) {
-		t.Fatalf("closed: backend got %q, want only Terminate", got)
+	// The refusal rides on a Sync the proxy sends; the query itself is never forwarded.
+	if got := waitSeen(t, closed.backend, 2); !equalStrings(got, []string{"S", "X"}) {
+		t.Fatalf("closed: backend got %q, want the proxy's Sync and Terminate only", got)
 	}
 }
 
@@ -286,14 +287,15 @@ func TestShuntQueryPhase_RefusalsAndSkipUntilSync(t *testing.T) {
 	if got := s.client.until(); len(got) != 2 || !strings.Contains(got[0], "write operations not allowed") || got[1] != "Z:T" {
 		t.Fatalf("refused Parse: client got %q", got)
 	}
-	if got := waitSeen(t, s.backend, 2); !equalStrings(got, []string{"Q:SELECT 1", "S"}) {
-		t.Fatalf("fast node got %q, want the approved query and the Sync only", got)
+	// One Sync per refused Query or FunctionCall (sent by the proxy), then the client's own Sync.
+	if got := waitSeen(t, s.backend, 5); !equalStrings(got, []string{"Q:SELECT 1", "S", "S", "S", "S"}) {
+		t.Fatalf("fast node got %q, want the approved query and Syncs only", got)
 	}
 
 	// A Terminate while skipping after a refused Parse still ends the session.
 	s.client.send(&pgproto3.Parse{Query: "UPDATE t SET x = 1"}, &pgproto3.Bind{})
 	s.terminate(t)
-	if got := waitSeen(t, s.backend, 3); !equalStrings(got, []string{"Q:SELECT 1", "S", "X"}) {
+	if got := waitSeen(t, s.backend, 6); !equalStrings(got, []string{"Q:SELECT 1", "S", "S", "S", "S", "X"}) {
 		t.Fatalf("fast node got %q after the second refused Parse", got)
 	}
 }
@@ -307,7 +309,7 @@ func TestShuntQueryPhase_MaskingFailureAndFailClosed(t *testing.T) {
 		t.Fatalf("masking failure: client got %q", got)
 	}
 	masked.terminate(t)
-	if got := waitSeen(t, masked.backend, 1); !equalStrings(got, []string{"X"}) {
+	if got := waitSeen(t, masked.backend, 2); !equalStrings(got, []string{"S", "X"}) {
 		t.Fatalf("masking failure: fast node got %q", got)
 	}
 
@@ -317,7 +319,7 @@ func TestShuntQueryPhase_MaskingFailureAndFailClosed(t *testing.T) {
 		t.Fatalf("fail closed: client got %q", got)
 	}
 	closed.terminate(t)
-	if got := waitSeen(t, closed.backend, 1); !equalStrings(got, []string{"X"}) {
+	if got := waitSeen(t, closed.backend, 2); !equalStrings(got, []string{"S", "X"}) {
 		t.Fatalf("fail closed: fast node got %q", got)
 	}
 }
