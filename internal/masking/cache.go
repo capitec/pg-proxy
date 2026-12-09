@@ -26,11 +26,11 @@ type RewriteCache interface {
 
 // CachedRewrite represents a cached query rewrite result
 type CachedRewrite struct {
-	OriginalQuery  string              `json:"original_query"`
-	RewrittenQuery string              `json:"rewritten_query"`
-	WasRewritten   bool                `json:"was_rewritten"`
-	MaskedColumns  []MaskedColumnInfo  `json:"masked_columns,omitempty"`
-	CachedAt       time.Time           `json:"cached_at"`
+	OriginalQuery  string             `json:"original_query"`
+	RewrittenQuery string             `json:"rewritten_query"`
+	WasRewritten   bool               `json:"was_rewritten"`
+	MaskedColumns  []MaskedColumnInfo `json:"masked_columns,omitempty"`
+	CachedAt       time.Time          `json:"cached_at"`
 }
 
 // RedisRewriteCache implements RewriteCache using Redis/Valkey

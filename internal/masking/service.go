@@ -29,12 +29,12 @@ type Service struct {
 // ServiceConfig holds configuration for the masking service
 type ServiceConfig struct {
 	Enabled          bool
-	ConfigPath       string                // Path to masking YAML config
-	Cache            RewriteCache          // Optional cache for query rewrites (nil = use memory cache)
-	MetadataCache    MetadataCache         // Optional cache for table metadata (nil = no caching)
-	InferenceCache   InferredMaskingCache  // Optional cache for LLM inference decisions (nil = no caching)
-	DatabaseName     string                // Database name for metadata cache keys
-	MetadataCacheTTL time.Duration         // TTL for metadata cache (0 = use default)
+	ConfigPath       string               // Path to masking YAML config
+	Cache            RewriteCache         // Optional cache for query rewrites (nil = use memory cache)
+	MetadataCache    MetadataCache        // Optional cache for table metadata (nil = no caching)
+	InferenceCache   InferredMaskingCache // Optional cache for LLM inference decisions (nil = no caching)
+	DatabaseName     string               // Database name for metadata cache keys
+	MetadataCacheTTL time.Duration        // TTL for metadata cache (0 = use default)
 }
 
 // NewService creates a new masking service
