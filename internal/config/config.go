@@ -593,13 +593,12 @@ func LoadFromEnv() (*Config, error) {
 
 // validateBackendTLS checks if a database URL has proper TLS verification enabled.
 // It requires sslmode=verify-full or sslmode=verify-ca to prevent man-in-the-middle attacks.
-// The sslmode query parameter is parsed properly: a substring such as
-// "application_name=sslmode=verify-full" does not count, and if sslmode is
-// repeated the last value wins, as it does in pgx.
+// The sslmode query parameter is parsed properly (see SSLModeFromURL): a
+// substring such as "application_name=sslmode=verify-full" does not count.
 func validateBackendTLS(rawURL, envVar string) error {
-	mode, err := backendSSLMode(rawURL)
+	mode, err := SSLModeFromURL(rawURL)
 	if err != nil {
-		return fmt.Errorf("%s is not a valid URL: %w", envVar, err)
+		return fmt.Errorf("invalid %s: %w", envVar, err)
 	}
 	switch mode {
 	case "verify-full", "verify-ca":
@@ -612,13 +611,16 @@ func validateBackendTLS(rawURL, envVar string) error {
 	}
 }
 
-// backendSSLMode returns the effective sslmode query parameter of a
-// postgres:// URL ("" when absent). When the parameter is repeated the last
-// occurrence wins, matching pgx's connection-string parsing.
-func backendSSLMode(rawURL string) (string, error) {
+// SSLModeFromURL returns the sslmode query parameter of a postgres:// URL, or
+// "" when it is absent. The value is returned as written (pgx and the proxy
+// both match it case-sensitively). A URL that repeats sslmode with different
+// values is an error: pgx uses the first occurrence and other parsers the
+// last, so the setting would be ambiguous.
+//
+// Errors never include the URL, which may contain a password.
+func SSLModeFromURL(rawURL string) (string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		// Do not echo the URL: it may contain a password.
 		return "", fmt.Errorf("cannot parse connection URL")
 	}
 	q, err := url.ParseQuery(u.RawQuery)
@@ -629,7 +631,12 @@ func backendSSLMode(rawURL string) (string, error) {
 	if len(modes) == 0 {
 		return "", nil
 	}
-	return strings.ToLower(strings.TrimSpace(modes[len(modes)-1])), nil
+	for _, m := range modes[1:] {
+		if m != modes[0] {
+			return "", fmt.Errorf("sslmode is specified more than once with different values")
+		}
+	}
+	return modes[0], nil
 }
 
 func getEnvOrDefault(key, defaultValue string) string {
