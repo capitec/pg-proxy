@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -17,10 +16,6 @@ import (
 const (
 	sslRequestCode = 80877103
 )
-
-// fromRe matches the FROM keyword surrounded by whitespace, used to detect
-// whether a SELECT query references any table.
-var fromRe = regexp.MustCompile(`\bFROM\b`)
 
 // sanitizeAppNameValue strips NUL bytes and ASCII control characters (< 0x20,
 // except tab) from a value before it is injected into a PostgreSQL startup
@@ -43,42 +38,50 @@ func sanitizeAppNameValue(s string) string {
 }
 
 // shouldSkipAnalysis returns true for internal/system queries that should bypass analysis.
+// The decision comes from the parsed SQL (see classifyQuery). A query that cannot
+// be parsed is analysed: Postgres will almost certainly reject it anyway, and a
+// string check here is exactly what used to let "SELECT ... -- pg_catalog" or
+// "SET x=1; SELECT ..." skip analysis.
 func shouldSkipAnalysis(query string) bool {
-	queryUpper := strings.ToUpper(strings.TrimSpace(query))
-
-	// SELECT without FROM is a constant expression (SELECT 1, SELECT NOW(), etc.).
-	// There are no tables involved so there is nothing to analyse.
-	if strings.HasPrefix(queryUpper, "SELECT") && !fromRe.MatchString(queryUpper) {
-		return true
+	qc, ok := classifyQuery(query)
+	if !ok {
+		return false
 	}
-
-	return strings.HasPrefix(queryUpper, "SET ") ||
-		strings.HasPrefix(queryUpper, "SHOW ") ||
-		strings.HasPrefix(queryUpper, "BEGIN") ||
-		strings.HasPrefix(queryUpper, "COMMIT") ||
-		strings.HasPrefix(queryUpper, "ROLLBACK") ||
-		strings.HasPrefix(queryUpper, "DEALLOCATE") ||
-		strings.Contains(queryUpper, "PG_CATALOG") ||
-		strings.Contains(queryUpper, "INFORMATION_SCHEMA")
+	return qc.skipAnalysis
 }
 
-// isWriteQuery returns true if the query is a write operation (INSERT, UPDATE, DELETE, etc.)
+// isWriteQuery returns true if the query can modify data or schema, including
+// data-modifying CTEs, multi-statement strings, MERGE, CALL and DO. Functions
+// with side effects called from a SELECT are not detectable here.
 func isWriteQuery(query string) bool {
-	queryUpper := strings.ToUpper(strings.TrimSpace(query))
-	return strings.HasPrefix(queryUpper, "INSERT ") ||
-		strings.HasPrefix(queryUpper, "UPDATE ") ||
-		strings.HasPrefix(queryUpper, "DELETE ") ||
-		strings.HasPrefix(queryUpper, "TRUNCATE ") ||
-		strings.HasPrefix(queryUpper, "DROP ") ||
-		strings.HasPrefix(queryUpper, "CREATE ") ||
-		strings.HasPrefix(queryUpper, "ALTER ") ||
-		strings.HasPrefix(queryUpper, "GRANT ") ||
-		strings.HasPrefix(queryUpper, "REVOKE ") ||
-		strings.HasPrefix(queryUpper, "COPY ") // COPY can write
+	if qc, ok := classifyQuery(query); ok {
+		return qc.write
+	}
+	return isWriteQueryPrefix(query)
 }
 
-// isTransactionQuery returns true if the query is a transaction control statement
+// isTransactionQuery returns true if any statement is transaction control.
 func isTransactionQuery(query string) bool {
+	if qc, ok := classifyQuery(query); ok {
+		return qc.transaction
+	}
+	return isTransactionQueryPrefix(query)
+}
+
+// isWriteQueryPrefix is the keyword check used only when the query cannot be parsed.
+func isWriteQueryPrefix(query string) bool {
+	queryUpper := strings.ToUpper(strings.TrimSpace(query))
+	for _, kw := range []string{"INSERT", "UPDATE", "DELETE", "TRUNCATE", "DROP", "CREATE", "ALTER",
+		"GRANT", "REVOKE", "COPY", "MERGE", "CALL", "DO", "WITH"} {
+		if strings.HasPrefix(queryUpper, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTransactionQueryPrefix is the keyword check used only when the query cannot be parsed.
+func isTransactionQueryPrefix(query string) bool {
 	queryUpper := strings.ToUpper(strings.TrimSpace(query))
 	return strings.HasPrefix(queryUpper, "BEGIN") ||
 		strings.HasPrefix(queryUpper, "START TRANSACTION") ||
