@@ -260,6 +260,15 @@ type Config struct {
 	// 0 disables the limit. Configured via MAX_CONNS_PER_IP_PER_MIN (default: 60).
 	MaxConnsPerIPPerMin int
 
+	// BackendDialTimeout bounds the TCP connect to the backend or shunt node.
+	// Configured via BACKEND_DIAL_TIMEOUT (default: 10s).
+	BackendDialTimeout time.Duration
+
+	// BackendStartupTimeout bounds the whole backend startup: TLS handshake,
+	// startup message and authentication, up to ReadyForQuery.
+	// Configured via BACKEND_STARTUP_TIMEOUT (default: 30s).
+	BackendStartupTimeout time.Duration
+
 	// MaxMessageSizeMB is the maximum PostgreSQL protocol message size in MiB.
 	// Configured via MAX_MESSAGE_SIZE_MB (default: 4).
 	MaxMessageSizeMB int
@@ -408,6 +417,8 @@ func LoadFromEnv() (*Config, error) {
 		RequireBackendTLS:            env.boolean("REQUIRE_BACKEND_TLS", false),
 		BackendCAPath:                os.Getenv("PG_BACKEND_CA_PATH"),
 		MaxConnsPerIPPerMin:          env.integer("MAX_CONNS_PER_IP_PER_MIN", 60),
+		BackendDialTimeout:           env.duration("BACKEND_DIAL_TIMEOUT", 10*time.Second),
+		BackendStartupTimeout:        env.duration("BACKEND_STARTUP_TIMEOUT", 30*time.Second),
 		MaxMessageSizeMB:             env.integer("MAX_MESSAGE_SIZE_MB", 4),
 		StoreRawQuery:                env.boolean("STORE_RAW_QUERY", false),
 		AllowMD5Auth:                 env.boolean("ALLOW_MD5_AUTH", false),
@@ -463,6 +474,13 @@ func LoadFromEnv() (*Config, error) {
 	// very large values wrapped around (-1 became ~4 GiB, 4096 became 0).
 	if cfg.MaxMessageSizeMB < 1 || cfg.MaxMessageSizeMB > 1024 {
 		return nil, fmt.Errorf("invalid MAX_MESSAGE_SIZE_MB: %d (must be between 1 and 1024)", cfg.MaxMessageSizeMB)
+	}
+
+	if cfg.BackendDialTimeout <= 0 {
+		return nil, fmt.Errorf("invalid BACKEND_DIAL_TIMEOUT: %s (must be positive)", cfg.BackendDialTimeout)
+	}
+	if cfg.BackendStartupTimeout <= 0 {
+		return nil, fmt.Errorf("invalid BACKEND_STARTUP_TIMEOUT: %s (must be positive)", cfg.BackendStartupTimeout)
 	}
 
 	// If reporter DB URL not set, use backend URL
