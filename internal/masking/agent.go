@@ -269,10 +269,11 @@ func (m *MaskingMetadata) withInferredTables(unknownTables []UnknownTableInfo, i
 			if ic := inf.Columns[col]; ic != nil {
 				ci.Sensitive = ic.IsSensitive
 				ci.MaskType = ic.MaskType
-				ci.Params = ic.Params
-				if ci.Sensitive && ci.MaskType == "" {
+				if ci.Sensitive && !knownMaskTypes[ci.MaskType] {
 					ci.MaskType = MaskFull
 				}
+				// Inferred parameters are LLM output.
+				ci.Params = SanitizeMaskParams(ci.MaskType, ic.Params)
 			}
 			info.Columns[col] = ci
 		}
@@ -460,6 +461,7 @@ func (a *MaskingAgent) cacheInferenceResults(ctx context.Context, result *LLMCom
 
 	// Helper to find the right unknown table for an LLM response
 	findTable := func(llmTableName string) *UnknownTableInfo {
+		llmTableName = unquoteLLMName(llmTableName)
 		// Try exact match first
 		if t := tableMap[llmTableName]; t != nil {
 			return t
@@ -499,7 +501,7 @@ func (a *MaskingAgent) cacheInferenceResults(ctx context.Context, result *LLMCom
 			}
 		}
 
-		tableInferences[key].columns[mc.Column] = &InferredColumnMask{
+		tableInferences[key].columns[unquoteLLMName(mc.Column)] = &InferredColumnMask{
 			ColumnName:  mc.Column,
 			IsSensitive: true,
 			MaskType:    MaskType(mc.MaskType),
@@ -526,7 +528,7 @@ func (a *MaskingAgent) cacheInferenceResults(ctx context.Context, result *LLMCom
 			}
 		}
 
-		tableInferences[key].columns[uc.Column] = &InferredColumnMask{
+		tableInferences[key].columns[unquoteLLMName(uc.Column)] = &InferredColumnMask{
 			ColumnName:  uc.Column,
 			IsSensitive: false,
 			Reason:      uc.Reason,
@@ -634,10 +636,10 @@ func (a *MaskingAgent) InferTableMasking(ctx context.Context, schema, table stri
 	// Build context for LLM
 	var sb strings.Builder
 	sb.WriteString("Analyze the following table and determine which columns contain sensitive data:\n\n")
-	fmt.Fprintf(&sb, "Table: %s.%s\n", schema, table)
+	fmt.Fprintf(&sb, "Table: %s.%s\n", catalogName(schema), catalogName(table))
 	sb.WriteString("Columns:\n")
 	for _, col := range columns {
-		fmt.Fprintf(&sb, "  - %s\n", col)
+		fmt.Fprintf(&sb, "  - %s\n", catalogName(col))
 	}
 	sb.WriteString("\n")
 
@@ -679,7 +681,7 @@ func (a *MaskingAgent) InferTableMasking(ctx context.Context, schema, table stri
 	// Build InferredTableMasking
 	columnMasks := make(map[string]*InferredColumnMask)
 	for _, sc := range inferenceResult.SensitiveColumns {
-		columnMasks[sc.Column] = &InferredColumnMask{
+		columnMasks[unquoteLLMName(sc.Column)] = &InferredColumnMask{
 			ColumnName:  sc.Column,
 			IsSensitive: true,
 			MaskType:    MaskType(sc.MaskType),
@@ -688,7 +690,7 @@ func (a *MaskingAgent) InferTableMasking(ctx context.Context, schema, table stri
 		}
 	}
 	for _, nc := range inferenceResult.NonSensitiveColumns {
-		columnMasks[nc.Column] = &InferredColumnMask{
+		columnMasks[unquoteLLMName(nc.Column)] = &InferredColumnMask{
 			ColumnName:  nc.Column,
 			IsSensitive: false,
 			Reason:      nc.Reason,
