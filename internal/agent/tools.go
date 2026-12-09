@@ -205,7 +205,7 @@ func (t *PostgreSQLTools) getIndexes(table string) (string, error) {
 	if table == "" {
 		// Return all indexes
 		result := make([]map[string]any, 0)
-		for _, idxs := range t.cache.Indexes {
+		for _, idxs := range t.cache.Snapshot().Indexes {
 			for _, idx := range idxs {
 				result = append(result, t.indexToMap(idx))
 			}
@@ -246,7 +246,7 @@ func (t *PostgreSQLTools) getTableStats(table string) (string, error) {
 	if table == "" {
 		// Return all table stats
 		result := make([]map[string]any, 0)
-		for _, stats := range t.cache.TableStats {
+		for _, stats := range t.cache.Snapshot().TableStats {
 			result = append(result, t.statsToMap(stats))
 		}
 		return toJSON(result)
@@ -290,7 +290,7 @@ func (t *PostgreSQLTools) getColumnStats(table, column string) (string, error) {
 		// Return all columns for this table
 		result := make([]map[string]any, 0)
 		prefix := key + "."
-		for colKey, stats := range t.cache.ColumnStats {
+		for colKey, stats := range t.cache.Snapshot().ColumnStats {
 			if strings.HasPrefix(colKey, prefix) {
 				result = append(result, t.colStatsToMap(stats))
 			}

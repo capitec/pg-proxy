@@ -67,7 +67,7 @@ func (p *CachePool) GetCacheForDatabase(ctx context.Context, dbName string) (*Ca
 		p.mu.RUnlock()
 		slog.Debug("using existing metadata cache",
 			"database", dbName,
-			"tables", len(cache.Tables),
+			"tables", cache.TableCount(),
 			"cached_databases_count", len(p.caches),
 		)
 		if p.cacheTTL > 0 {
@@ -140,7 +140,7 @@ func (p *CachePool) GetCacheForDatabase(ctx context.Context, dbName string) (*Ca
 
 	slog.Debug("NewCacheWithOptions returned",
 		"database", dbName,
-		"tables", len(cache.Tables),
+		"tables", cache.TableCount(),
 		"cache_dbname", cache.GetDatabaseName(),
 	)
 
@@ -149,7 +149,7 @@ func (p *CachePool) GetCacheForDatabase(ctx context.Context, dbName string) (*Ca
 
 	slog.Info("metadata cache created and stored in pool",
 		"database", dbName,
-		"tables", len(cache.Tables),
+		"tables", cache.TableCount(),
 		"indexes", cache.countIndexes(),
 		"total_cached_databases", len(p.caches),
 	)
@@ -310,8 +310,12 @@ func (p *CachePool) GetStats() map[string]interface{} {
 
 	totalTables := 0
 	totalIndexes := 0
-	for _, cache := range p.caches {
-		totalTables += len(cache.Tables)
+	// Collect names here rather than calling GetCachedDatabases: taking p.mu.RLock
+	// again while holding it deadlocks if a writer queues in between.
+	names := make([]string, 0, len(p.caches))
+	for dbName, cache := range p.caches {
+		names = append(names, dbName)
+		totalTables += cache.TableCount()
 		totalIndexes += cache.countIndexes()
 	}
 
@@ -319,6 +323,6 @@ func (p *CachePool) GetStats() map[string]interface{} {
 		"cached_databases": len(p.caches),
 		"total_tables":     totalTables,
 		"total_indexes":    totalIndexes,
-		"database_names":   p.GetCachedDatabases(),
+		"database_names":   names,
 	}
 }
