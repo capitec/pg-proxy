@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -605,6 +606,39 @@ func buildStartupMessage(params StartupParams) []byte {
 	copy(msg[8:], paramBytes)
 
 	return msg
+}
+
+// newErrorID returns a short random id that ties a generic client-facing
+// error to the detailed server-side log line carrying the same error_id.
+func newErrorID() string {
+	b := make([]byte, 6)
+	if _, err := rand.Read(b); err != nil {
+		return "unknown"
+	}
+	return hex.EncodeToString(b)
+}
+
+// errorReference is the client-facing detail for an internal error: it names
+// the error_id to quote to an operator and nothing else, so backend
+// addresses, service-account names and auth details stay in the server log.
+func errorReference(id string) string {
+	return "Internal error, reference " + id + ". Contact your DBA with this reference."
+}
+
+// createStartupFailedResponse is sent when the proxy cannot complete the
+// backend side of a client's startup. SQLSTATE 08006 (connection_failure)
+// lets drivers treat it as retryable rather than as a bad password.
+func createStartupFailedResponse(id string) []byte {
+	errResp := &pgproto3.ErrorResponse{
+		Severity:            "FATAL",
+		SeverityUnlocalized: "FATAL",
+		Code:                "08006",
+		Message:             "could not establish database session",
+		Detail:              errorReference(id),
+		Routine:             "sqlengineer",
+	}
+	encoded, _ := errResp.Encode(nil)
+	return encoded
 }
 
 // createAuthErrorResponse creates a PostgreSQL error response for authentication failures.

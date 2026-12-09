@@ -703,7 +703,9 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	// Connect to primary (fast) backend with SSL support
 	serverConn, err := p.connectBackend(p.backendAddr, p.backendSSLMode, p.backendTLSConfig)
 	if err != nil {
-		slog.Error("failed to connect to backend", "backend", p.backendAddr, "error", err)
+		errID := newErrorID()
+		slog.Error("failed to connect to backend", "backend", p.backendAddr, "error", err, "error_id", errID)
+		_, _ = clientConn.Write(createStartupFailedResponse(errID))
 		return
 	}
 	// closeReason and clientDatabase are declared here so the defer below captures
@@ -1278,6 +1280,15 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 				return "", fmt.Errorf("backend auth type %d not supported with JWT auth", authType)
 			}
 			continue
+		}
+
+		// The backend's startup error names the service account and whether
+		// the database exists: the client gets a generic error and a reference.
+		if msgType == 'E' {
+			errID := newErrorID()
+			slog.Error("backend error during startup with JWT auth", "error", parseErrorFields(body), "error_id", errID)
+			_, _ = clientConn.Write(createStartupFailedResponse(errID))
+			return "", fmt.Errorf("backend error during startup (error_id %s)", errID)
 		}
 
 		// Forward non-auth messages to client
@@ -2434,8 +2445,10 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 					slog.Info("routing query to shunt node", "fingerprint", fingerprintQuery(query), "reason", reason)
 					sc, ss, err := getShuntConn()
 					if err != nil {
-						slog.Error("failed to get shunt connection, blocking query", "error", err)
-						if !refuse(msg, createErrorResponse("shunt node unavailable", err.Error(), "")) {
+						// The error names the shunt address and its auth outcome: log only.
+						errID := newErrorID()
+						slog.Error("failed to get shunt connection, blocking query", "error", err, "error_id", errID)
+						if !refuse(msg, createErrorResponse("shunt node unavailable", errorReference(errID), "")) {
 							return
 						}
 						continue
@@ -2444,11 +2457,10 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 					// Forward to shunt server
 					if encoded, err := msg.Encode(nil); err == nil {
 						if _, err := sc.Write(encoded); err != nil {
-							if err != io.EOF {
-								slog.Error("error writing to shunt server", "error", err)
-							}
+							errID := newErrorID()
+							slog.Error("error writing to shunt server", "error", err, "error_id", errID)
 							// Don't close done here, just report error to client
-							if !refuse(msg, createErrorResponse("shunt node error", err.Error(), "")) {
+							if !refuse(msg, createErrorResponse("shunt node error", errorReference(errID), "")) {
 								return
 							}
 							continue
