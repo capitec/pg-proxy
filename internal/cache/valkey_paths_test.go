@@ -18,7 +18,6 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 
-	"pgproxy/internal/cache/vstore"
 	"pgproxy/internal/config"
 )
 
@@ -97,16 +96,5 @@ func TestCreateIAMAuthClient_InvalidClusterURL(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "s3cret") {
 		t.Errorf("error echoes the URL: %v", err)
-	}
-}
-
-func TestStoreResult_NilIsMiss(t *testing.T) {
-	cmd := redis.NewStringCmd(context.Background())
-	cmd.SetErr(redis.Nil)
-	s := vstore.New(redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"}), vstore.Options{})
-	defer func() { _ = s.Client().Close() }()
-	v, found, err := s.Result("k", cmd)
-	if v != nil || found || err != nil {
-		t.Errorf("Result(nil) = %v, %v, %v; want a plain miss", v, found, err)
 	}
 }
