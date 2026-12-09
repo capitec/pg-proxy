@@ -83,12 +83,7 @@ func TestBlockedQuery_AuditRedactsLLMTextAndRecordsUsername(t *testing.T) {
 	p.connContexts.Store(proxyClient, &connContext{database: "db", username: "alice", clientIP: "10.0.0.1"})
 
 	go func() {
-		be := pgproto3.NewBackend(peerServer, peerServer)
-		for {
-			if _, err := be.Receive(); err != nil {
-				return
-			}
-		}
+		answerSyncs(peerServer)
 	}()
 	clientDone := make(chan struct{})
 	go func() {
