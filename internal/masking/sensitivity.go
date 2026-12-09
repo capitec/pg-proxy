@@ -2,536 +2,591 @@
 package masking
 
 import (
+	"strings"
+
 	pg_query "github.com/pganalyze/pg_query_go/v6"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// ColumnSensitivity tracks sensitivity information for a column
-type ColumnSensitivity struct {
-	IsSensitive  bool
-	SourceSchema string   // Original source schema (for tracking lineage)
-	SourceTable  string   // Original source table
-	SourceColumn string   // Original source column
-	MaskType     MaskType // How to mask this column
-	Params       map[string]any
+// This file holds the name-resolution and sensitivity analysis used by the AST
+// rewriter. The model is "mask at the source": every SELECT whose output can
+// reach the client masks the sensitive columns of the base tables it reads.
+// Relations derived from another SELECT (CTEs, subqueries in FROM, set
+// operation arms) therefore only ever expose already-masked values, so a
+// reference to one of their columns is not itself sensitive.
+
+// relKind classifies a relation visible in a FROM clause.
+type relKind int
+
+const (
+	// relBase is a real table or view (known, unknown or system).
+	relBase relKind = iota
+	// relDerived is a CTE reference, subquery, function or VALUES list.
+	// Its output was produced by a SELECT that this rewriter masked at source.
+	relDerived
+	// relJoin groups the relations of a JOIN. Unaliased joins are not
+	// addressable by name; aliased ones hide their children's names.
+	relJoin
+)
+
+// relation describes one entry of a FROM clause.
+type relation struct {
+	kind    relKind
+	refname string // name usable as a qualifier ("" when not addressable)
+	aliased bool   // true when refname came from an explicit alias
+	schema  string // base tables: schema as written ("" when unqualified)
+	table   string // base tables: relation name
+
+	info *TableMaskingInfo // base tables present in the masking metadata
+
+	// colMap maps output column name -> underlying table column for base
+	// tables renamed with an alias column list (FROM users u(a, b)).
+	colMap map[string]string
+
+	columns  []string // output column names, nil when not known
+	children []*relation
+	using    []string // merged USING/NATURAL columns of a join
+
+	// naturalUnknown marks a NATURAL join whose merged columns are unknown.
+	naturalUnknown bool
 }
 
-// SensitivityEnv tracks column sensitivities across scopes (tables, CTEs, subqueries)
-type SensitivityEnv struct {
-	// scopes maps scope name (table/CTE/alias) to column sensitivities
-	// e.g., "users" -> {"email": {sensitive: true, ...}}
-	// e.g., "active_users" (CTE) -> {"email": {sensitive: true, ...}}
-	scopes map[string]map[string]*ColumnSensitivity
-
-	// metadata provides base table sensitivity info
-	metadata *MaskingMetadata
-}
-
-// NewSensitivityEnv creates a new sensitivity environment
-func NewSensitivityEnv(metadata *MaskingMetadata) *SensitivityEnv {
-	return &SensitivityEnv{
-		scopes:   make(map[string]map[string]*ColumnSensitivity),
-		metadata: metadata,
-	}
-}
-
-// RegisterTable registers a real database table in the environment
-func (env *SensitivityEnv) RegisterTable(schema, table, alias string) {
-	if schema == "" {
-		schema = "public"
-	}
-
-	// Get table info from metadata
-	tableInfo := env.metadata.GetTableInfo(schema, table)
-
-	// Only register tables that exist in metadata (known tables)
-	// Unknown tables should be detected by checkUnknownTables() instead
-	if tableInfo == nil {
-		return
-	}
-
-	cols := make(map[string]*ColumnSensitivity)
-	for colName, colInfo := range tableInfo.Columns {
-		cols[colName] = &ColumnSensitivity{
-			IsSensitive:  colInfo.Sensitive,
-			SourceSchema: schema,
-			SourceTable:  table,
-			SourceColumn: colName,
-			MaskType:     colInfo.MaskType,
-			Params:       colInfo.Params,
-		}
-	}
-
-	// Register under both table name and alias
-	env.scopes[table] = cols
-	if schema != "" {
-		env.scopes[schema+"."+table] = cols
-	}
-	if alias != "" && alias != table {
-		env.scopes[alias] = cols
-	}
-}
-
-// RegisterCTE registers a CTE's output columns in the environment
-func (env *SensitivityEnv) RegisterCTE(cteName string, columns map[string]*ColumnSensitivity) {
-	env.scopes[cteName] = columns
-}
-
-// LookupColumn looks up sensitivity for a column, optionally qualified by table/alias
-func (env *SensitivityEnv) LookupColumn(tableOrAlias, column string) *ColumnSensitivity {
-	if tableOrAlias != "" {
-		if scope, ok := env.scopes[tableOrAlias]; ok {
-			if sens, ok := scope[column]; ok {
-				return sens
-			}
-		}
-		return nil
-	}
-
-	// Unqualified column - search all scopes
-	for _, scope := range env.scopes {
-		if sens, ok := scope[column]; ok {
-			return sens
-		}
-	}
-	return nil
-}
-
-// GetTableColumns returns all columns for a table/CTE (for SELECT * expansion)
-func (env *SensitivityEnv) GetTableColumns(tableOrAlias string) map[string]*ColumnSensitivity {
-	if scope, ok := env.scopes[tableOrAlias]; ok {
-		return scope
-	}
-	return nil
-}
-
-// GetAllColumns returns all columns from all registered tables/CTEs
-// Used for unqualified SELECT *
-func (env *SensitivityEnv) GetAllColumns() map[string]*ColumnSensitivity {
-	result := make(map[string]*ColumnSensitivity)
-	seen := make(map[string]bool)
-
-	for _, scope := range env.scopes {
-		for colName, sens := range scope {
-			// Avoid duplicates (same column from same source)
-			key := sens.SourceTable + "." + sens.SourceColumn
-			if sens.SourceTable == "" {
-				key = colName // For expressions/derived columns
-			}
-			if !seen[key] {
-				seen[key] = true
-				result[colName] = sens
-			}
-		}
-	}
-	return result
-}
-
-// ExpressionWalker determines sensitivity of SQL expressions
-type ExpressionWalker struct {
-	env *SensitivityEnv
-}
-
-// NewExpressionWalker creates a new expression walker
-func NewExpressionWalker(env *SensitivityEnv) *ExpressionWalker {
-	return &ExpressionWalker{env: env}
-}
-
-// WalkNode determines if a node/expression is sensitive
-// Returns sensitivity info if sensitive, nil if not
-func (w *ExpressionWalker) WalkNode(node *pg_query.Node) *ColumnSensitivity {
-	if node == nil {
-		return nil
-	}
-
-	switch n := node.Node.(type) {
-	case *pg_query.Node_ColumnRef:
-		return w.walkColumnRef(n.ColumnRef)
-
-	case *pg_query.Node_AExpr:
-		// Binary/unary expression - sensitive if any operand is sensitive
-		return w.walkAExpr(n.AExpr)
-
-	case *pg_query.Node_FuncCall:
-		// Function call - sensitive if any argument is sensitive (with exceptions)
-		return w.walkFuncCall(n.FuncCall)
-
-	case *pg_query.Node_TypeCast:
-		// Type cast - inherit sensitivity from argument
-		return w.WalkNode(n.TypeCast.Arg)
-
-	case *pg_query.Node_CoalesceExpr:
-		// COALESCE - sensitive if any argument is sensitive
-		return w.walkCoalesce(n.CoalesceExpr)
-
-	case *pg_query.Node_CaseExpr:
-		// CASE - sensitive if any result expression is sensitive
-		return w.walkCase(n.CaseExpr)
-
-	case *pg_query.Node_NullTest:
-		// IS NULL / IS NOT NULL - not sensitive (boolean result)
-		return nil
-
-	case *pg_query.Node_BoolExpr:
-		// AND/OR/NOT - not sensitive (boolean result)
-		return nil
-
-	case *pg_query.Node_AConst:
-		// Constant - not sensitive
-		return nil
-
-	case *pg_query.Node_SubLink:
-		// Subquery - for now, treat as potentially sensitive
-		// TODO: Could walk the subquery
-		return &ColumnSensitivity{IsSensitive: true, MaskType: MaskFull}
-
-	default:
-		// Unknown node type - be conservative, treat as not sensitive
-		return nil
-	}
-}
-
-// walkColumnRef handles column references
-func (w *ExpressionWalker) walkColumnRef(colRef *pg_query.ColumnRef) *ColumnSensitivity {
-	var tableOrAlias, column string
-
-	for i, field := range colRef.Fields {
-		switch f := field.Node.(type) {
-		case *pg_query.Node_String_:
-			if i == len(colRef.Fields)-1 {
-				column = f.String_.Sval
-			} else {
-				tableOrAlias = f.String_.Sval
-			}
-		case *pg_query.Node_AStar:
-			// SELECT * - handled separately
+// sensitiveColumn returns masking info when col (an output column name of
+// this relation) is a sensitive column of a base table.
+func (r *relation) sensitiveColumn(col string) *sensitiveCol {
+	switch r.kind {
+	case relBase:
+		if r.info == nil {
 			return nil
 		}
-	}
-
-	return w.env.LookupColumn(tableOrAlias, column)
-}
-
-// walkAExpr handles arithmetic/comparison expressions
-func (w *ExpressionWalker) walkAExpr(expr *pg_query.A_Expr) *ColumnSensitivity {
-	leftSens := w.WalkNode(expr.Lexpr)
-	rightSens := w.WalkNode(expr.Rexpr)
-
-	// If either operand is sensitive, result is sensitive
-	if leftSens != nil && leftSens.IsSensitive {
-		return &ColumnSensitivity{
-			IsSensitive:  true,
-			SourceTable:  leftSens.SourceTable,
-			SourceColumn: leftSens.SourceColumn,
-			MaskType:     MaskFull, // Expressions get full mask
+		name := col
+		if mapped, ok := r.colMap[col]; ok {
+			name = mapped
 		}
-	}
-	if rightSens != nil && rightSens.IsSensitive {
-		return &ColumnSensitivity{
-			IsSensitive:  true,
-			SourceTable:  rightSens.SourceTable,
-			SourceColumn: rightSens.SourceColumn,
-			MaskType:     MaskFull,
+		ci := r.info.Columns[name]
+		if ci == nil || !ci.Sensitive {
+			return nil
 		}
-	}
-
-	return nil
-}
-
-// walkFuncCall handles function calls
-func (w *ExpressionWalker) walkFuncCall(funcCall *pg_query.FuncCall) *ColumnSensitivity {
-	// Get function name
-	var funcName string
-	for _, name := range funcCall.Funcname {
-		if s := name.GetString_(); s != nil {
-			funcName = s.Sval
+		return &sensitiveCol{
+			schema:   r.info.Schema,
+			table:    r.info.Name,
+			column:   name,
+			maskType: ci.MaskType,
+			params:   ci.Params,
 		}
-	}
-
-	// Aggregate functions that don't expose sensitive data
-	nonSensitiveAggregates := map[string]bool{
-		"count":    true,
-		"sum":      true,
-		"avg":      true,
-		"min":      true, // Could argue these expose data
-		"max":      true,
-		"stddev":   true,
-		"variance": true,
-	}
-
-	if nonSensitiveAggregates[funcName] {
-		return nil
-	}
-
-	// Check if any argument is sensitive
-	for _, arg := range funcCall.Args {
-		sens := w.WalkNode(arg)
-		if sens != nil && sens.IsSensitive {
-			return &ColumnSensitivity{
-				IsSensitive:  true,
-				SourceTable:  sens.SourceTable,
-				SourceColumn: sens.SourceColumn,
-				MaskType:     MaskFull, // Function output gets full mask
-			}
-		}
-	}
-
-	return nil
-}
-
-// walkCoalesce handles COALESCE expressions
-func (w *ExpressionWalker) walkCoalesce(expr *pg_query.CoalesceExpr) *ColumnSensitivity {
-	for _, arg := range expr.Args {
-		sens := w.WalkNode(arg)
-		if sens != nil && sens.IsSensitive {
-			return &ColumnSensitivity{
-				IsSensitive:  true,
-				SourceTable:  sens.SourceTable,
-				SourceColumn: sens.SourceColumn,
-				MaskType:     sens.MaskType, // Preserve mask type from source
-				Params:       sens.Params,
+	case relJoin:
+		for _, c := range r.children {
+			if sc := c.sensitiveColumn(col); sc != nil {
+				return sc
 			}
 		}
 	}
 	return nil
 }
 
-// walkCase handles CASE expressions
-func (w *ExpressionWalker) walkCase(expr *pg_query.CaseExpr) *ColumnSensitivity {
-	// Check the result expressions (THEN clauses)
-	for _, when := range expr.Args {
-		caseWhen := when.GetCaseWhen()
-		if caseWhen != nil {
-			sens := w.WalkNode(caseWhen.Result)
-			if sens != nil && sens.IsSensitive {
-				return &ColumnSensitivity{
-					IsSensitive:  true,
-					SourceTable:  sens.SourceTable,
-					SourceColumn: sens.SourceColumn,
-					MaskType:     MaskFull, // CASE gets full mask
-				}
+// hasSensitive reports whether any column of the relation is sensitive.
+func (r *relation) hasSensitive() bool {
+	switch r.kind {
+	case relBase:
+		if r.info == nil {
+			return false
+		}
+		for _, ci := range r.info.Columns {
+			if ci.Sensitive {
+				return true
+			}
+		}
+	case relJoin:
+		for _, c := range r.children {
+			if c.hasSensitive() {
+				return true
 			}
 		}
 	}
+	return false
+}
 
-	// Check ELSE clause
-	if expr.Defresult != nil {
-		sens := w.WalkNode(expr.Defresult)
-		if sens != nil && sens.IsSensitive {
-			return &ColumnSensitivity{
-				IsSensitive:  true,
-				SourceTable:  sens.SourceTable,
-				SourceColumn: sens.SourceColumn,
-				MaskType:     MaskFull,
-			}
+// hasColumn reports whether the relation definitely has an output column
+// with this name.
+func (r *relation) hasColumn(col string) bool {
+	for _, c := range r.columns {
+		if c == col {
+			return true
 		}
 	}
+	return false
+}
 
+// sensitiveCol identifies a sensitive base-table column and how to mask it.
+type sensitiveCol struct {
+	schema   string
+	table    string
+	column   string
+	maskType MaskType
+	params   map[string]any
+}
+
+func (c *sensitiveCol) key() string {
+	return c.schema + "." + c.table + "." + c.column
+}
+
+// cteScope is the set of CTE names visible at some point of a query.
+type cteScope struct {
+	names  map[string]*cteDef
+	parent *cteScope
+}
+
+type cteDef struct {
+	columns []string
+}
+
+func (s *cteScope) lookup(name string) *cteDef {
+	for sc := s; sc != nil; sc = sc.parent {
+		if d, ok := sc.names[name]; ok {
+			return d
+		}
+	}
 	return nil
 }
 
-// CTEAnalyzer processes CTEs to build the sensitivity environment
-type CTEAnalyzer struct {
-	metadata *MaskingMetadata
+// scopeLevel is one query level's FROM clause, linked to the enclosing levels
+// (for correlated references) and to the CTEs visible at that level.
+type scopeLevel struct {
+	items  []*relation
+	parent *scopeLevel
+	ctes   *cteScope
 }
 
-// NewCTEAnalyzer creates a new CTE analyzer
-func NewCTEAnalyzer(metadata *MaskingMetadata) *CTEAnalyzer {
-	return &CTEAnalyzer{metadata: metadata}
-}
-
-// AnalyzeCTEs processes all CTEs and returns a sensitivity environment
-// This does NOT modify the CTEs - it only builds the environment for later use
-func (a *CTEAnalyzer) AnalyzeCTEs(ctes []*pg_query.Node, env *SensitivityEnv) error {
-	for _, cteNode := range ctes {
-		cte := cteNode.GetCommonTableExpr()
-		if cte == nil {
-			continue
-		}
-
-		cteQuery := cte.Ctequery.GetSelectStmt()
-		if cteQuery == nil {
-			continue
-		}
-
-		// Analyze the CTE body and register its columns in the environment
-		if err := a.analyzeCTEBody(cte.Ctename, cteQuery, env); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// analyzeCTEBody analyzes a CTE's SELECT statement and registers its output columns
-func (a *CTEAnalyzer) analyzeCTEBody(cteName string, selectStmt *pg_query.SelectStmt, env *SensitivityEnv) error {
-	// Handle UNION/INTERSECT/EXCEPT - analyze the left side for column structure
-	if selectStmt.Op != pg_query.SetOperation_SETOP_NONE {
-		return a.analyzeSetOperation(cteName, selectStmt, env)
-	}
-
-	// Create a temporary env for this CTE's scope
-	cteEnv := NewSensitivityEnv(a.metadata)
-
-	// Register tables from FROM clause
-	for _, fromItem := range selectStmt.FromClause {
-		a.registerTablesFromNode(fromItem, cteEnv, env)
-	}
-
-	// Analyze each column in the SELECT list
-	cteColumns := make(map[string]*ColumnSensitivity)
-	walker := NewExpressionWalker(cteEnv)
-
-	for _, target := range selectStmt.TargetList {
-		resTarget := target.GetResTarget()
-		if resTarget == nil {
-			continue
-		}
-
-		// Get the output column name (alias or inferred)
-		outputName := a.getOutputColumnName(resTarget)
-		if outputName == "" {
-			continue
-		}
-
-		// Walk the expression to determine sensitivity
-		sens := walker.WalkNode(resTarget.Val)
-		if sens != nil && sens.IsSensitive {
-			cteColumns[outputName] = &ColumnSensitivity{
-				IsSensitive:  true,
-				SourceSchema: sens.SourceSchema,
-				SourceTable:  sens.SourceTable,
-				SourceColumn: sens.SourceColumn,
-				MaskType:     sens.MaskType,
-				Params:       sens.Params,
+// leaves returns every non-join relation of the level, including those under
+// aliased joins (their columns stay visible unqualified).
+func (l *scopeLevel) leaves() []*relation {
+	var out []*relation
+	var walk func(r *relation)
+	walk = func(r *relation) {
+		if r.kind == relJoin {
+			for _, c := range r.children {
+				walk(c)
 			}
-		} else {
-			// Non-sensitive column
-			cteColumns[outputName] = &ColumnSensitivity{
-				IsSensitive: false,
-			}
+			return
 		}
+		out = append(out, r)
 	}
-
-	// Register the CTE in the main environment
-	env.RegisterCTE(cteName, cteColumns)
-	return nil
+	for _, it := range l.items {
+		walk(it)
+	}
+	return out
 }
 
-// analyzeSetOperation handles UNION/INTERSECT/EXCEPT in CTEs
-func (a *CTEAnalyzer) analyzeSetOperation(cteName string, selectStmt *pg_query.SelectStmt, env *SensitivityEnv) error {
-	// For UNION, we need to analyze both sides and merge sensitivity info
-	// A column is sensitive if it's sensitive in ANY branch of the UNION
-
-	leftCols := make(map[string]*ColumnSensitivity)
-	rightCols := make(map[string]*ColumnSensitivity)
-
-	if selectStmt.Larg != nil {
-		// Create temporary env for left side
-		tempEnv := NewSensitivityEnv(a.metadata)
-		if err := a.analyzeCTEBody("__temp_left__", selectStmt.Larg, tempEnv); err != nil {
-			return err
+// findAddressable finds a relation that can be referenced by name at this level.
+func (l *scopeLevel) findAddressable(name, schema string) *relation {
+	var found *relation
+	var walk func(r *relation)
+	walk = func(r *relation) {
+		if found != nil {
+			return
 		}
-		leftCols = tempEnv.GetTableColumns("__temp_left__")
-	}
-
-	if selectStmt.Rarg != nil {
-		// Create temporary env for right side
-		tempEnv := NewSensitivityEnv(a.metadata)
-		if err := a.analyzeCTEBody("__temp_right__", selectStmt.Rarg, tempEnv); err != nil {
-			return err
-		}
-		rightCols = tempEnv.GetTableColumns("__temp_right__")
-	}
-
-	// Merge: column is sensitive if sensitive in EITHER branch
-	mergedCols := make(map[string]*ColumnSensitivity)
-	for colName, leftSens := range leftCols {
-		mergedCols[colName] = leftSens
-		if rightSens, ok := rightCols[colName]; ok {
-			if rightSens.IsSensitive && !leftSens.IsSensitive {
-				mergedCols[colName] = rightSens
+		if r.kind == relJoin && !r.aliased {
+			for _, c := range r.children {
+				walk(c)
 			}
+			return
 		}
-	}
-	// Add any columns only in right side
-	for colName, rightSens := range rightCols {
-		if _, ok := mergedCols[colName]; !ok {
-			mergedCols[colName] = rightSens
+		if r.refname != name {
+			return
 		}
-	}
-
-	env.RegisterCTE(cteName, mergedCols)
-	return nil
-}
-
-// registerTablesFromNode extracts tables from FROM clause and registers them
-func (a *CTEAnalyzer) registerTablesFromNode(node *pg_query.Node, cteEnv, parentEnv *SensitivityEnv) {
-	if node == nil {
-		return
-	}
-
-	switch n := node.Node.(type) {
-	case *pg_query.Node_RangeVar:
-		rv := n.RangeVar
-		tableName := rv.Relname
-		alias := ""
-		if rv.Alias != nil {
-			alias = rv.Alias.Aliasname
-		}
-
-		// Check if this is a CTE reference from parent environment
-		if parentEnv != nil {
-			if cteCols := parentEnv.GetTableColumns(tableName); cteCols != nil {
-				// It's a CTE reference - copy the columns to cteEnv
-				cteEnv.scopes[tableName] = cteCols
-				if alias != "" && alias != tableName {
-					cteEnv.scopes[alias] = cteCols
-				}
+		if schema != "" {
+			// A schema-qualified reference only matches an unaliased base table.
+			if r.kind != relBase || r.aliased || normalizeSchema(r.schema) != schema {
 				return
 			}
 		}
+		found = r
+	}
+	for _, it := range l.items {
+		walk(it)
+	}
+	return found
+}
 
-		// Regular table - register from metadata
-		schema := rv.Schemaname
-		cteEnv.RegisterTable(schema, tableName, alias)
+func normalizeSchema(s string) string {
+	if s == "" {
+		return "public"
+	}
+	return s
+}
 
-	case *pg_query.Node_JoinExpr:
-		a.registerTablesFromNode(n.JoinExpr.Larg, cteEnv, parentEnv)
-		a.registerTablesFromNode(n.JoinExpr.Rarg, cteEnv, parentEnv)
+// colResolution is the result of resolving a column reference.
+type colResolution struct {
+	col      *sensitiveCol // plain sensitive column
+	wholeRow bool          // whole-row (or composite field) reference to a sensitive table
+}
 
-	case *pg_query.Node_RangeSubselect:
-		// Subquery - for now, treat all its output as potentially sensitive
-		// TODO: Could analyze the subquery recursively
-		if n.RangeSubselect.Alias != nil {
-			alias := n.RangeSubselect.Alias.Aliasname
-			cteEnv.scopes[alias] = make(map[string]*ColumnSensitivity)
+func (c colResolution) sensitive() bool { return c.col != nil || c.wholeRow }
+
+// resolveColumnRef resolves a ColumnRef against the scope chain.
+// Resolution errs towards "sensitive" whenever it is ambiguous.
+func resolveColumnRef(cr *pg_query.ColumnRef, lvl *scopeLevel) colResolution {
+	var fields []string
+	star := false
+	for _, f := range cr.Fields {
+		switch v := f.Node.(type) {
+		case *pg_query.Node_String_:
+			fields = append(fields, v.String_.Sval)
+		case *pg_query.Node_AStar:
+			star = true
 		}
+	}
+
+	if star {
+		if len(fields) == 0 {
+			// Bare * inside an expression: any sensitive table at this level.
+			for _, r := range lvl.leaves() {
+				if r.hasSensitive() {
+					return colResolution{wholeRow: true}
+				}
+			}
+			return colResolution{}
+		}
+		qual := fields[len(fields)-1]
+		schema := ""
+		if len(fields) >= 2 {
+			schema = fields[len(fields)-2]
+		}
+		for l := lvl; l != nil; l = l.parent {
+			if r := l.findAddressable(qual, schema); r != nil {
+				return colResolution{wholeRow: r.hasSensitive()}
+			}
+		}
+		return colResolution{}
+	}
+
+	switch len(fields) {
+	case 0:
+		return colResolution{}
+	case 1:
+		name := fields[0]
+		for l := lvl; l != nil; l = l.parent {
+			definite := false
+			for _, r := range l.leaves() {
+				if sc := r.sensitiveColumn(name); sc != nil {
+					return colResolution{col: sc}
+				}
+				if r.hasColumn(name) {
+					definite = true
+				}
+			}
+			if definite {
+				return colResolution{}
+			}
+			// Not a column at this level: PostgreSQL then tries a whole-row
+			// reference to a relation with that name.
+			if r := l.findAddressable(name, ""); r != nil {
+				return colResolution{wholeRow: r.hasSensitive()}
+			}
+		}
+		return colResolution{}
+	default:
+		col := fields[len(fields)-1]
+		qual := fields[len(fields)-2]
+		schema := ""
+		if len(fields) >= 3 {
+			schema = fields[len(fields)-3]
+		}
+		for l := lvl; l != nil; l = l.parent {
+			if r := l.findAddressable(qual, schema); r != nil {
+				if sc := r.sensitiveColumn(col); sc != nil {
+					return colResolution{col: sc}
+				}
+				return colResolution{}
+			}
+		}
+		// rel.col.field: composite field selection from a column.
+		if len(fields) >= 3 {
+			for l := lvl; l != nil; l = l.parent {
+				if r := l.findAddressable(fields[0], ""); r != nil {
+					if r.sensitiveColumn(fields[1]) != nil {
+						return colResolution{wholeRow: true}
+					}
+					return colResolution{}
+				}
+			}
+		}
+		return colResolution{}
 	}
 }
 
-// getOutputColumnName gets the output name for a column in the SELECT list
-func (a *CTEAnalyzer) getOutputColumnName(resTarget *pg_query.ResTarget) string {
-	// If there's an alias (AS name), use it
-	if resTarget.Name != "" {
-		return resTarget.Name
-	}
+// safeAggregates return a statistic rather than a stored value. min and max are
+// deliberately absent: they return one of the input values verbatim.
+var safeAggregates = map[string]bool{
+	"count":       true,
+	"sum":         true,
+	"avg":         true,
+	"stddev":      true,
+	"stddev_pop":  true,
+	"stddev_samp": true,
+	"variance":    true,
+	"var_pop":     true,
+	"var_samp":    true,
+}
 
-	// Otherwise, try to infer from the expression
-	if resTarget.Val == nil {
-		return ""
+// funcName returns the unqualified function name and whether the call is
+// either unqualified or qualified with pg_catalog.
+func funcName(fc *pg_query.FuncCall) (string, bool) {
+	var parts []string
+	for _, n := range fc.Funcname {
+		if s := n.GetString_(); s != nil {
+			parts = append(parts, s.Sval)
+		}
 	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	name := strings.ToLower(parts[len(parts)-1])
+	builtin := len(parts) == 1 || (len(parts) == 2 && parts[0] == "pg_catalog")
+	return name, builtin
+}
 
-	// For column references, use the column name (last element)
-	colRef := resTarget.Val.GetColumnRef()
-	if colRef != nil {
-		var lastName string
-		for _, field := range colRef.Fields {
-			if str := field.GetString_(); str != nil {
-				lastName = str.Sval // Keep tracking - last one will be the column name
+// exprAnalysis is the sensitivity of one expression.
+type exprAnalysis struct {
+	cols     map[string]*sensitiveCol
+	wholeRow bool
+	sublinks []*pg_query.SubLink // sublinks whose output can reach the result
+}
+
+func (a *exprAnalysis) sensitive() bool { return len(a.cols) > 0 || a.wholeRow }
+
+// singleCol returns the only sensitive column referenced, or nil.
+func (a *exprAnalysis) singleCol() *sensitiveCol {
+	if a.wholeRow || len(a.cols) != 1 {
+		return nil
+	}
+	for _, c := range a.cols {
+		return c
+	}
+	return nil
+}
+
+// analyzeExpr determines whether an expression exposes a sensitive value.
+// Every node type is walked generically, so an expression type this code does
+// not know about is sensitive as soon as it contains a sensitive reference.
+func analyzeExpr(node *pg_query.Node, lvl *scopeLevel) *exprAnalysis {
+	a := &exprAnalysis{cols: make(map[string]*sensitiveCol)}
+	var visit func(n *pg_query.Node) bool
+	visit = func(n *pg_query.Node) bool {
+		switch v := n.Node.(type) {
+		case *pg_query.Node_ColumnRef:
+			res := resolveColumnRef(v.ColumnRef, lvl)
+			if res.wholeRow {
+				a.wholeRow = true
+			}
+			if res.col != nil {
+				a.cols[res.col.key()] = res.col
+			}
+			return false
+		case *pg_query.Node_SubLink:
+			// The subselect is masked at its own source; only the test
+			// expression (x IN (...), x = ANY(...)) belongs to this level.
+			a.sublinks = append(a.sublinks, v.SubLink)
+			if v.SubLink.Testexpr != nil {
+				walkNode(v.SubLink.Testexpr, visit)
+			}
+			return false
+		case *pg_query.Node_FuncCall:
+			if name, builtin := funcName(v.FuncCall); builtin && safeAggregates[name] {
+				return false
+			}
+		case *pg_query.Node_NullTest:
+			// IS [NOT] NULL only reveals presence.
+			return false
+		}
+		return true
+	}
+	walkNode(node, visit)
+	return a
+}
+
+// walkNode visits node and, while fn returns true, its descendants.
+// It traverses every protobuf field, so it covers all node types.
+func walkNode(node *pg_query.Node, fn func(*pg_query.Node) bool) {
+	if node == nil || node.Node == nil {
+		return
+	}
+	if !fn(node) {
+		return
+	}
+	walkMessage(node.ProtoReflect(), fn)
+}
+
+func walkMessage(m protoreflect.Message, fn func(*pg_query.Node) bool) {
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Kind() != protoreflect.MessageKind && fd.Kind() != protoreflect.GroupKind {
+			return true
+		}
+		if fd.IsMap() {
+			return true
+		}
+		if fd.IsList() {
+			l := v.List()
+			for i := 0; i < l.Len(); i++ {
+				visitMessage(l.Get(i).Message(), fn)
+			}
+			return true
+		}
+		visitMessage(v.Message(), fn)
+		return true
+	})
+}
+
+func visitMessage(m protoreflect.Message, fn func(*pg_query.Node) bool) {
+	if n, ok := m.Interface().(*pg_query.Node); ok {
+		walkNode(n, fn)
+		return
+	}
+	walkMessage(m, fn)
+}
+
+// isIdentityWrapper reports whether node returns its single column argument's
+// value unchanged (so a partial mask of the result reveals no more than the
+// same mask of the column). Anything else gets a constant mask, because a
+// partial mask applied to a transformed value (reverse, substr, ...) could
+// reveal characters the column mask hides.
+func isIdentityWrapper(node *pg_query.Node) bool {
+	switch v := node.Node.(type) {
+	case *pg_query.Node_ColumnRef:
+		for _, f := range v.ColumnRef.Fields {
+			if f.GetAStar() != nil {
+				return false
 			}
 		}
-		return lastName
+		return true
+	case *pg_query.Node_TypeCast:
+		tn := v.TypeCast.TypeName
+		if tn == nil || len(tn.Typmods) > 0 || len(tn.ArrayBounds) > 0 || len(tn.Names) == 0 {
+			return false
+		}
+		last := tn.Names[len(tn.Names)-1].GetString_()
+		if last == nil {
+			return false
+		}
+		switch last.Sval {
+		case "text", "varchar":
+			return isIdentityWrapper(v.TypeCast.Arg)
+		}
+		return false
+	case *pg_query.Node_FuncCall:
+		fc := v.FuncCall
+		name, builtin := funcName(fc)
+		if !builtin || (name != "min" && name != "max") || len(fc.Args) != 1 || fc.AggStar {
+			return false
+		}
+		return isIdentityWrapper(fc.Args[0])
+	case *pg_query.Node_CoalesceExpr:
+		nonConst := 0
+		ok := true
+		for _, arg := range v.CoalesceExpr.Args {
+			if arg.GetAConst() != nil {
+				continue
+			}
+			nonConst++
+			ok = ok && isIdentityWrapper(arg)
+		}
+		return ok && nonConst == 1
 	}
+	return false
+}
 
-	// For other expressions, we need an alias to use them
-	return ""
+// figureColname mirrors PostgreSQL's FigureColname: the output column name
+// PostgreSQL gives an unaliased target expression.
+func figureColname(node *pg_query.Node) string {
+	name, strength := figureColnameInternal(node)
+	if strength == 0 || name == "" {
+		return "?column?"
+	}
+	return name
+}
+
+func figureColnameInternal(node *pg_query.Node) (string, int) {
+	if node == nil {
+		return "", 0
+	}
+	switch v := node.Node.(type) {
+	case *pg_query.Node_ColumnRef:
+		name := ""
+		for _, f := range v.ColumnRef.Fields {
+			if s := f.GetString_(); s != nil {
+				name = s.Sval
+			}
+		}
+		if name != "" {
+			return name, 2
+		}
+	case *pg_query.Node_AIndirection:
+		name := ""
+		for _, ind := range v.AIndirection.Indirection {
+			if s := ind.GetString_(); s != nil {
+				name = s.Sval
+			}
+		}
+		if name != "" {
+			return name, 2
+		}
+		return figureColnameInternal(v.AIndirection.Arg)
+	case *pg_query.Node_FuncCall:
+		if n, _ := funcName(v.FuncCall); n != "" {
+			// funcName lower-cases; the raw last name is what PostgreSQL uses.
+			last := v.FuncCall.Funcname[len(v.FuncCall.Funcname)-1].GetString_()
+			if last != nil {
+				return last.Sval, 2
+			}
+		}
+	case *pg_query.Node_AExpr:
+		if v.AExpr.Kind == pg_query.A_Expr_Kind_AEXPR_NULLIF {
+			return "nullif", 2
+		}
+	case *pg_query.Node_TypeCast:
+		name, strength := figureColnameInternal(v.TypeCast.Arg)
+		if strength <= 1 && v.TypeCast.TypeName != nil && len(v.TypeCast.TypeName.Names) > 0 {
+			if s := v.TypeCast.TypeName.Names[len(v.TypeCast.TypeName.Names)-1].GetString_(); s != nil {
+				return s.Sval, 1
+			}
+		}
+		return name, strength
+	case *pg_query.Node_CollateClause:
+		return figureColnameInternal(v.CollateClause.Arg)
+	case *pg_query.Node_SubLink:
+		switch v.SubLink.SubLinkType {
+		case pg_query.SubLinkType_EXISTS_SUBLINK:
+			return "exists", 2
+		case pg_query.SubLinkType_ARRAY_SUBLINK:
+			return "array", 2
+		case pg_query.SubLinkType_EXPR_SUBLINK:
+			if sel := v.SubLink.Subselect.GetSelectStmt(); sel != nil {
+				for sel.Op != pg_query.SetOperation_SETOP_NONE && sel.Larg != nil {
+					sel = sel.Larg
+				}
+				if len(sel.TargetList) > 0 {
+					if rt := sel.TargetList[0].GetResTarget(); rt != nil {
+						if rt.Name != "" {
+							return rt.Name, 2
+						}
+						return figureColnameInternal(rt.Val)
+					}
+				}
+			}
+		}
+	case *pg_query.Node_CaseExpr:
+		return "case", 1
+	case *pg_query.Node_AArrayExpr:
+		return "array", 2
+	case *pg_query.Node_RowExpr:
+		return "row", 2
+	case *pg_query.Node_CoalesceExpr:
+		return "coalesce", 2
+	case *pg_query.Node_MinMaxExpr:
+		if v.MinMaxExpr.Op == pg_query.MinMaxOp_IS_GREATEST {
+			return "greatest", 2
+		}
+		return "least", 2
+	}
+	return "", 0
 }

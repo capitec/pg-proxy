@@ -37,19 +37,22 @@ func TestShouldSkipMasking(t *testing.T) {
 			expected: true,
 		},
 		{
-			name:     "JOIN with information_schema",
-			query:    "SELECT t.* FROM users t JOIN information_schema.columns c ON t.id = c.ordinal_position",
-			expected: true,
+			name:  "JOIN with information_schema",
+			query: "SELECT t.* FROM users t JOIN information_schema.columns c ON t.id = c.ordinal_position",
+			// A user table is read too, so it must still be masked.
+			expected: false,
 		},
 		{
-			name:     "JOIN with pg_catalog",
-			query:    "SELECT * FROM users JOIN pg_catalog.pg_class ON true",
-			expected: true,
+			name:  "JOIN with pg_catalog",
+			query: "SELECT * FROM users JOIN pg_catalog.pg_class ON true",
+			// A user table is read too, so it must still be masked.
+			expected: false,
 		},
 		{
-			name:     "comma-separated with system schema",
-			query:    "SELECT * FROM users, information_schema.tables",
-			expected: true,
+			name:  "comma-separated with system schema",
+			query: "SELECT * FROM users, information_schema.tables",
+			// A user table is read too, so it must still be masked.
+			expected: false,
 		},
 		{
 			name:     "subquery with system schema",
@@ -78,8 +81,8 @@ WHERE table_schema != 'information_schema'`,
 			expected: true,
 		},
 		{
-			name: "tabs and newlines",
-			query: "SELECT\t*\nFROM\n\tinformation_schema.tables\nWHERE\ttable_schema = 'public'",
+			name:     "tabs and newlines",
+			query:    "SELECT\t*\nFROM\n\tinformation_schema.tables\nWHERE\ttable_schema = 'public'",
 			expected: true,
 		},
 		{
@@ -103,14 +106,16 @@ WHERE table_schema != 'information_schema'`,
 			expected: true,
 		},
 		{
-			name:     "JOIN with pg_constraint",
-			query:    "SELECT * FROM users u JOIN pg_constraint c ON true",
-			expected: true,
+			name:  "JOIN with pg_constraint",
+			query: "SELECT * FROM users u JOIN pg_constraint c ON true",
+			// A user table is read too, so it must still be masked.
+			expected: false,
 		},
 		{
-			name:     "comma-separated with pg_namespace",
-			query:    "SELECT * FROM users, pg_namespace WHERE users.schema_id = pg_namespace.oid",
-			expected: true,
+			name:  "comma-separated with pg_namespace",
+			query: "SELECT * FROM users, pg_namespace WHERE users.schema_id = pg_namespace.oid",
+			// A user table is read too, so it must still be masked.
+			expected: false,
 		},
 		{
 			name:     "pg_catalog.pg_constraint (qualified)",

@@ -275,10 +275,11 @@ func TestASTRewriter_CTERecursive(t *testing.T) {
 		t.Errorf("Expected query to be rewritten")
 	}
 
-	// With the new approach, we only mask the final SELECT (not the CTE body)
-	// So we should have 2 masked columns: name and email in the final SELECT
-	if len(result.MaskedColumns) != 2 {
-		t.Errorf("Expected 2 masked columns (name and email in final SELECT), got %d", len(result.MaskedColumns))
+	// Masking is applied at the source: name and email are masked in both
+	// arms of the recursive CTE body, and the final SELECT only reads the
+	// already-masked CTE output.
+	if len(result.MaskedColumns) != 4 {
+		t.Errorf("Expected 4 masked columns (name and email in each CTE arm), got %d", len(result.MaskedColumns))
 	}
 
 	t.Logf("Original:  %s", result.OriginalQuery)

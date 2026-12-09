@@ -217,10 +217,16 @@ func (g *Generator) getColumns(ctx context.Context, schema, table string) ([]Col
 	return cols, rows.Err()
 }
 
+// sampleRowQuery builds the query that reads one sample row. Schema and
+// table names come from the catalog and may contain any character, so both
+// are always quoted with embedded quotes doubled.
+func sampleRowQuery(schema, table string) string {
+	return "SELECT * FROM " + quoteIdentifierAlways(schema) + "." + quoteIdentifierAlways(table) + " LIMIT 1"
+}
+
 // getSampleRow retrieves a single row from the table
 func (g *Generator) getSampleRow(ctx context.Context, schema, table string) (map[string]any, error) {
-	// Use quoted identifiers to handle special characters
-	query := fmt.Sprintf(`SELECT * FROM "%s"."%s" LIMIT 1`, schema, table)
+	query := sampleRowQuery(schema, table)
 
 	rows, err := g.db.QueryContext(ctx, query)
 	if err != nil {
