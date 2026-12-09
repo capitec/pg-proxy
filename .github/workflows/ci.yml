@@ -12,12 +12,15 @@ env:
   LINT_VERSION: "2.11.4"
   DOCKER_IMAGE: ${{ github.repository_owner }}/pgproxy
 
+# Least privilege for the GITHUB_TOKEN; no job here needs to write.
+permissions:
+  contents: read
+
 jobs:
   # ============================================================================
   # LINT JOB
   # ============================================================================
   lint:
-    if: ${{ github.ref_name != 'main' && github.ref_name != 'develop' }}
     name: Lint
     runs-on: ubuntu-26.04
     steps:
@@ -47,7 +50,6 @@ jobs:
   # UNIT TESTS JOB
   # ============================================================================
   unit-tests:
-    if: ${{ github.ref_name != 'main' && github.ref_name != 'develop' }}
     name: Unit Tests
     runs-on: ubuntu-26.04
     steps:
@@ -67,6 +69,9 @@ jobs:
 
       - name: Run unit tests
         run: CGO_ENABLED=1 go test -race -v -coverprofile=coverage-unit.out -covermode=atomic ./internal/... ./cmd/...
+
+      - name: Check for known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
 
   # ============================================================================
   # INTEGRATION TESTS JOB (BDD with Docker)
