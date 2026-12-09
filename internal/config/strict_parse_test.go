@@ -180,15 +180,16 @@ func TestValidateBackendTLS(t *testing.T) {
 	}{
 		{"verify-full", "postgres://u:p@h:5432/db?sslmode=verify-full", false},
 		{"verify-ca", "postgres://u:p@h:5432/db?sslmode=verify-ca", false},
-		{"verify-full upper case", "postgres://u:p@h:5432/db?sslmode=VERIFY-FULL", false},
+		{"upper case is not a valid sslmode", "postgres://u:p@h:5432/db?sslmode=VERIFY-FULL", true},
 		{"disable", "postgres://u:p@h:5432/db?sslmode=disable", true},
 		{"require", "postgres://u:p@h:5432/db?sslmode=require", true},
 		{"missing", "postgres://u:p@h:5432/db", true},
 		{"smuggled in another parameter", "postgres://u:p@h:5432/db?application_name=sslmode=verify-full&sslmode=disable", true},
 		{"smuggled without real sslmode", "postgres://u:p@h:5432/db?application_name=sslmode=verify-full", true},
 		{"smuggled in path", "postgres://u:p@h:5432/sslmode=verify-full?sslmode=require", true},
-		{"repeated, last wins (insecure)", "postgres://u:p@h:5432/db?sslmode=verify-full&sslmode=disable", true},
-		{"repeated, last wins (secure)", "postgres://u:p@h:5432/db?sslmode=disable&sslmode=verify-full", false},
+		{"repeated with conflicting values", "postgres://u:p@h:5432/db?sslmode=verify-full&sslmode=disable", true},
+		{"repeated with conflicting values (reversed)", "postgres://u:p@h:5432/db?sslmode=disable&sslmode=verify-full", true},
+		{"repeated with the same value", "postgres://u:p@h:5432/db?sslmode=verify-full&sslmode=verify-full", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -202,7 +203,6 @@ func TestValidateBackendTLS(t *testing.T) {
 		})
 	}
 }
-
 
 func TestRedactURL(t *testing.T) {
 	tests := []struct {
