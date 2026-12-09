@@ -126,7 +126,6 @@ func main() {
 
 	authenticator := initAuth(ctx, cfg)
 	tlsConfig := initTLS(cfg)
-	backendTLSConfig := initBackendTLS(cfg)
 	queryFilter := initQueryFilter(cfg)
 
 	// Create and start proxy
@@ -134,9 +133,10 @@ func main() {
 	// nil interface gotcha where a nil concrete type assigned to an interface
 	// results in a non-nil interface value.
 	backendUser, backendPassword, backendDatabase := parseCredentials(cfg.BackendURL)
-	backendSSLMode := parseSSLMode(cfg.BackendURL)
+	backendSSLMode := mustParseSSLMode(cfg.BackendURL, "PG_BACKEND_URL")
 	shuntUser, shuntPassword, shuntDatabase := parseCredentials(cfg.ShuntNodeURL)
-	shuntSSLMode := parseSSLMode(cfg.ShuntNodeURL)
+	shuntSSLMode := mustParseSSLMode(cfg.ShuntNodeURL, "SHUNT_NODE_URL")
+	backendTLSConfig, shuntTLSConfig := initBackendTLS(cfg, backendSSLMode, shuntSSLMode)
 
 	proxyCfg := proxy.Config{
 		ListenAddr:          cfg.ListenAddr,
@@ -157,6 +157,7 @@ func main() {
 		MetricsReporter:     metricsRep,
 		TLSConfig:           tlsConfig,
 		BackendTLSConfig:    backendTLSConfig,
+		ShuntTLSConfig:      shuntTLSConfig,
 		RequireClientTLS:    cfg.RequireClientTLS,
 		MaxConnsPerIPPerMin: cfg.MaxConnsPerIPPerMin,
 		MaxMessageSize:      uint32(cfg.MaxMessageSizeMB) * 1024 * 1024,
@@ -636,28 +637,39 @@ func initTLS(cfg *config.Config) *tls.Config {
 // When PG_BACKEND_CA_PATH is set the CA bundle is loaded and certificate verification
 // is performed. When unset, returns nil — the proxy falls back to its inline logic
 // which honours sslmode from the connection string.
-func initBackendTLS(cfg *config.Config) *tls.Config {
-	if cfg.BackendCAPath == "" {
-		return nil
+// initBackendTLS builds the TLS configurations for the backend and (if
+// configured) shunt connections from their sslmode, host and the optional
+// PG_BACKEND_CA_PATH bundle. Exits on an unreadable CA bundle or an unknown
+// sslmode.
+func initBackendTLS(cfg *config.Config, backendSSLMode, shuntSSLMode string) (backend, shunt *tls.Config) {
+	var pool *x509.CertPool
+	if cfg.BackendCAPath != "" {
+		caPEM, err := os.ReadFile(cfg.BackendCAPath)
+		if err != nil {
+			slog.Error("failed to read PG_BACKEND_CA_PATH", "path", cfg.BackendCAPath, "error", err)
+			os.Exit(1)
+		}
+		pool = x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			slog.Error("PG_BACKEND_CA_PATH contains no valid PEM certificates", "path", cfg.BackendCAPath)
+			os.Exit(1)
+		}
+		slog.Info("backend TLS CA bundle loaded", "path", cfg.BackendCAPath)
 	}
 
-	caPEM, err := os.ReadFile(cfg.BackendCAPath)
+	backend, err := buildBackendTLSConfig(backendSSLMode, backendHost(cfg.BackendURL), pool)
 	if err != nil {
-		slog.Error("failed to read PG_BACKEND_CA_PATH", "path", cfg.BackendCAPath, "error", err)
+		slog.Error("invalid PG_BACKEND_URL TLS settings", "error", err)
 		os.Exit(1)
 	}
-
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
-		slog.Error("PG_BACKEND_CA_PATH contains no valid PEM certificates", "path", cfg.BackendCAPath)
-		os.Exit(1)
+	if cfg.ShuntNodeURL != "" {
+		shunt, err = buildBackendTLSConfig(shuntSSLMode, backendHost(cfg.ShuntNodeURL), pool)
+		if err != nil {
+			slog.Error("invalid SHUNT_NODE_URL TLS settings", "error", err)
+			os.Exit(1)
+		}
 	}
-
-	slog.Info("backend TLS CA bundle loaded", "path", cfg.BackendCAPath)
-	return &tls.Config{
-		RootCAs:    pool,
-		MinVersion: tls.VersionTLS12,
-	}
+	return backend, shunt
 }
 
 // initQueryFilter creates a query filter from config patterns.
@@ -820,27 +832,30 @@ func parseCredentials(pgURL string) (user, password, database string) {
 
 // parseSSLMode extracts the sslmode parameter from a PostgreSQL connection URL.
 // Returns the sslmode value or "disable" if not specified.
-func parseSSLMode(url string) string {
+func parseSSLMode(url string) (string, error) {
 	if url == "" {
-		return "disable"
+		return "disable", nil
 	}
-
-	// Find query parameters (after '?')
-	_, query, found := strings.Cut(url, "?")
-	if !found {
-		return "disable"
+	// Same parser as the REQUIRE_BACKEND_TLS check, so the mode validated at
+	// startup is the mode used for connections.
+	mode, err := config.SSLModeFromURL(url)
+	if err != nil {
+		return "", err
 	}
-
-	params := strings.Split(query, "&")
-
-	for _, param := range params {
-		parts := strings.SplitN(param, "=", 2)
-		if len(parts) == 2 && parts[0] == "sslmode" {
-			return parts[1]
-		}
+	if mode == "" {
+		return "disable", nil
 	}
+	return mode, nil
+}
 
-	return "disable"
+// mustParseSSLMode is parseSSLMode for startup: an invalid value exits.
+func mustParseSSLMode(url, envVar string) string {
+	mode, err := parseSSLMode(url)
+	if err != nil {
+		slog.Error("invalid sslmode", "variable", envVar, "error", err)
+		os.Exit(1)
+	}
+	return mode
 }
 
 // startHealthCheckServer starts an HTTP server for load balancer health checks.
