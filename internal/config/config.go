@@ -468,6 +468,11 @@ func LoadFromEnv() (*Config, error) {
 	if cfg.AuthEnabled && cfg.OIDCDiscoveryURL == "" {
 		return nil, fmt.Errorf("OIDC_DISCOVERY_URL is required when OIDC_AUTH is true")
 	}
+	// Without an audience, any token minted by the same issuer for any other
+	// client application would be accepted here.
+	if cfg.AuthEnabled && len(cfg.OIDCAudiences) == 0 {
+		return nil, fmt.Errorf("OIDC_AUDIENCE is required when OIDC_AUTH is true")
+	}
 
 	// Validate TLS settings
 	if cfg.TLSEnabled {
