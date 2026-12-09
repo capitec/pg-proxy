@@ -72,6 +72,7 @@ func (idp *testIdP) newAuth(t *testing.T, refresh time.Duration) *KeycloakAuth {
 	t.Helper()
 	a, err := NewKeycloakAuth(KeycloakConfig{
 		DiscoveryURL:        idp.srv.URL + "/.well-known/openid-configuration",
+		AllowHTTPDiscovery:  true,
 		Audiences:           []string{testAudience},
 		JWKSRefreshInterval: refresh,
 	})
