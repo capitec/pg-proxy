@@ -67,6 +67,28 @@ Feature: Security hardening
     Then the raw session should receive one error containing "masking could not verify" then ReadyForQuery
     And the raw session should still answer "SELECT 1"
 
+  # A refusal mid-pipeline must reach the client in protocol order: after the
+  # backend's replies to the messages sent before it, as Postgres would send
+  # its own error. Otherwise a pipelining driver pairs the error with the
+  # wrong statement.
+
+  @security @extended-protocol @pipeline @shunt
+  Scenario: In shunt mode a refusal mid-pipeline follows the replies to earlier messages
+    Given the proxy is running in "shunt" mode
+    And I have a raw protocol session through the proxy
+    When I send a pipelined batch that runs "SELECT 42" as statement "g" and then parses "DELETE FROM categories WHERE id = -1"
+    Then the raw session should receive in order: ParseComplete, BindComplete, DataRow(42), CommandComplete, ErrorResponse, ReadyForQuery
+    And the raw session should still answer "SELECT 1"
+
+  @security @extended-protocol @pipeline @masking
+  Scenario: A masking refusal mid-pipeline follows the replies to earlier messages
+    Given the proxy setting "MASKING_UNSAFE_MODE" is "refuse"
+    And the proxy is running in "non-blocking" mode with masking enabled
+    And I have a raw protocol session through the proxy
+    When I send a pipelined batch that runs "SELECT 42" as statement "g" and then parses "SELECT query_to_xml('select email from users', true, false, '')"
+    Then the raw session should receive in order: ParseComplete, BindComplete, DataRow(42), CommandComplete, ErrorResponse, ReadyForQuery
+    And the raw session should still answer "SELECT 1"
+
   # Shunt mode is read-only: a write is refused however it is wrapped.
 
   @security @shunt @write-blocked

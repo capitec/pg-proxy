@@ -42,6 +42,38 @@ func initializeSecuritySteps(ctx *godog.ScenarioContext) {
 	ctx.Step(`^I send an extended-protocol batch for "([^"]*)"$`, iSendAnExtendedBatch)
 	ctx.Step(`^the raw session should receive one error containing "([^"]*)" then ReadyForQuery$`, theRawSessionShouldReceiveOneErrorThenReady)
 	ctx.Step(`^the raw session should still answer "SELECT 1"$`, theRawSessionShouldStillAnswerSelect1)
+	ctx.Step(`^I send a pipelined batch that runs "([^"]*)" as statement "([^"]*)" and then parses "([^"]*)"$`, iSendAPipelinedBatchGoodThenRefused)
+	ctx.Step(`^the raw session should receive in order: (.+)$`, theRawSessionShouldReceiveInOrder)
+}
+
+// iSendAPipelinedBatchGoodThenRefused sends, in one write: Parse/Bind/Execute
+// of an accepted named statement, then Parse/Bind/Execute of a query the
+// proxy refuses, then Sync.
+func iSendAPipelinedBatchGoodThenRefused(good, name, refused string) error {
+	err := testCtx.RawSend(
+		&pgproto3.Parse{Name: name, Query: good},
+		&pgproto3.Bind{PreparedStatement: name},
+		&pgproto3.Execute{},
+		&pgproto3.Parse{Query: refused},
+		&pgproto3.Bind{},
+		&pgproto3.Execute{},
+		&pgproto3.Sync{},
+	)
+	if err != nil {
+		return err
+	}
+	_, err = receiveRaw()
+	return err
+}
+
+// theRawSessionShouldReceiveInOrder checks the last reply against a
+// comma-separated list of message descriptions (see expectSequence).
+func theRawSessionShouldReceiveInOrder(list string) error {
+	var want []string
+	for _, w := range strings.Split(list, ",") {
+		want = append(want, strings.TrimSpace(w))
+	}
+	return expectSequence(lastRawReply, want...)
 }
 
 func theProxySettingIs(key, value string) error {
