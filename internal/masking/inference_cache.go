@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -227,7 +228,10 @@ func ComputeTableMetadataHash(schema, table string, columns map[string]string) s
 
 // MemoryInferenceCache implements InferredMaskingCache using in-memory storage
 // For development/testing only - production should use ValkeyInferenceCache
+// It is safe for concurrent use: it is the default when Valkey is not
+// configured, and every client connection uses it at once.
 type MemoryInferenceCache struct {
+	mu      sync.RWMutex
 	entries map[string]*InferredTableMasking
 }
 
@@ -247,7 +251,9 @@ func (mc *MemoryInferenceCache) tableKey(dbName, schema, table string) string {
 
 func (mc *MemoryInferenceCache) Get(ctx context.Context, dbName, schema, table string, metadataHash string) (*InferredTableMasking, error) {
 	key := mc.tableKey(dbName, schema, table)
+	mc.mu.RLock()
 	cached, ok := mc.entries[key]
+	mc.mu.RUnlock()
 	if !ok {
 		return nil, nil
 	}
@@ -257,7 +263,12 @@ func (mc *MemoryInferenceCache) Get(ctx context.Context, dbName, schema, table s
 		slog.Info("inference cache invalidated due to schema change (memory cache)",
 			"table", schema+"."+table,
 		)
-		delete(mc.entries, key)
+		mc.mu.Lock()
+		// Only delete the entry we inspected; a concurrent Set may have replaced it.
+		if mc.entries[key] == cached {
+			delete(mc.entries, key)
+		}
+		mc.mu.Unlock()
 		return nil, nil
 	}
 
@@ -266,19 +277,27 @@ func (mc *MemoryInferenceCache) Get(ctx context.Context, dbName, schema, table s
 
 func (mc *MemoryInferenceCache) Set(ctx context.Context, dbName, schema, table string, metadataHash string, masking *InferredTableMasking, ttl time.Duration) error {
 	key := mc.tableKey(dbName, schema, table)
-	masking.MetadataHash = metadataHash
-	mc.entries[key] = masking
+	// Store a copy so the caller's value is not mutated or shared.
+	entry := *masking
+	entry.MetadataHash = metadataHash
+	mc.mu.Lock()
+	mc.entries[key] = &entry
+	mc.mu.Unlock()
 	return nil
 }
 
 func (mc *MemoryInferenceCache) Delete(ctx context.Context, dbName, schema, table string) error {
 	key := mc.tableKey(dbName, schema, table)
+	mc.mu.Lock()
 	delete(mc.entries, key)
+	mc.mu.Unlock()
 	return nil
 }
 
 func (mc *MemoryInferenceCache) FlushDatabase(ctx context.Context, dbName string) error {
 	prefix := dbName + ":"
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
 	for key := range mc.entries {
 		if strings.HasPrefix(key, prefix) {
 			delete(mc.entries, key)
