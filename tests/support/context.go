@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
 )
 
@@ -215,10 +216,12 @@ func (tc *TestContext) StartProxy() error {
 		tc.proxyEnv["ANALYSIS_ENABLED"] = "false"
 	}
 
-	// Add custom environment
+	// Add custom environment, then the base test configuration for any key
+	// that neither the scenario nor .env.test sets.
 	for k, v := range tc.proxyEnv {
 		env = append(env, fmt.Sprintf("%s=%s", k, v))
 	}
+	env = appendBaseTestConfig(env, tc.proxyEnv, projectRoot)
 
 	tc.proxyCmd = exec.Command(binaryPath)
 	tc.proxyCmd.Dir = projectRoot // Run from project root so .env.test can be found
@@ -272,6 +275,39 @@ func (tc *TestContext) findProxyBinary() (binaryPath string, projectRoot string,
 	}
 
 	return buildPath, projectRoot, nil
+}
+
+// baseTestConfig is the configuration every proxy started by the harness
+// needs, matching docker-compose.yml. It used to live only in .env.test,
+// which is not committed (a global gitignore excludes .env.*), so CI had no
+// base configuration at all.
+var baseTestConfig = []struct{ key, value string }{
+	{"PG_BACKEND_URL", "postgres://testuser:testpass@localhost:5433/testdb?sslmode=disable"},
+	{"SHUNT_NODE_URL", "postgres://testuser:testpass@localhost:5434/testdb?sslmode=disable"},
+	{"REPORTER_TYPE", "postgres"},
+	{"REPORTER_DB_URL", "postgres://testuser:testpass@localhost:5435/testdb?sslmode=disable"},
+	{"VALKEY_CLUSTER_MODE", "false"},
+}
+
+// appendBaseTestConfig adds baseTestConfig entries to env for keys the
+// scenario (overrides) does not set. A key set in <projectRoot>/.env.test is
+// left to that file: the process environment wins over the file, so a default
+// added here would silently replace a local .env.test value.
+func appendBaseTestConfig(env []string, overrides map[string]string, projectRoot string) []string {
+	fromFile := map[string]string{}
+	if f, err := godotenv.Read(filepath.Join(projectRoot, ".env.test")); err == nil {
+		fromFile = f
+	}
+	for _, d := range baseTestConfig {
+		if _, ok := overrides[d.key]; ok {
+			continue
+		}
+		if _, ok := fromFile[d.key]; ok {
+			continue
+		}
+		env = append(env, d.key+"="+d.value)
+	}
+	return env
 }
 
 func fileExists(path string) bool {
@@ -542,6 +578,7 @@ func (tc *TestContext) RunConfigGenerator() error {
 	for k, v := range tc.proxyEnv {
 		env = append(env, fmt.Sprintf("%s=%s", k, v))
 	}
+	env = appendBaseTestConfig(env, tc.proxyEnv, projectRoot)
 
 	// Run the generator (it exits after generating)
 	cmd := exec.Command(binaryPath)
