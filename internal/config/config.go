@@ -303,6 +303,12 @@ type Config struct {
 	// Only for development. Configured via VALKEY_TLS_SKIP_VERIFY=true.
 	ValkeyTLSSkipVerify bool
 
+	// RedshiftSSLMode is the sslmode used for connections that carry
+	// Redshift IAM credentials. Empty means verify-full unless the URL
+	// already asks for verify-ca or verify-full. Configured via
+	// REDSHIFT_SSLMODE (require, verify-ca or verify-full).
+	RedshiftSSLMode string
+
 	// QueryFilterPatterns contains regex patterns for queries that should skip analysis
 	// Queries matching any pattern will be allowed through without LLM analysis
 	QueryFilterPatterns []string
@@ -435,6 +441,7 @@ func LoadFromEnv() (*Config, error) {
 		AllowMD5Auth:                 env.boolean("ALLOW_MD5_AUTH", false),
 		AllowInsecureBackendPassword: env.boolean("ALLOW_INSECURE_BACKEND_PASSWORD", false),
 		ValkeyTLSSkipVerify:          env.boolean("VALKEY_TLS_SKIP_VERIFY", false),
+		RedshiftSSLMode:              strings.TrimSpace(os.Getenv("REDSHIFT_SSLMODE")),
 		// Query Filter
 		QueryFilterPatterns: splitAndTrim(os.Getenv("QUERY_FILTER_PATTERNS")),
 		// Portkey
@@ -618,6 +625,12 @@ func LoadFromEnv() (*Config, error) {
 		if cfg.RedshiftAssumeRoleExternalID != "" && cfg.RedshiftAssumeRoleARN == "" {
 			return nil, fmt.Errorf("REDSHIFT_ASSUME_ROLE_EXTERNAL_ID requires REDSHIFT_ASSUME_ROLE_ARN to be set")
 		}
+	}
+
+	switch cfg.RedshiftSSLMode {
+	case "", "require", "verify-ca", "verify-full":
+	default:
+		return nil, fmt.Errorf("invalid REDSHIFT_SSLMODE: %q (must be require, verify-ca or verify-full; Redshift IAM credentials are never sent without TLS)", cfg.RedshiftSSLMode)
 	}
 
 	return cfg, nil

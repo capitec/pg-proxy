@@ -82,6 +82,7 @@ Key configuration options:
 | `VALKEY_KEY_PREFIX` | Prefix of every Valkey key. Changing it empties the cache once (see [Valkey cache](#valkey-cache)) | `pgproxy:<backend host>:<port>:` |
 | `VALKEY_HMAC_KEY` / `VALKEY_HMAC_KEY_FILE` | Key (at least 32 bytes) used to sign and verify every cached value | - (values trusted, startup warning) |
 | `VALKEY_MAX_VALUE_BYTES` | Largest Valkey value read; larger values are a cache miss | `67108864` (64 MiB) |
+| `REDSHIFT_SSLMODE` | sslmode for Redshift IAM connections: `require`, `verify-ca` or `verify-full` | `verify-full` |
 | `METADATA_CACHE_TTL` | TTL for schema metadata cache | `1h` |
 | `PORTKEY_BASE_URL` | Portkey LLM gateway URL | - |
 | `PORTKEY_API_KEY` | Portkey API key | - |
