@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/md5"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
@@ -168,7 +169,8 @@ type Proxy struct {
 	storeRawQuery bool
 
 	// Whether to allow MD5 password auth from clients (deprecated, IPT-018)
-	allowMD5Auth bool
+	allowMD5Auth                 bool
+	allowInsecureBackendPassword bool
 
 	// Connection limiting
 	connMu      sync.Mutex
@@ -191,69 +193,71 @@ type ipLimiterEntry struct {
 
 // Config holds the configuration for creating a new Proxy.
 type Config struct {
-	ListenAddr          string
-	BackendAddr         string
-	BackendSSLMode      string // SSL mode for backend connections
-	BackendUser         string // Username for backend authentication (used with JWT auth)
-	BackendPassword     string // Password for backend authentication (used with JWT auth)
-	BackendDatabase     string // Database for proxy's metadata connection (NOT enforced on JWT clients)
-	ShuntAddr           string // Address of shunt node for rejected queries (shunt mode only)
-	ShuntSSLMode        string // SSL mode for shunt node connections
-	ShuntUser           string // Username for shunt node authentication
-	ShuntPassword       string // Password for shunt node authentication
-	ShuntDatabase       string // Database name for shunt node
-	Mode                config.ProxyMode
-	Analyzer            agent.Agent
-	Cache               cache.ApprovalCache
-	Reporter            reporter.Reporter
-	MetricsReporter     reporter.MetricsReporter // Optional metrics reporter for performance tracking
-	Masker              QueryMasker
-	Authenticator       Authenticator // Optional JWT authenticator for client connections
-	AllowedDatabases    []string      // Optional list of databases JWT users can access (empty = allow all)
-	QueryFilter         *QueryFilter  // Optional filter to bypass analysis for certain patterns
-	TLSConfig           *tls.Config   // TLS configuration for client connections (optional)
-	RequireClientTLS    bool          // Require all clients to use TLS
-	BackendTLSConfig    *tls.Config   // TLS configuration for backend connections (optional)
-	ShuntTLSConfig      *tls.Config   // TLS configuration for shunt connections (optional)
-	MaxConnsPerIPPerMin int           // Max new connections per source IP per minute (0 = disabled)
-	MaxMessageSize      uint32        // Max PostgreSQL message size in bytes (0 = use defaultMaxMessageSize)
-	StoreRawQuery       bool          // Store raw SQL in reporter/cache (default: fingerprint only)
-	AllowMD5Auth        bool          // Allow MD5 password authentication (deprecated, default: false)
+	ListenAddr                   string
+	BackendAddr                  string
+	BackendSSLMode               string // SSL mode for backend connections
+	BackendUser                  string // Username for backend authentication (used with JWT auth)
+	BackendPassword              string // Password for backend authentication (used with JWT auth)
+	BackendDatabase              string // Database for proxy's metadata connection (NOT enforced on JWT clients)
+	ShuntAddr                    string // Address of shunt node for rejected queries (shunt mode only)
+	ShuntSSLMode                 string // SSL mode for shunt node connections
+	ShuntUser                    string // Username for shunt node authentication
+	ShuntPassword                string // Password for shunt node authentication
+	ShuntDatabase                string // Database name for shunt node
+	Mode                         config.ProxyMode
+	Analyzer                     agent.Agent
+	Cache                        cache.ApprovalCache
+	Reporter                     reporter.Reporter
+	MetricsReporter              reporter.MetricsReporter // Optional metrics reporter for performance tracking
+	Masker                       QueryMasker
+	Authenticator                Authenticator // Optional JWT authenticator for client connections
+	AllowedDatabases             []string      // Optional list of databases JWT users can access (empty = allow all)
+	QueryFilter                  *QueryFilter  // Optional filter to bypass analysis for certain patterns
+	TLSConfig                    *tls.Config   // TLS configuration for client connections (optional)
+	RequireClientTLS             bool          // Require all clients to use TLS
+	BackendTLSConfig             *tls.Config   // TLS configuration for backend connections (optional)
+	ShuntTLSConfig               *tls.Config   // TLS configuration for shunt connections (optional)
+	MaxConnsPerIPPerMin          int           // Max new connections per source IP per minute (0 = disabled)
+	MaxMessageSize               uint32        // Max PostgreSQL message size in bytes (0 = use defaultMaxMessageSize)
+	StoreRawQuery                bool          // Store raw SQL in reporter/cache (default: fingerprint only)
+	AllowMD5Auth                 bool          // Allow MD5 password authentication (deprecated, default: false)
+	AllowInsecureBackendPassword bool          // Allow sending the backend/shunt password in cleartext without TLS
 }
 
 // New creates a new Proxy with the given configuration.
 func New(cfg Config) *Proxy {
 	return &Proxy{
-		listenAddr:       cfg.ListenAddr,
-		backendAddr:      cfg.BackendAddr,
-		backendSSLMode:   cfg.BackendSSLMode,
-		backendUser:      cfg.BackendUser,
-		backendPassword:  cfg.BackendPassword,
-		backendDatabase:  cfg.BackendDatabase,
-		shuntAddr:        cfg.ShuntAddr,
-		shuntSSLMode:     cfg.ShuntSSLMode,
-		shuntUser:        cfg.ShuntUser,
-		shuntPassword:    cfg.ShuntPassword,
-		shuntDatabase:    cfg.ShuntDatabase,
-		mode:             cfg.Mode,
-		analyzer:         cfg.Analyzer,
-		cache:            cfg.Cache,
-		reporter:         cfg.Reporter,
-		metricsReporter:  cfg.MetricsReporter,
-		masker:           cfg.Masker,
-		authenticator:    cfg.Authenticator,
-		allowedDatabases: cfg.AllowedDatabases,
-		queryFilter:      cfg.QueryFilter,
-		tlsConfig:        cfg.TLSConfig,
-		requireClientTLS: cfg.RequireClientTLS,
-		backendTLSConfig: cfg.BackendTLSConfig,
-		shuntTLSConfig:   cfg.ShuntTLSConfig,
-		maxConns:         maxConcurrentConnections,
-		ipLimiters:       make(map[string]*ipLimiterEntry),
-		maxConnsPerIPpm:  cfg.MaxConnsPerIPPerMin,
-		maxMessageSize:   cfg.MaxMessageSize,
-		storeRawQuery:    cfg.StoreRawQuery,
-		allowMD5Auth:     cfg.AllowMD5Auth,
+		listenAddr:                   cfg.ListenAddr,
+		backendAddr:                  cfg.BackendAddr,
+		backendSSLMode:               cfg.BackendSSLMode,
+		backendUser:                  cfg.BackendUser,
+		backendPassword:              cfg.BackendPassword,
+		backendDatabase:              cfg.BackendDatabase,
+		shuntAddr:                    cfg.ShuntAddr,
+		shuntSSLMode:                 cfg.ShuntSSLMode,
+		shuntUser:                    cfg.ShuntUser,
+		shuntPassword:                cfg.ShuntPassword,
+		shuntDatabase:                cfg.ShuntDatabase,
+		mode:                         cfg.Mode,
+		analyzer:                     cfg.Analyzer,
+		cache:                        cfg.Cache,
+		reporter:                     cfg.Reporter,
+		metricsReporter:              cfg.MetricsReporter,
+		masker:                       cfg.Masker,
+		authenticator:                cfg.Authenticator,
+		allowedDatabases:             cfg.AllowedDatabases,
+		queryFilter:                  cfg.QueryFilter,
+		tlsConfig:                    cfg.TLSConfig,
+		requireClientTLS:             cfg.RequireClientTLS,
+		backendTLSConfig:             cfg.BackendTLSConfig,
+		shuntTLSConfig:               cfg.ShuntTLSConfig,
+		maxConns:                     maxConcurrentConnections,
+		ipLimiters:                   make(map[string]*ipLimiterEntry),
+		maxConnsPerIPpm:              cfg.MaxConnsPerIPPerMin,
+		maxMessageSize:               cfg.MaxMessageSize,
+		storeRawQuery:                cfg.StoreRawQuery,
+		allowMD5Auth:                 cfg.AllowMD5Auth,
+		allowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
 	}
 }
 
@@ -1141,6 +1145,9 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 
 		// Handle auth messages differently - don't forward to client
 		if msgType == 'R' {
+			if len(body) < 4 {
+				return "", fmt.Errorf("malformed authentication message from backend")
+			}
 			authType := binary.BigEndian.Uint32(body[:4])
 			if authType == 0 {
 				// AuthenticationOk from backend - skip, we already sent this to client
@@ -1152,6 +1159,11 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 			switch authType {
 			case 3: // Cleartext password
 				slog.Debug("backend requesting cleartext password")
+				// The service-account password must not cross an unencrypted link:
+				// anyone on the path (or impersonating the backend) could read it.
+				if !p.cleartextPasswordAllowed(serverConn) {
+					return "", fmt.Errorf("backend requested a cleartext password over a non-TLS connection; refusing (enable backend TLS, or set ALLOW_INSECURE_BACKEND_PASSWORD=true)")
+				}
 				if err := p.sendPasswordMessage(serverConn, p.backendPassword); err != nil {
 					return "", fmt.Errorf("failed to send cleartext password to backend: %w", err)
 				}
@@ -1377,9 +1389,8 @@ func (p *Proxy) performSCRAMAuth(serverConn net.Conn, user, password string) err
 
 	// Check if backend sent an error response
 	if header[0] == 'E' {
-		msgLen := binary.BigEndian.Uint32(header[1:5])
-		errBody := make([]byte, msgLen-4)
-		if _, err := io.ReadFull(serverConn, errBody); err != nil {
+		errBody, err := p.readBackendBody(serverConn, header)
+		if err != nil {
 			return fmt.Errorf("backend auth failed (error reading details): %w", err)
 		}
 
@@ -1392,10 +1403,12 @@ func (p *Proxy) performSCRAMAuth(serverConn net.Conn, user, password string) err
 		return fmt.Errorf("expected Authentication message, got %c", header[0])
 	}
 
-	msgLen := binary.BigEndian.Uint32(header[1:5])
-	body := make([]byte, msgLen-4)
-	if _, err := io.ReadFull(serverConn, body); err != nil {
+	body, err := p.readBackendBody(serverConn, header)
+	if err != nil {
 		return fmt.Errorf("failed to read SASL continue body: %w", err)
+	}
+	if len(body) < 4 {
+		return fmt.Errorf("malformed SASL continue message")
 	}
 
 	authType := binary.BigEndian.Uint32(body[:4])
@@ -1448,9 +1461,8 @@ func (p *Proxy) performSCRAMAuth(serverConn net.Conn, user, password string) err
 
 	// Check if backend sent an error response
 	if header[0] == 'E' {
-		msgLen := binary.BigEndian.Uint32(header[1:5])
-		errBody := make([]byte, msgLen-4)
-		if _, err := io.ReadFull(serverConn, errBody); err != nil {
+		errBody, err := p.readBackendBody(serverConn, header)
+		if err != nil {
 			return fmt.Errorf("SCRAM authentication failed (error reading details): %w", err)
 		}
 
@@ -1463,19 +1475,19 @@ func (p *Proxy) performSCRAMAuth(serverConn net.Conn, user, password string) err
 		return fmt.Errorf("expected Authentication message, got %c", header[0])
 	}
 
-	msgLen = binary.BigEndian.Uint32(header[1:5])
-	body = make([]byte, msgLen-4)
-	if _, err := io.ReadFull(serverConn, body); err != nil {
+	body, err = p.readBackendBody(serverConn, header)
+	if err != nil {
 		return fmt.Errorf("failed to read SASL final body: %w", err)
+	}
+	if len(body) < 4 {
+		return fmt.Errorf("malformed SASL final message")
 	}
 
 	authType = binary.BigEndian.Uint32(body[:4])
 	if authType != 12 { // AuthenticationSASLFinal
-		if authType == 0 {
-			// AuthenticationOk - some servers skip SASL final
-			slog.Debug("backend sent AuthenticationOk directly after SASL response")
-			return nil
-		}
+		// AuthenticationOk without SASLFinal skips the server signature, i.e.
+		// mutual authentication: a server that does this has not proved it
+		// knows the password, so it is not accepted.
 		return fmt.Errorf("expected AuthenticationSASLFinal (12), got %d", authType)
 	}
 
@@ -1493,7 +1505,7 @@ func (p *Proxy) performSCRAMAuth(serverConn net.Conn, user, password string) err
 	expectedServerSignature := hmacSHA256(serverKey, []byte(authMessage))
 	expectedServerSignatureB64 := base64.StdEncoding.EncodeToString(expectedServerSignature)
 
-	if serverSignatureB64 != expectedServerSignatureB64 {
+	if !hmac.Equal([]byte(serverSignatureB64), []byte(expectedServerSignatureB64)) {
 		return fmt.Errorf("server signature mismatch")
 	}
 
@@ -1556,6 +1568,9 @@ func parseServerFirstMessage(msg string) (nonce string, salt []byte, iterCount i
 	if nonce == "" || salt == nil || iterCount == 0 {
 		return "", nil, 0, fmt.Errorf("incomplete server-first-message")
 	}
+	if iterCount < 1 || iterCount > maxSCRAMIterations {
+		return "", nil, 0, fmt.Errorf("SCRAM iteration count %d out of range", iterCount)
+	}
 	return nonce, salt, iterCount, nil
 }
 
@@ -1573,8 +1588,40 @@ func parseServerFinalMessage(msg string) (string, error) {
 
 // generateNonce generates a random nonce for SCRAM.
 func generateNonce() string {
-	// Use timestamp + random-ish data for nonce
-	return fmt.Sprintf("%d", time.Now().UnixNano())
+	// RFC 5802 requires an unpredictable nonce. Standard base64 never contains ','.
+	b := make([]byte, 18)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand failed: " + err.Error()) // never happens on supported platforms
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+// maxSCRAMIterations bounds the PBKDF2 work a backend can make the proxy do.
+// Postgres uses 4096 by default (scram_iterations).
+const maxSCRAMIterations = 1 << 20
+
+// readBackendBody reads the body of a backend message whose 5-byte header has
+// already been read, rejecting lengths a well-behaved server never sends.
+func (p *Proxy) readBackendBody(conn net.Conn, header []byte) ([]byte, error) {
+	msgLen := binary.BigEndian.Uint32(header[1:5])
+	if msgLen < 4 || msgLen > p.msgSizeLimit() {
+		return nil, fmt.Errorf("invalid backend message size: %d", msgLen)
+	}
+	body := make([]byte, msgLen-4)
+	if _, err := io.ReadFull(conn, body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+// cleartextPasswordAllowed reports whether a stored password may be sent in
+// cleartext on conn: only over TLS, unless explicitly allowed.
+func (p *Proxy) cleartextPasswordAllowed(conn net.Conn) bool {
+	if p.allowInsecureBackendPassword {
+		return true
+	}
+	_, isTLS := conn.(*tls.Conn)
+	return isTLS
 }
 
 // saslPrepUsername performs minimal SASLprep on username.
@@ -2404,6 +2451,9 @@ func (p *Proxy) proxyStartupPhaseForShunt(clientConn, shuntConn net.Conn) error 
 				case 0: // AuthenticationOk
 					continue
 				case 3: // AuthenticationCleartextPassword
+					if !p.cleartextPasswordAllowed(shuntConn) {
+						return fmt.Errorf("shunt node requested a cleartext password over a non-TLS connection; refusing (enable shunt TLS, or set ALLOW_INSECURE_BACKEND_PASSWORD=true)")
+					}
 					if err := p.sendPasswordMessage(shuntConn, p.shuntPassword); err != nil {
 						return err
 					}

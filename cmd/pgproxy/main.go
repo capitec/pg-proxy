@@ -162,6 +162,7 @@ func main() {
 		MaxMessageSize:      uint32(cfg.MaxMessageSizeMB) * 1024 * 1024,
 		StoreRawQuery:       cfg.StoreRawQuery,
 		AllowMD5Auth:        cfg.AllowMD5Auth,
+		AllowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
 	}
 	if masker != nil {
 		proxyCfg.Masker = masker
