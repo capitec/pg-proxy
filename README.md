@@ -91,7 +91,7 @@ Key configuration options:
 | `STORE_RAW_QUERY` | Store raw SQL text in the reporter (default: fingerprint only) | `false` |
 | `VALKEY_TLS_SKIP_VERIFY` | Disable Valkey TLS certificate verification (dev only) | `false` |
 | `OIDC_ALLOWED_DATABASES` | Comma-separated list of databases JWT users may access (empty = allow all — not recommended) | - |
-| `OIDC_CLIENT_ID` | This proxy's OIDC client ID. Client roles are read from `resource_access[OIDC_CLIENT_ID].roles`; a token's `azp`, when present, must match | - |
+| `OIDC_CLIENT_ID` | This proxy's OIDC client ID. Client roles are read from `resource_access[OIDC_CLIENT_ID].roles`; a token's `azp`, when present, must match. When unset, client roles are read under the first `OIDC_AUDIENCE` and `azp` is not checked | first `OIDC_AUDIENCE` |
 | `OIDC_ALLOW_HTTP_DISCOVERY` | Accept an `http://` discovery URL (development only) | `false` |
 | `ALLOW_JWT_WITHOUT_TLS` | Accept a JWT over a client connection that is not TLS (only when TLS is terminated in front of the proxy) | `false` |
 | `OIDC_ROLE_CLAIM` | Token claim that selects a per-user Postgres role (string or array). Empty = all JWT users share the service role | - |
@@ -241,7 +241,7 @@ This works with both PostgreSQL and Redshift backends, enabling DBAs to see whic
 ### Security Rules in JWT Mode
 
 - **TLS is required.** The token is a bearer credential, so the proxy refuses a JWT login on a connection that is not TLS, before asking for the token. `OIDC_AUTH=true` needs `TLS_ENABLED=true`, or `ALLOW_JWT_WITHOUT_TLS=true` when TLS is terminated in front of the proxy (a warning is logged at startup).
-- **Tokens:** a `typ` claim, when present, must be `Bearer`. When `OIDC_CLIENT_ID` is set, an `azp` claim must equal it. Roles come only from `realm_access.roles` and `resource_access[OIDC_CLIENT_ID].roles`; a top-level `roles` claim and other clients' roles are ignored. The discovery URL must be `https` (`OIDC_ALLOW_HTTP_DISCOVERY=true` for development), and IdP redirects may not change host or drop to `http`.
+- **Tokens:** a `typ` claim, when present, must be `Bearer`. When `OIDC_CLIENT_ID` is set, an `azp` claim must equal it. Roles come from `realm_access.roles`, the top-level `roles` claim (EntraID app roles, issued only for the token's audience) and `resource_access[OIDC_CLIENT_ID].roles` (the first `OIDC_AUDIENCE` when `OIDC_CLIENT_ID` is unset); other clients' `resource_access` roles are ignored. The discovery URL must be `https` (`OIDC_ALLOW_HTTP_DISCOVERY=true` for development), and IdP redirects may not change host or drop to `http`.
 - **Session lifetime:** a session is closed with `FATAL 57P01` when its token's `exp` passes, or after `MAX_SESSION_LIFETIME` if that is sooner.
 - **Audit identity:** clients may not change `application_name` (`SET`, `RESET`, `set_config`). With masking on, they may not change `search_path` either, and a `search_path` startup parameter is dropped: masking resolves unqualified table names against the default path. `DO` blocks are refused because their bodies cannot be checked.
 - **Shared service role (default):** every JWT user runs as the `PG_BACKEND_URL` role, so queries that read `pg_stat_activity`, `pg_stat_statements`, `pg_stat_get_activity()` or `pg_stat_get_backend_*()`, or call `pg_terminate_backend`, `pg_cancel_backend` or `pg_signal_backend`, are refused. These rules are lifted when per-user roles are configured.

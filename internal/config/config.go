@@ -243,7 +243,8 @@ type Config struct {
 
 	// OIDCClientID is this proxy's OIDC client ID (OIDC_CLIENT_ID). Client
 	// roles are read from resource_access[OIDCClientID].roles and the token's
-	// azp claim, when present, must equal it.
+	// azp claim, when present, must equal it. When empty, client roles are
+	// read under the first audience and azp is not checked.
 	OIDCClientID string
 
 	// OIDCAllowHTTPDiscovery permits a plain-http OIDC_DISCOVERY_URL

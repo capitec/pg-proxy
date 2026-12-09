@@ -72,9 +72,10 @@ type KeycloakConfig struct {
 	// AllowedRoles is a list of roles that are allowed to authenticate (empty = all roles allowed)
 	AllowedRoles []string
 
-	// ClientID is this proxy's OIDC client ID. When set, client roles are
-	// read from resource_access[ClientID].roles, and a token's azp claim (if
-	// present) must equal it. When empty, only realm_access.roles counts.
+	// ClientID is this proxy's OIDC client ID (OIDC_CLIENT_ID). Client roles
+	// are read from resource_access[ClientID].roles, and a token's azp claim
+	// (if present) must equal it. When empty, client roles are read under
+	// the first audience instead and azp is not checked.
 	ClientID string
 
 	// AllowHTTPDiscovery permits a plain-http discovery URL. Development only:
@@ -167,6 +168,10 @@ type KeycloakAuth struct {
 	// bgRefreshRunning ensures at most one background refresh at a time.
 	bgRefreshRunning atomic.Bool
 
+	// roleClientID is the resource_access key client roles are read from:
+	// ClientID, or the first audience when ClientID is not set.
+	roleClientID string
+
 	// Session cache - keyed by token hash
 	sessionCache   map[string]*cachedSession
 	sessionCacheMu sync.RWMutex
@@ -231,6 +236,12 @@ func NewKeycloakAuth(cfg KeycloakConfig) (*KeycloakAuth, error) {
 		config:       cfg,
 		httpClient:   httpClient,
 		sessionCache: make(map[string]*cachedSession),
+		roleClientID: cfg.ClientID,
+	}
+	if auth.roleClientID == "" && len(cfg.Audiences) > 0 {
+		auth.roleClientID = cfg.Audiences[0]
+		slog.Info("OIDC_CLIENT_ID not set: reading client roles from resource_access of the first audience",
+			"client", auth.roleClientID, "audiences", cfg.Audiences)
 	}
 
 	return auth, nil
@@ -722,9 +733,10 @@ func (k *KeycloakAuth) validateTypeAndParty(claims jwt.MapClaims) error {
 	return nil
 }
 
-// extractRoles reads roles from realm_access.roles and, when a client ID is
-// configured, resource_access[ClientID].roles. Roles granted for other
-// clients and any top-level roles claim are ignored: they are not grants for
+// extractRoles reads roles from realm_access.roles, the top-level roles claim
+// (EntraID app roles, issued only for the token's audience, which is
+// required) and resource_access[roleClientID].roles. Roles granted under
+// resource_access for other clients are ignored: they are not grants for
 // this proxy.
 func (k *KeycloakAuth) extractRoles(claims jwt.MapClaims) []string {
 	var roles []string
@@ -740,12 +752,21 @@ func (k *KeycloakAuth) extractRoles(claims jwt.MapClaims) []string {
 		}
 	}
 
+	// Top-level roles claim (EntraID app roles)
+	if topRoles, ok := claims["roles"].([]interface{}); ok {
+		for _, r := range topRoles {
+			if s, ok := r.(string); ok {
+				roles = append(roles, s)
+			}
+		}
+	}
+
 	// resource_access.<this client>.roles only
-	if k.config.ClientID == "" {
+	if k.roleClientID == "" {
 		return roles
 	}
 	if resourceAccess, ok := claims["resource_access"].(map[string]interface{}); ok {
-		if clientData, ok := resourceAccess[k.config.ClientID].(map[string]interface{}); ok {
+		if clientData, ok := resourceAccess[k.roleClientID].(map[string]interface{}); ok {
 			if clientRoles, ok := clientData["roles"].([]interface{}); ok {
 				for _, r := range clientRoles {
 					if s, ok := r.(string); ok {
