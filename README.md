@@ -91,6 +91,15 @@ Key configuration options:
 | `STORE_RAW_QUERY` | Store raw SQL text in the reporter (default: fingerprint only) | `false` |
 | `VALKEY_TLS_SKIP_VERIFY` | Disable Valkey TLS certificate verification (dev only) | `false` |
 | `OIDC_ALLOWED_DATABASES` | Comma-separated list of databases JWT users may access (empty = allow all — not recommended) | - |
+| `OIDC_CLIENT_ID` | This proxy's OIDC client ID. Client roles are read from `resource_access[OIDC_CLIENT_ID].roles`; a token's `azp`, when present, must match | - |
+| `OIDC_ALLOW_HTTP_DISCOVERY` | Accept an `http://` discovery URL (development only) | `false` |
+| `ALLOW_JWT_WITHOUT_TLS` | Accept a JWT over a client connection that is not TLS (only when TLS is terminated in front of the proxy) | `false` |
+| `OIDC_ROLE_CLAIM` | Token claim that selects a per-user Postgres role (string or array). Empty = all JWT users share the service role | - |
+| `OIDC_ROLE_MAP` | Optional `claimvalue=pgrole,...` mapping; unmapped values are used as the role name | - |
+| `OIDC_ALLOWED_PG_ROLES` | Roles the proxy may `SET ROLE` to. Required with `OIDC_ROLE_CLAIM` | - |
+| `MAX_SESSION_LIFETIME` | Close a JWT session after this long (e.g. `8h`), or at token expiry if sooner. `0` = at token expiry | `0` |
+| `MASKING_UNSAFE_MODE` | `allow`: forward a query masking cannot prove safe and log `masking_unverified`. `refuse`: reject it | `allow` |
+| `ANALYSIS_FAILURE_MODE` | `open`: allow a query when LLM analysis fails or times out. `closed`: refuse it | `open` |
 
 ### 3. Build and run
 
@@ -201,7 +210,7 @@ PGPASSWORD="eyJhbGciOiJSUzI1NiIs..." psql -h localhost -p 5432 -U anyuser -d any
 psql "postgres://anyuser:eyJhbGciOiJSUzI1NiIs...@localhost:5432/anydb"
 ```
 
-**Important**: The username and database in the client connection are **ignored** when JWT auth is enabled. The proxy replaces them with the service account credentials from `PG_BACKEND_URL` (e.g., `postgres://pgproxy_service:secret@backend:5433/production`). The actual user identity comes from the JWT token's `email` or `upn` claim.
+**Important**: The username and database in the client connection are **ignored** when JWT auth is enabled. The proxy replaces them with the service account credentials from `PG_BACKEND_URL` (e.g., `postgres://pgproxy_service:secret@backend:5433/production`). The actual user identity comes from the JWT token's verified `email`, then `upn`, `preferred_username` and `sub`. A token with none of these is refused.
 
 ### Audit Trail (application_name)
 
@@ -228,6 +237,38 @@ WHERE application_name LIKE 'jwt:%';
 ```
 
 This works with both PostgreSQL and Redshift backends, enabling DBAs to see which JWT user is executing each query in real-time.
+
+### Security Rules in JWT Mode
+
+- **TLS is required.** The token is a bearer credential, so the proxy refuses a JWT login on a connection that is not TLS, before asking for the token. `OIDC_AUTH=true` needs `TLS_ENABLED=true`, or `ALLOW_JWT_WITHOUT_TLS=true` when TLS is terminated in front of the proxy (a warning is logged at startup).
+- **Tokens:** a `typ` claim, when present, must be `Bearer`. When `OIDC_CLIENT_ID` is set, an `azp` claim must equal it. Roles come only from `realm_access.roles` and `resource_access[OIDC_CLIENT_ID].roles`; a top-level `roles` claim and other clients' roles are ignored. The discovery URL must be `https` (`OIDC_ALLOW_HTTP_DISCOVERY=true` for development), and IdP redirects may not change host or drop to `http`.
+- **Session lifetime:** a session is closed with `FATAL 57P01` when its token's `exp` passes, or after `MAX_SESSION_LIFETIME` if that is sooner.
+- **Audit identity:** clients may not change `application_name` (`SET`, `RESET`, `set_config`). With masking on, they may not change `search_path` either, and a `search_path` startup parameter is dropped: masking resolves unqualified table names against the default path. `DO` blocks are refused because their bodies cannot be checked.
+- **Shared service role (default):** every JWT user runs as the `PG_BACKEND_URL` role, so queries that read `pg_stat_activity`, `pg_stat_statements`, `pg_stat_get_activity()` or `pg_stat_get_backend_*()`, or call `pg_terminate_backend`, `pg_cancel_backend` or `pg_signal_backend`, are refused. These rules are lifted when per-user roles are configured.
+- **FunctionCall** protocol messages are refused in JWT mode and whenever masking is on, because they skip analysis and masking.
+
+### Per-User Roles (opt-in)
+
+With `OIDC_ROLE_CLAIM` set, each session runs as a Postgres role chosen from the token:
+
+```bash
+OIDC_ROLE_CLAIM=groups                       # claim holding a string or an array of strings
+OIDC_ROLE_MAP=analysts=pg_analyst,ops=pg_ops # optional; unmapped values are used as role names
+OIDC_ALLOWED_PG_ROLES=pg_analyst,pg_ops      # required allowlist
+```
+
+The first claim value that maps to an allowed role is used. If none does, the login is refused. After logging in to the backend, and before the client gets its first `ReadyForQuery`, the proxy runs `SET ROLE "<role>"`. In shunt mode it does the same on the shunt connection. Clients may then not run `SET ROLE`, `RESET ROLE`, `SET SESSION AUTHORIZATION`, `set_config('role', ...)` or `DISCARD ALL`.
+
+Grants: the service role in `PG_BACKEND_URL`, and the `SHUNT_NODE_URL` role in shunt mode, must be a member of every mapped role. `NOINHERIT` is recommended, so the service role has no privileges of its own beyond what each session's `SET ROLE` grants:
+
+```sql
+CREATE ROLE pgproxy_service LOGIN NOINHERIT PASSWORD '...';
+CREATE ROLE pg_analyst NOLOGIN;
+GRANT pg_analyst TO pgproxy_service;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO pg_analyst;
+```
+
+On a read replica, run these on the primary.
 
 ### Supported Authentication Methods
 
