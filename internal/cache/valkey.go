@@ -442,7 +442,13 @@ func (vc *ValkeyApprovalCache) Get(ctx context.Context, fingerprint string) (*Ap
 	readPipe := vc.client.Pipeline()
 	getCmd := vc.store.GetCmd(ctx, readPipe, key)
 	ttlCmd := readPipe.PTTL(ctx, key)
-	_, _ = readPipe.Exec(ctx) // per-command errors are checked below
+	// When no connection can be obtained, go-redis returns the error from
+	// Exec only and leaves the queued commands without one, so the empty
+	// GETRANGE result would read as a miss. Errors of commands that did
+	// run are checked below.
+	if _, err := readPipe.Exec(ctx); err != nil && getCmd.Err() == nil && ttlCmd.Err() == nil && !errors.Is(err, redis.Nil) {
+		return nil, fmt.Errorf("valkey get failed: %w", err)
+	}
 
 	data, found, err := vc.store.Result(key, getCmd)
 	if err != nil {
