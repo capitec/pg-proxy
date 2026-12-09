@@ -1897,7 +1897,8 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			}
 
 			if blocked {
-				slog.Warn("blocking query", "fingerprint", fingerprintQuery(query), "reason", reason, "details", details, "hint", hint)
+				logDetails, logHint := reporter.StorableLLMText(details, hint, p.storeRawQuery)
+				slog.Warn("blocking query", "fingerprint", fingerprintQuery(query), "reason", reason, "details", logDetails, "hint", logHint)
 				slog.Debug("blocked query text", "query", query)
 
 				// Report blocked query metrics
@@ -1913,6 +1914,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 							QueryText:      p.storableQuery(q, fingerprintQuery(q)),
 							Database:       database,
 							ClientIP:       clientIP,
+							Username:       username,
 							LLMLatencyMs:   llm,
 							TotalLatencyMs: totalMs,
 							QueryStatus:    reporter.QueryStatusBlocked,
@@ -2599,7 +2601,7 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 			Fingerprint: fingerprint,
 			Status:      status,
 			Reason:      decision.Reason,
-			Details:     decision.Details,
+			Details:     p.storableDetails(decision.Details),
 			DecidedAt:   time.Now(),
 			Shunted:     shuntedFlag,
 		}
@@ -2716,7 +2718,7 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 			Fingerprint: fingerprint,
 			Status:      status,
 			Reason:      decision.Reason,
-			Details:     decision.Details,
+			Details:     p.storableDetails(decision.Details),
 			DecidedAt:   time.Now(),
 		}
 		if err := p.cache.Set(ctx, cacheKey, approval, approvalCacheTTL); err != nil {
@@ -2737,7 +2739,8 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 			slog.Debug("agent details", "details", decision.Details)
 		}
 		if decision.SuggestedFix != "" {
-			slog.Info("suggested fix", "fix", decision.SuggestedFix)
+			_, fix := reporter.StorableLLMText("", decision.SuggestedFix, p.storeRawQuery)
+			slog.Info("suggested fix", "fix", fix)
 		}
 	}
 
@@ -2800,6 +2803,13 @@ func (p *Proxy) storableQuery(query, fingerprint string) string {
 	return fingerprint
 }
 
+// storableDetails is the LLM's details as they may be cached: with
+// constants removed unless STORE_RAW_QUERY is enabled.
+func (p *Proxy) storableDetails(details string) string {
+	d, _ := reporter.StorableLLMText(details, "", p.storeRawQuery)
+	return d
+}
+
 // reportIssue logs a query analysis result to the configured reporter.
 // Reports both approved and rejected queries for audit purposes.
 // Note: Performance metrics (latency) are tracked separately in query_metrics table.
@@ -2830,6 +2840,8 @@ func (p *Proxy) reportIssue(ctx context.Context, query, fingerprint, reason, det
 	if p.storeRawQuery {
 		storedQuery = query
 	}
+	// The LLM's details and suggested fix echo the query's literals too.
+	details, suggestedFix = reporter.StorableLLMText(details, suggestedFix, p.storeRawQuery)
 
 	issue := &reporter.QueryIssue{
 		Timestamp:    time.Now(),
