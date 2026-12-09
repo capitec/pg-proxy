@@ -1933,42 +1933,12 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			}
 
 			// Apply masking if enabled and this is a query message
-			msgToForward := msg
-			if query != "" && p.masker != nil && p.masker.IsEnabled() {
-				slog.Debug("attempting to mask query", "query", query)
-				ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
-				rewrittenQuery, err := p.masker.RewriteQuery(ctx, query)
-				cancel()
-				if err != nil {
-					// Masking is a privacy control — fail closed so a parser edge-case
-					// cannot be exploited to bypass masking (IPT-019).
-					slog.Error("masking failed, blocking query to protect sensitive data", "error", err)
-					// Go through the single writer: a direct clientConn write raced it,
-					// and the old 5s write deadline was never cleared, so it killed the
-					// session on its next write. ReadyForQuery lets the client continue.
-					errResp := createErrorResponse("query blocked: masking failed", "Masking encountered a parse error on this query.", "Check query syntax or contact your DBA")
-					if !refuse(msg, errResp) {
-						return
-					}
-					continue
-				} else if rewrittenQuery != query {
-					slog.Debug("query masked", "original", query, "rewritten", rewrittenQuery)
-					// Create new message with rewritten query
-					switch m := msg.(type) {
-					case *pgproto3.Query:
-						msgToForward = &pgproto3.Query{String: rewrittenQuery}
-					case *pgproto3.Parse:
-						msgToForward = &pgproto3.Parse{
-							Name:          m.Name,
-							Query:         rewrittenQuery,
-							ParameterOIDs: m.ParameterOIDs,
-						}
-					}
-				} else {
-					slog.Debug("query returned unchanged from masker", "query", query)
+			msgToForward, maskErr := p.maskMessage(msg, query)
+			if maskErr != nil {
+				if !refuse(msg, maskingFailedResponse()) {
+					return
 				}
-			} else {
-				slog.Debug("masking skipped", "query_empty", query == "", "masker_nil", p.masker == nil, "masker_enabled", p.masker != nil && p.masker.IsEnabled())
+				continue
 			}
 
 			// Track query execution for metrics (only for actual queries, not other messages)
@@ -2065,6 +2035,38 @@ func sendToClient(clientWrites chan<- []byte, done <-chan struct{}, data []byte)
 // Approved queries go to the fast (primary) node, rejected queries go to the shunt node.
 // Write queries and transactions are blocked entirely.
 // database is the client's connected database for proper metadata lookup.
+// maskMessage applies masking to a Query or Parse message. It returns the
+// message to forward (the original when masking is off or changes nothing).
+// An error means masking failed and the query must not be forwarded:
+// masking is a privacy control, so a parser edge case must not bypass it.
+func (p *Proxy) maskMessage(msg pgproto3.FrontendMessage, query string) (pgproto3.FrontendMessage, error) {
+	if query == "" || p.masker == nil || !p.masker.IsEnabled() {
+		return msg, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
+	rewrittenQuery, err := p.masker.RewriteQuery(ctx, query)
+	cancel()
+	if err != nil {
+		slog.Error("masking failed, blocking query to protect sensitive data", "fingerprint", fingerprintQuery(query), "error", err)
+		return nil, err
+	}
+	if rewrittenQuery == query {
+		return msg, nil
+	}
+	slog.Debug("query masked", "original", query, "rewritten", rewrittenQuery)
+	switch m := msg.(type) {
+	case *pgproto3.Query:
+		return &pgproto3.Query{String: rewrittenQuery}, nil
+	case *pgproto3.Parse:
+		return &pgproto3.Parse{Name: m.Name, Query: rewrittenQuery, ParameterOIDs: m.ParameterOIDs}, nil
+	}
+	return msg, nil
+}
+
+func maskingFailedResponse() []byte {
+	return createErrorResponse("query blocked: masking failed", "Masking encountered a parse error on this query.", "Check query syntax or contact your DBA")
+}
+
 func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database string) string {
 	client := pgproto3.NewBackend(clientConn, clientConn)
 	client.SetMaxBodyLen(int(p.msgSizeLimit()))
@@ -2319,6 +2321,16 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 
 				// Analyze the query to determine routing
 				approved, shunted, reason := p.analyzeQueryShunt(database, query, clientIP, username)
+
+				// Masking applies whichever node the query goes to.
+				masked, maskErr := p.maskMessage(msg, query)
+				if maskErr != nil {
+					if !refuse(msg, maskingFailedResponse()) {
+						return
+					}
+					continue
+				}
+				msg = masked
 
 				if shunted {
 					// Route to shunt node
