@@ -139,30 +139,30 @@ func main() {
 	backendTLSConfig, shuntTLSConfig := initBackendTLS(cfg, backendSSLMode, shuntSSLMode)
 
 	proxyCfg := proxy.Config{
-		ListenAddr:          cfg.ListenAddr,
-		BackendAddr:         parseBackendAddr(cfg.BackendURL),
-		BackendSSLMode:      backendSSLMode,
-		BackendUser:         backendUser,
-		BackendPassword:     backendPassword,
-		BackendDatabase:     backendDatabase,
-		ShuntAddr:           parseBackendAddr(cfg.ShuntNodeURL),
-		ShuntSSLMode:        shuntSSLMode,
-		ShuntUser:           shuntUser,
-		ShuntPassword:       shuntPassword,
-		ShuntDatabase:       shuntDatabase,
-		Mode:                cfg.Mode,
-		Analyzer:            analyzer,
-		Cache:               approvalCache,
-		Reporter:            rep,
-		MetricsReporter:     metricsRep,
-		TLSConfig:           tlsConfig,
-		BackendTLSConfig:    backendTLSConfig,
-		ShuntTLSConfig:      shuntTLSConfig,
-		RequireClientTLS:    cfg.RequireClientTLS,
-		MaxConnsPerIPPerMin: cfg.MaxConnsPerIPPerMin,
-		MaxMessageSize:      uint32(cfg.MaxMessageSizeMB) * 1024 * 1024,
-		StoreRawQuery:       cfg.StoreRawQuery,
-		AllowMD5Auth:        cfg.AllowMD5Auth,
+		ListenAddr:                   cfg.ListenAddr,
+		BackendAddr:                  parseBackendAddr(cfg.BackendURL),
+		BackendSSLMode:               backendSSLMode,
+		BackendUser:                  backendUser,
+		BackendPassword:              backendPassword,
+		BackendDatabase:              backendDatabase,
+		ShuntAddr:                    parseBackendAddr(cfg.ShuntNodeURL),
+		ShuntSSLMode:                 shuntSSLMode,
+		ShuntUser:                    shuntUser,
+		ShuntPassword:                shuntPassword,
+		ShuntDatabase:                shuntDatabase,
+		Mode:                         cfg.Mode,
+		Analyzer:                     analyzer,
+		Cache:                        approvalCache,
+		Reporter:                     rep,
+		MetricsReporter:              metricsRep,
+		TLSConfig:                    tlsConfig,
+		BackendTLSConfig:             backendTLSConfig,
+		ShuntTLSConfig:               shuntTLSConfig,
+		RequireClientTLS:             cfg.RequireClientTLS,
+		MaxConnsPerIPPerMin:          cfg.MaxConnsPerIPPerMin,
+		MaxMessageSize:               uint32(cfg.MaxMessageSizeMB) * 1024 * 1024,
+		StoreRawQuery:                cfg.StoreRawQuery,
+		AllowMD5Auth:                 cfg.AllowMD5Auth,
 		AllowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
 	}
 	if masker != nil {
@@ -335,6 +335,9 @@ func initReporter(ctx context.Context, cfg *config.Config) reporter.Reporter {
 			os.Exit(1)
 		}
 		slog.Info("PostgreSQL reporter initialized", "table", cfg.ReporterTableName)
+		reporter.WarnSharedReporterDB(cfg.ReporterDBURL, cfg.BackendURL, cfg.ReporterDBURLSet)
+		reporter.StartRetention(ctx, reporterDB, []string{cfg.ReporterTableName, "query_metrics"},
+			cfg.ReporterRetentionDays, reporter.RetentionInterval)
 		return rep
 
 	case "log":

@@ -328,6 +328,10 @@ type Config struct {
 	// query_metrics) older than this many days, checked periodically.
 	// 0 (default) keeps everything. Configured via REPORTER_RETENTION_DAYS.
 	ReporterRetentionDays int
+
+	// ReporterDBURLSet records whether REPORTER_DB_URL was set; when it was
+	// not, ReporterDBURL holds the backend URL.
+	ReporterDBURLSet bool
 }
 
 // LoadFromEnv loads configuration from environment variables
@@ -490,6 +494,7 @@ func LoadFromEnv() (*Config, error) {
 	}
 
 	// If reporter DB URL not set, use backend URL
+	cfg.ReporterDBURLSet = cfg.ReporterDBURL != ""
 	if cfg.ReporterDBURL == "" {
 		cfg.ReporterDBURL = cfg.BackendURL
 	}
