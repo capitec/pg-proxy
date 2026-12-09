@@ -292,10 +292,10 @@ func TestLoadFromEnv_RequireClientTLS(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name:        "RequireClientTLS without TLS enabled is invalid",
-			tlsEnabled:  "false",
-			requireTLS:  "true",
-			expectError: true,
+			name:          "RequireClientTLS without TLS enabled is invalid",
+			tlsEnabled:    "false",
+			requireTLS:    "true",
+			expectError:   true,
 			errorContains: "REQUIRE_CLIENT_TLS requires TLS_ENABLED",
 		},
 		{
