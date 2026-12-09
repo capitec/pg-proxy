@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	pg_query "github.com/pganalyze/pg_query_go/v6"
+
 	"pgproxy/internal/agent"
 	"pgproxy/internal/config"
 )
@@ -19,9 +21,11 @@ type MaskingAgent struct {
 	llm            agent.Converser
 	db             *sql.DB
 	metadata       *MaskingMetadata
-	rewriter       *Rewriter
 	inferenceCache InferredMaskingCache // Cache for LLM-inferred masking decisions
 	dbName         string               // Database name for cache keys
+
+	// columnLookup returns a table's column names; nil means getTableColumns.
+	columnLookup func(ctx context.Context, schema, table string) ([]string, error)
 }
 
 // NewMaskingAgent creates a new masking agent
@@ -35,7 +39,6 @@ func NewMaskingAgent(ctx context.Context, db *sql.DB, metadata *MaskingMetadata,
 		llm:            llm,
 		db:             db,
 		metadata:       metadata,
-		rewriter:       NewRewriter(metadata),
 		inferenceCache: inferenceCache,
 		dbName:         dbName,
 	}, nil
@@ -106,73 +109,55 @@ type LLMUnmaskedColumn struct {
 	Reason string `json:"reason"`
 }
 
-// RewriteQuery rewrites a query applying masking
-func (a *MaskingAgent) RewriteQuery(ctx context.Context, query string) (string, error) {
-	slog.Debug("masking query", "query", query)
+// agentOutcome is the result of completing masking for unknown tables.
+type agentOutcome struct {
+	Query    string // query to forward
+	Verified bool   // true when every table was masked from a known classification
+	Reason   string // reason code when not verified
+}
 
-	// First, try deterministic rewriting
-	result := a.rewriter.Rewrite(query)
-
-	// If fully masked (all tables known, no errors), we're done
-	if result.FullyMasked && result.Error == nil {
-		if result.WasRewritten {
-			slog.Debug("deterministic masking complete", "masked_columns", len(result.MaskedColumns))
-		}
-		return result.RewrittenQuery, nil
+// CompleteMasking masks a query that reads tables missing from the masking
+// config. result is the deterministic rewrite of query (known tables already
+// masked). The classification of each unknown table comes from the inference
+// cache or, failing that, from the LLM, and is then applied deterministically
+// by the AST rewriter, exactly as for configured tables.
+//
+// It never returns an error: an LLM failure yields an unverified outcome that
+// forwards the deterministic result, so a read never fails because of the AI.
+func (a *MaskingAgent) CompleteMasking(ctx context.Context, query string, result *RewriteResult) agentOutcome {
+	fallback := func(reason string) agentOutcome {
+		return agentOutcome{Query: result.RewrittenQuery, Reason: reason}
+	}
+	if len(result.UnknownTables) == 0 {
+		return fallback("no_unknown_tables")
 	}
 
-	// Check behavior setting for unknown tables
-	if len(result.UnknownTables) > 0 {
-		switch a.metadata.UnknownTableBehavior {
-		case "block":
-			return "", fmt.Errorf("query references unknown tables: %v", formatUnknownTables(result.UnknownTables))
-		case "passthrough":
-			slog.Warn("unknown tables in query, passing through unmasked",
-				"tables", formatUnknownTables(result.UnknownTables))
-			return result.RewrittenQuery, nil
-		case "llm_inference":
-			// Continue to LLM
-		default:
-			// Default to LLM
-		}
-	}
-
-	// Need LLM to complete masking - check inference cache first
-	slog.Info("checking inference cache for unknown tables",
+	slog.Debug("completing masking for unknown tables",
 		"unknown_tables", len(result.UnknownTables),
 		"has_cache", a.inferenceCache != nil,
-		"db_name", a.dbName,
 	)
 
 	// Get column info for unknown tables
-	unknownTablesWithColumns, err := a.enrichUnknownTables(ctx, result.UnknownTables)
-	if err != nil {
-		slog.Warn("failed to get columns for unknown tables", "error", err)
-	}
+	unknownTablesWithColumns, enrichOK := a.enrichUnknownTables(ctx, result.UnknownTables)
 
-	// Try to apply cached inference decisions
-	if a.inferenceCache != nil && a.dbName != "" {
-		slog.Debug("attempting cache lookup", "tables_count", len(unknownTablesWithColumns))
-		cachedResult, allCached := a.applyCachedInference(ctx, result, unknownTablesWithColumns)
+	// Try cached inference decisions first
+	if a.inferenceCache != nil && a.dbName != "" && enrichOK {
+		cached, allCached := a.lookupCachedInference(ctx, unknownTablesWithColumns)
 		if allCached {
-			slog.Info("all unknown tables resolved from inference cache",
-				"tables", len(unknownTablesWithColumns),
-			)
-			return cachedResult, nil
+			if out, ok := a.applyInference(query, unknownTablesWithColumns, cached); ok {
+				slog.Debug("all unknown tables resolved from inference cache",
+					"tables", len(unknownTablesWithColumns),
+				)
+				return out
+			}
 		}
-		slog.Info("cache miss or partial hit, proceeding to LLM")
-	} else {
-		slog.Warn("inference cache not available",
-			"cache_nil", a.inferenceCache == nil,
-			"db_name_empty", a.dbName == "",
-		)
 	}
 
-	// Cache miss or partial hit - need LLM
-	slog.Debug("using LLM for masking completion",
-		"unknown_tables", len(unknownTablesWithColumns),
-		"error", result.Error,
-	)
+	if !enrichOK {
+		// Without the column list neither the cache key nor a complete
+		// classification can be built.
+		return fallback("unknown_table_columns_unavailable")
+	}
 
 	// Build LLM context
 	llmContext := a.metadata.FormatPartialMaskingContext(
@@ -182,35 +167,150 @@ func (a *MaskingAgent) RewriteQuery(ctx context.Context, query string) (string, 
 		unknownTablesWithColumns,
 	)
 
-	// Call LLM
-	rewritten, err := a.completeMaskingWithLLM(ctx, llmContext, unknownTablesWithColumns)
+	llmResult, inferred, err := a.completeMaskingWithLLM(ctx, llmContext, unknownTablesWithColumns)
 	if err != nil {
-		slog.Error("LLM masking failed", "error", err)
-		// Fail-open: return what we have
-		return result.RewrittenQuery, nil
+		slog.Warn("LLM masking failed", "masking_unverified", true, "error", err)
+		return fallback("llm_failure")
 	}
 
-	return rewritten, nil
+	// Prefer applying the LLM's per-table classification deterministically:
+	// it is the same path later (cached) executions take.
+	if out, ok := a.applyInference(query, unknownTablesWithColumns, inferred); ok {
+		return out
+	}
+
+	// The classification did not cover every table: fall back to the SQL the
+	// LLM wrote, but only if it is a single plain SELECT.
+	if err := validateLLMQuery(llmResult.RewrittenQuery); err != nil {
+		slog.Warn("LLM returned unusable SQL", "masking_unverified", true, "error", err)
+		return fallback("llm_invalid_sql")
+	}
+	return agentOutcome{Query: llmResult.RewrittenQuery, Verified: true}
 }
 
-// enrichUnknownTables fetches column info for unknown tables
-func (a *MaskingAgent) enrichUnknownTables(ctx context.Context, tables []UnknownTableInfo) ([]UnknownTableInfo, error) {
+// validateLLMQuery checks that SQL produced by the LLM is exactly one SELECT
+// statement and nothing else (no extra statements, no data-modifying CTEs).
+func validateLLMQuery(sql string) error {
+	parsed, err := pg_query.Parse(sql)
+	if err != nil {
+		return fmt.Errorf("does not parse: %w", err)
+	}
+	if len(parsed.Stmts) != 1 {
+		return fmt.Errorf("expected 1 statement, got %d", len(parsed.Stmts))
+	}
+	sel := parsed.Stmts[0].Stmt.GetSelectStmt()
+	if sel == nil {
+		return fmt.Errorf("not a SELECT statement")
+	}
+	if sel.IntoClause != nil {
+		return fmt.Errorf("SELECT INTO is not allowed")
+	}
+	bad := false
+	walkNode(parsed.Stmts[0].Stmt, func(n *pg_query.Node) bool {
+		if cte := n.GetCommonTableExpr(); cte != nil && cte.Ctequery.GetSelectStmt() == nil {
+			bad = true
+		}
+		if fc := n.GetFuncCall(); fc != nil {
+			if name, _ := funcName(fc); dynamicSQLFunctions[name] {
+				bad = true
+			}
+		}
+		return !bad
+	})
+	if bad {
+		return fmt.Errorf("contains a data-modifying CTE or dynamic SQL function")
+	}
+	return nil
+}
+
+// applyInference rewrites query with the known tables plus the inferred
+// classification of every unknown table. ok is false when some table has no
+// classification or the result is still not fully masked.
+func (a *MaskingAgent) applyInference(query string, unknownTables []UnknownTableInfo, inferred map[string]*InferredTableMasking) (agentOutcome, bool) {
+	overlay := a.metadata.withInferredTables(unknownTables, inferred)
+	if overlay == nil {
+		return agentOutcome{}, false
+	}
+	res := NewASTRewriter(overlay).Rewrite(query)
+	if res.Error != nil || !res.FullyMasked {
+		slog.Debug("inferred masking did not fully mask query",
+			"error", res.Error,
+			"unknown_tables", len(res.UnknownTables),
+			"unverified_reasons", res.UnverifiedReasons,
+		)
+		return agentOutcome{}, false
+	}
+	return agentOutcome{Query: res.RewrittenQuery, Verified: true}, true
+}
+
+// withInferredTables returns a copy of the metadata in which every unknown
+// table is known, using its inferred classification. A column the
+// classification does not mention is treated as sensitive (full mask): the
+// LLM was shown it and said nothing, and silence is not proof it is safe.
+// Returns nil if any unknown table lacks a classification or a column list.
+func (m *MaskingMetadata) withInferredTables(unknownTables []UnknownTableInfo, inferred map[string]*InferredTableMasking) *MaskingMetadata {
+	known := make(map[string]*TableMaskingInfo, len(m.KnownTables)+len(unknownTables))
+	for k, v := range m.KnownTables {
+		known[k] = v
+	}
+	for _, ut := range unknownTables {
+		inf := inferred[ut.Schema+"."+ut.Name]
+		if inf == nil || len(ut.Columns) == 0 {
+			return nil
+		}
+		info := &TableMaskingInfo{
+			Schema:     ut.Schema,
+			Name:       ut.Name,
+			Columns:    make(map[string]*ColumnMaskingInfo, len(ut.Columns)),
+			AllColumns: append([]string{}, ut.Columns...),
+		}
+		for _, col := range ut.Columns {
+			ci := &ColumnMaskingInfo{Name: col, Sensitive: true, MaskType: MaskFull}
+			if ic := inf.Columns[col]; ic != nil {
+				ci.Sensitive = ic.IsSensitive
+				ci.MaskType = ic.MaskType
+				ci.Params = ic.Params
+				if ci.Sensitive && ci.MaskType == "" {
+					ci.MaskType = MaskFull
+				}
+			}
+			info.Columns[col] = ci
+		}
+		known[ut.Schema+"."+ut.Name] = info
+	}
+	return &MaskingMetadata{
+		KnownTables:          known,
+		InferencePatterns:    m.InferencePatterns,
+		UnknownTableBehavior: m.UnknownTableBehavior,
+	}
+}
+
+// enrichUnknownTables fetches column info for unknown tables. ok is false if
+// the columns of any table could not be read.
+func (a *MaskingAgent) enrichUnknownTables(ctx context.Context, tables []UnknownTableInfo) ([]UnknownTableInfo, bool) {
 	result := make([]UnknownTableInfo, len(tables))
 	copy(result, tables)
 
+	lookup := a.columnLookup
+	if lookup == nil {
+		lookup = a.getTableColumns
+	}
+
+	ok := true
 	for i := range result {
-		columns, err := a.getTableColumns(ctx, result[i].Schema, result[i].Name)
-		if err != nil {
+		columns, err := lookup(ctx, result[i].Schema, result[i].Name)
+		if err != nil || len(columns) == 0 {
 			slog.Debug("failed to get columns for table",
 				"table", result[i].Schema+"."+result[i].Name,
 				"error", err,
 			)
+			ok = false
 			continue
 		}
 		result[i].Columns = columns
 	}
 
-	return result, nil
+	return result, ok
 }
 
 // getTableColumns queries the database for column names
@@ -240,11 +340,12 @@ func (a *MaskingAgent) getTableColumns(ctx context.Context, schema, table string
 	return columns, rows.Err()
 }
 
-// applyCachedInference checks inference cache for unknown tables and applies cached masking
-// Returns the rewritten query and whether all tables were found in cache
-func (a *MaskingAgent) applyCachedInference(ctx context.Context, result *RewriteResult, unknownTables []UnknownTableInfo) (string, bool) {
+// lookupCachedInference fetches the cached classification of every unknown
+// table. allCached is true only when there is at least one table and every
+// one of them was found.
+func (a *MaskingAgent) lookupCachedInference(ctx context.Context, unknownTables []UnknownTableInfo) (map[string]*InferredTableMasking, bool) {
 	cachedMaskings := make(map[string]*InferredTableMasking)
-	allCached := true
+	allCached := len(unknownTables) > 0
 
 	for _, utable := range unknownTables {
 		// Compute metadata hash for this table - MUST match the hash used when caching
@@ -255,13 +356,9 @@ func (a *MaskingAgent) applyCachedInference(ctx context.Context, result *Rewrite
 		}
 		metadataHash := ComputeTableMetadataHash(utable.Schema, utable.Name, columnTypes)
 
-		slog.Info("checking inference cache",
+		slog.Debug("checking inference cache",
 			"table", utable.Schema+"."+utable.Name,
-			"schema", utable.Schema,
-			"table_name", utable.Name,
-			"columns", utable.Columns,
 			"metadata_hash", metadataHash[:16]+"...",
-			"db_name", a.dbName,
 		)
 
 		// Check cache
@@ -295,33 +392,26 @@ func (a *MaskingAgent) applyCachedInference(ctx context.Context, result *Rewrite
 		cachedMaskings[utable.Schema+"."+utable.Name] = cached
 	}
 
-	// If not all tables cached, return false
-	if !allCached {
-		return "", false
-	}
-
-	// Apply cached masking decisions to the query
-	// For now, return the partially rewritten query
-	// TODO: Apply the cached masking to complete the rewrite
-	return result.RewrittenQuery, true
+	return cachedMaskings, allCached
 }
 
-// completeMaskingWithLLM uses the LLM to complete masking for unknown tables
-// and caches the inference decisions for future queries
-func (a *MaskingAgent) completeMaskingWithLLM(ctx context.Context, context string, unknownTables []UnknownTableInfo) (string, error) {
+// completeMaskingWithLLM uses the LLM to complete masking for unknown tables,
+// returning its answer and the per-table classification derived from it, and
+// caches that classification for future queries.
+func (a *MaskingAgent) completeMaskingWithLLM(ctx context.Context, context string, unknownTables []UnknownTableInfo) (*LLMCompletionResult, map[string]*InferredTableMasking, error) {
 	messages := []agent.ConversationMessage{
 		agent.GetUserTextMessage(context),
 	}
 
 	resp, err := a.llm.Converse(ctx, maskingCompletionPrompt, messages, nil)
 	if err != nil {
-		return "", fmt.Errorf("LLM converse failed: %w", err)
+		return nil, nil, fmt.Errorf("LLM converse failed: %w", err)
 	}
 
 	// Parse the response
 	result, err := parseLLMCompletionResult(resp.TextContent)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse LLM response: %w", err)
+		return nil, nil, fmt.Errorf("failed to parse LLM response: %w", err)
 	}
 
 	// Log what LLM did
@@ -332,16 +422,17 @@ func (a *MaskingAgent) completeMaskingWithLLM(ctx context.Context, context strin
 		)
 	}
 
-	// Cache the inference decisions for each unknown table
-	if a.inferenceCache != nil && a.dbName != "" {
-		a.cacheInferenceResults(ctx, result, unknownTables)
-	}
+	// Derive (and cache) the inference decisions for each unknown table
+	inferred := a.cacheInferenceResults(ctx, result, unknownTables)
 
-	return result.RewrittenQuery, nil
+	return result, inferred, nil
 }
 
-// cacheInferenceResults stores LLM inference decisions in cache
-func (a *MaskingAgent) cacheInferenceResults(ctx context.Context, result *LLMCompletionResult, unknownTables []UnknownTableInfo) {
+// cacheInferenceResults turns LLM decisions into per-table classifications,
+// keyed "schema.table", and stores them in the inference cache when one is
+// configured.
+func (a *MaskingAgent) cacheInferenceResults(ctx context.Context, result *LLMCompletionResult, unknownTables []UnknownTableInfo) map[string]*InferredTableMasking {
+	inferred := make(map[string]*InferredTableMasking)
 	// Build a map of normalized table keys to unknown table info for quick lookup
 	tableMap := make(map[string]*UnknownTableInfo)
 	for i := range unknownTables {
@@ -467,6 +558,11 @@ func (a *MaskingAgent) cacheInferenceResults(ctx context.Context, result *LLMCom
 			MetadataHash: metadataHash,
 			InferredAt:   time.Now(),
 		}
+		inferred[key] = inference
+
+		if a.inferenceCache == nil || a.dbName == "" {
+			continue
+		}
 
 		// Cache with 2-week TTL (safe because metadata hash validation catches schema changes)
 		if err := a.inferenceCache.Set(ctx, a.dbName, utable.Schema, utable.Name, metadataHash, inference, DefaultInferenceCacheTTL); err != nil {
@@ -488,6 +584,7 @@ func (a *MaskingAgent) cacheInferenceResults(ctx context.Context, result *LLMCom
 			)
 		}
 	}
+	return inferred
 }
 
 func parseLLMCompletionResult(text string) (*LLMCompletionResult, error) {

@@ -62,6 +62,11 @@ type InferencePattern struct {
 type MaskingSettings struct {
 	// UnknownTableBehavior: llm_inference, block, passthrough
 	UnknownTableBehavior string `yaml:"unknown_table_behavior"`
+
+	// UnsafeMode decides what happens to a query the masker cannot prove
+	// safe: "allow" (default) logs it at WARN and forwards it, "refuse"
+	// rejects it. ServiceConfig.UnsafeMode overrides this when set.
+	UnsafeMode string `yaml:"unsafe_mode,omitempty"`
 }
 
 // MaskingConfig is the user-defined masking configuration (v2 - table-centric)
