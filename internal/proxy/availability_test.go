@@ -175,6 +175,103 @@ func TestQueryPhaseGoroutinePanicEndsSessionOnly(t *testing.T) {
 	}
 }
 
+type stubSession struct{}
+
+func (stubSession) GetUser() string    { return "alice" }
+func (stubSession) GetEmail() string   { return "alice@example.com" }
+func (stubSession) GetRoles() []string { return nil }
+
+// readErrorResponse reads backend messages from c until an ErrorResponse.
+func readErrorResponse(t *testing.T, c net.Conn) *pgproto3.ErrorResponse {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	fe := pgproto3.NewFrontend(c, c)
+	for {
+		m, err := fe.Receive()
+		if err != nil {
+			t.Fatalf("no ErrorResponse received: %v", err)
+		}
+		if e, ok := m.(*pgproto3.ErrorResponse); ok {
+			cp := *e
+			return &cp
+		}
+	}
+}
+
+func assertGenericError(t *testing.T, e *pgproto3.ErrorResponse, secrets ...string) {
+	t.Helper()
+	all := e.Message + "|" + e.Detail + "|" + e.Hint
+	for _, s := range secrets {
+		if strings.Contains(all, s) {
+			t.Errorf("client error leaks %q: %s", s, all)
+		}
+	}
+	if !strings.Contains(e.Detail, "reference ") {
+		t.Errorf("client error has no correlation reference: %s", all)
+	}
+}
+
+// In JWT mode the backend's startup error (naming the service account, or
+// whether a database exists) used to be forwarded verbatim.
+func TestJWTStartupBackendErrorIsGeneric(t *testing.T) {
+	p := New(Config{BackendUser: "svc_pgproxy"})
+	proxyClient, peerClient := regTCPPair(t)
+	proxyServer, peerServer := regTCPPair(t)
+	defer func() { _ = peerClient.Close(); _ = peerServer.Close() }()
+
+	go func() {
+		be := pgproto3.NewBackend(peerServer, peerServer)
+		_, _ = be.ReceiveStartupMessage()
+		_, _ = peerServer.Write(regMsg(&pgproto3.ErrorResponse{
+			Severity: "FATAL", Code: "28000",
+			Message: `role "svc_pgproxy" is not permitted to log in to database "secret_db"`,
+		}))
+	}()
+	startup := testStartupMessage("alice", "secret_db")
+	errc := make(chan error, 1)
+	go func() {
+		_, err := p.proxyStartupPhaseWithAuth(proxyClient, proxyServer, startup[4:], startup[:4], stubSession{})
+		errc <- err
+	}()
+	assertGenericError(t, readErrorResponse(t, peerClient), "svc_pgproxy", "secret_db", "not permitted")
+	if err := <-errc; err == nil {
+		t.Fatal("expected startup to fail")
+	}
+}
+
+type shuntAllAgent struct{}
+
+func (shuntAllAgent) AnalyzeQuery(context.Context, string, string) (*agent.QueryDecision, error) {
+	return &agent.QueryDecision{Approved: false, Reason: "slow"}, nil
+}
+func (shuntAllAgent) WarmupDatabase(context.Context, string) error { return nil }
+func (shuntAllAgent) Close() error                                 { return nil }
+
+// "shunt node unavailable" used to carry err.Error(), i.e. the shunt node's
+// address and the reason its connection or authentication failed.
+func TestShuntUnavailableErrorIsGeneric(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shuntAddr := ln.Addr().String()
+	_ = ln.Close() // nothing listens: the dial is refused
+
+	p := New(Config{Mode: config.ModeShunt, Analyzer: shuntAllAgent{}, ShuntAddr: shuntAddr, ShuntSSLMode: "disable"})
+	proxyClient, peerClient := regTCPPair(t)
+	proxyServer, peerServer := regTCPPair(t)
+	defer func() { _ = peerClient.Close(); _ = peerServer.Close() }()
+	go drain(peerServer)
+	done := make(chan string, 1)
+	go func() { done <- p.proxyQueryPhaseShunt(proxyClient, proxyServer, "db") }()
+
+	_, _ = peerClient.Write(regMsg(&pgproto3.Query{String: "SELECT * FROM big"}))
+	host, port, _ := net.SplitHostPort(shuntAddr)
+	assertGenericError(t, readErrorResponse(t, peerClient), shuntAddr, port, host, "refused")
+	_, _ = peerClient.Write(regTerminate)
+	<-done
+}
+
 func TestRecoverSessionWithoutCloseDone(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
