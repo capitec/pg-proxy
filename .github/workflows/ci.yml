@@ -158,6 +158,11 @@ jobs:
           PGPASSWORD=testpass psql -h localhost -p 5434 -U testuser -d testdb -f init.sql
           PGPASSWORD=testpass psql -h localhost -p 5435 -U testuser -d testdb -f init.sql
 
+      - name: Run unit tests that need PostgreSQL
+        env:
+          PGPROXY_TEST_PG_URL: "postgres://testuser:testpass@localhost:5433/testdb?sslmode=disable"
+        run: go test -race -run 'TestRelationAccessAgainstPostgres|TestToolsLimitedToClientRole|TestAnalyzeQueryUsesClientRole' ./internal/agent/
+
       - name: Run BDD integration tests (excluding real Bedrock)
         env:
           INTEGRATION_TESTS: "true"

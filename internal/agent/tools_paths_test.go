@@ -63,7 +63,7 @@ func assertNoBreakout(t *testing.T, s string) {
 func TestGetIndexes_AllIsSortedCappedAndRedacted(t *testing.T) {
 	tools, _ := NewPostgreSQLTools(nil, listingCache())
 	tools.redact = true
-	out, err := tools.getIndexes("")
+	out, err := tools.getIndexes(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestGetIndexes_AllIsSortedCappedAndRedacted(t *testing.T) {
 
 func TestGetTableStats_AllIsLargestFirstAndCapped(t *testing.T) {
 	tools, _ := NewPostgreSQLTools(nil, listingCache())
-	out, err := tools.getTableStats("")
+	out, err := tools.getTableStats(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestGetTableStats_AllIsLargestFirstAndCapped(t *testing.T) {
 
 func TestGetColumnStats_TableAndColumn(t *testing.T) {
 	tools, _ := NewPostgreSQLTools(nil, listingCache())
-	out, err := tools.getColumnStats("users", "")
+	out, err := tools.getColumnStats(context.Background(), "users", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,11 +116,11 @@ func TestGetColumnStats_TableAndColumn(t *testing.T) {
 	}
 	assertNoBreakout(t, out)
 
-	one, err := tools.getColumnStats("public.users", "email")
+	one, err := tools.getColumnStats(context.Background(), "public.users", "email")
 	if err != nil || !strings.Contains(one, `"null_fraction": 0.1`) || !strings.Contains(one, `"column": "email"`) {
 		t.Errorf("single column stats: %s err=%v", one, err)
 	}
-	if _, err := tools.getColumnStats("users", "missing"); err == nil {
+	if _, err := tools.getColumnStats(context.Background(), "users", "missing"); err == nil {
 		t.Error("missing column stats not reported")
 	}
 }

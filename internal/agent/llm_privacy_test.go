@@ -162,11 +162,11 @@ func injectionCache() *metadata.Cache {
 func TestTools_CatalogNamesAreEncodedAsData(t *testing.T) {
 	tools, _ := NewPostgreSQLTools(nil, injectionCache())
 	tools.redact = true
-	out, err := tools.getSchema("public.users")
+	out, err := tools.getSchema(context.Background(), "public.users")
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := tools.getIndexes("public.users")
+	idx, err := tools.getIndexes(context.Background(), "public.users")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestGetSchema_AllTablesIsCapped(t *testing.T) {
 		tables["public."+name] = &metadata.Table{Schema: "public", Name: name, Columns: []metadata.Column{{Name: "secret_col"}}}
 	}
 	tools, _ := NewPostgreSQLTools(nil, &metadata.Cache{Tables: tables})
-	out, err := tools.getSchema("")
+	out, err := tools.getSchema(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}

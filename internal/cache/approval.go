@@ -27,6 +27,11 @@ type ApprovedQuery struct {
 	// Shunted indicates whether this query should be routed to the shunt node
 	// This is set when running in shunt mode and the query was rejected
 	Shunted bool
+	// AnalyzedFor tags the database role the verdict was analysed for (a
+	// hash, not the name), empty for the service account. The verdict text
+	// may describe objects only that role can read, so it is shown only to
+	// clients running as the same role.
+	AnalyzedFor string `json:",omitempty"`
 }
 
 // ApprovalCache defines the interface for query approval caching

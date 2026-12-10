@@ -219,7 +219,7 @@ func TestJWTSessionEndToEnd(t *testing.T) {
 	if len(contexts) != 1 {
 		t.Fatalf("%d connection contexts stored, want 1", len(contexts))
 	}
-	if cc := contexts[0]; cc.username != "alice" || cc.pgRole != "pg_analyst" || cc.database != "app" || cc.expiresAt.IsZero() {
+	if cc := contexts[0]; cc.username != "alice" || cc.pgRole != "pg_analyst" || cc.analysisRole != "pg_analyst" || cc.database != "app" || cc.expiresAt.IsZero() {
 		t.Errorf("connection context = %+v", cc)
 	}
 

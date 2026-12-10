@@ -64,9 +64,9 @@ func TestRaceToolsVsReload(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 200; i++ {
-			_, _ = tools.getIndexes("")
-			_, _ = tools.getTableStats("")
-			_, _ = tools.getColumnStats("public.t", "")
+			_, _ = tools.getIndexes(context.Background(), "")
+			_, _ = tools.getTableStats(context.Background(), "")
+			_, _ = tools.getColumnStats(context.Background(), "public.t", "")
 		}
 	}()
 	wg.Wait()

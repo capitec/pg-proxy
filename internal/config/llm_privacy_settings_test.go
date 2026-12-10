@@ -14,6 +14,9 @@ func TestLoadFromEnv_LLMPrivacyDefaults(t *testing.T) {
 	if cfg.PortkeyAllowHTTP {
 		t.Error("PORTKEY_ALLOW_HTTP defaults to true")
 	}
+	if !cfg.AnalysisClientPrivileges {
+		t.Error("ANALYSIS_CLIENT_PRIVILEGES defaults to false")
+	}
 	if cfg.ReporterRetentionDays != 0 {
 		t.Errorf("REPORTER_RETENTION_DAYS default = %d, want 0", cfg.ReporterRetentionDays)
 	}
@@ -38,5 +41,17 @@ func TestLoadFromEnv_NegativeRetentionRejected(t *testing.T) {
 	t.Setenv("REPORTER_RETENTION_DAYS", "-1")
 	if _, err := LoadFromEnv(); err == nil {
 		t.Error("negative REPORTER_RETENTION_DAYS accepted")
+	}
+}
+
+func TestLoadFromEnv_AnalysisClientPrivilegesOptOut(t *testing.T) {
+	t.Setenv("PG_BACKEND_URL", testBackendURL)
+	t.Setenv("ANALYSIS_CLIENT_PRIVILEGES", "false")
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AnalysisClientPrivileges {
+		t.Error("ANALYSIS_CLIENT_PRIVILEGES=false not applied")
 	}
 }

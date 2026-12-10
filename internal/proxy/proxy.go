@@ -106,11 +106,15 @@ type AuthSession interface {
 
 // connContext holds per-connection metadata for audit trail
 type connContext struct {
-	database  string
-	username  string
-	clientIP  string
-	pgRole    string    // per-user Postgres role (JWT mode with OIDC_ROLE_CLAIM)
-	expiresAt time.Time // when a JWT session must close (zero: never)
+	database string
+	username string
+	clientIP string
+	pgRole   string // per-user Postgres role (JWT mode with OIDC_ROLE_CLAIM)
+	// analysisRole is the database role the client's queries run as when it
+	// is not the service account: the client's own user in password mode, or
+	// pgRole in JWT mode. Analysis tools only describe what it may read.
+	analysisRole string
+	expiresAt    time.Time // when a JWT session must close (zero: never)
 }
 
 // extractIPFromAddr extracts the IP address from a net.Addr string (removes port)
@@ -908,6 +912,8 @@ func (p *Proxy) forwardStartupPhase(clientConn, serverConn net.Conn, lenBuf, sta
 		database: clientDatabase,
 		username: params.User,
 		clientIP: clientIP,
+		// The client authenticates to the backend as this user.
+		analysisRole: params.User,
 	})
 
 	// Log startup params
@@ -1390,11 +1396,12 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 			// Store connection context for audit trail (use JWT email as username)
 			clientIP := extractIPFromAddr(clientConn.RemoteAddr().String())
 			p.connContexts.Store(clientConn, &connContext{
-				database:  actualDatabase,
-				username:  auditUser, // JWT user email for audit
-				clientIP:  clientIP,
-				pgRole:    pgRole,
-				expiresAt: p.sessionDeadline(authSession),
+				database:     actualDatabase,
+				username:     auditUser, // JWT user email for audit
+				clientIP:     clientIP,
+				pgRole:       pgRole,
+				analysisRole: pgRole,
+				expiresAt:    p.sessionDeadline(authSession),
 			})
 
 			return actualDatabase, nil
@@ -1841,11 +1848,12 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	server := pgproto3.NewFrontend(serverConn, serverConn)
 
 	// Retrieve connection context for audit trail
-	var clientIP, username string
+	var clientIP, username, analysisRole string
 	if ctx, ok := p.connContexts.Load(clientConn); ok {
 		connCtx := ctx.(*connContext)
 		clientIP = connCtx.clientIP
 		username = connCtx.username
+		analysisRole = connCtx.analysisRole
 		// Use database from context if different (shouldn't be, but be defensive)
 		if connCtx.database != database {
 			slog.Warn("database mismatch between startup and query phase",
@@ -2059,7 +2067,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			case *pgproto3.Query:
 				slog.Debug("client query", "database", database, "query", m.String)
 				query = m.String
-				approved, r, d, h, llm := p.analyzeQuery(database, query, clientIP, username)
+				approved, r, d, h, llm := p.analyzeQuery(database, query, clientIP, username, analysisRole)
 				llmLatency = llm
 				if !approved {
 					blocked = true
@@ -2070,7 +2078,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			case *pgproto3.Parse:
 				slog.Debug("client parse", "database", database, "name", m.Name, "query", m.Query)
 				query = m.Query
-				approved, r, d, h, llm := p.analyzeQuery(database, query, clientIP, username)
+				approved, r, d, h, llm := p.analyzeQuery(database, query, clientIP, username, analysisRole)
 				llmLatency = llm
 				if !approved {
 					blocked = true
@@ -2293,11 +2301,12 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	fastServer := pgproto3.NewFrontend(fastConn, fastConn)
 
 	// Retrieve connection context for audit trail
-	var clientIP, username string
+	var clientIP, username, analysisRole string
 	if ctx, ok := p.connContexts.Load(clientConn); ok {
 		connCtx := ctx.(*connContext)
 		clientIP = connCtx.clientIP
 		username = connCtx.username
+		analysisRole = connCtx.analysisRole
 		// Use database from context if different
 		if connCtx.database != database {
 			slog.Warn("database mismatch between startup and query phase (shunt)",
@@ -2572,7 +2581,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				}
 
 				// Analyze the query to determine routing
-				approved, shunted, reason := p.analyzeQueryShunt(database, query, clientIP, username)
+				approved, shunted, reason := p.analyzeQueryShunt(database, query, clientIP, username, analysisRole)
 
 				// Masking applies whichever node the query goes to.
 				masked, maskErr := p.maskMessage(msg, query)
@@ -2780,11 +2789,38 @@ func (p *Proxy) sendMD5PasswordMessage(conn net.Conn, user, password string, sal
 	return p.sendPasswordMessage(conn, md5pass)
 }
 
+// roleTag identifies an analysis role in the approval cache without storing
+// its name. The service account (empty role) has an empty tag.
+func roleTag(role string) string {
+	if role == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("pgproxy-analysis-role\x00" + role))
+	return hex.EncodeToString(sum[:8])
+}
+
+// cachedVerdictText replaces a cached verdict's text analysed for another role.
+const cachedVerdictText = "query refused by a cached analysis verdict"
+
+// cachedReasonFor returns the cached reason when it was analysed for the
+// same role as the client's, and neutral text otherwise: the analysis tools
+// showed that role's view of the catalog, which can name objects this client
+// may not read.
+func cachedReasonFor(cached *cache.ApprovedQuery, analysisRole string) string {
+	if cached.AnalyzedFor == roleTag(analysisRole) {
+		return cached.Reason
+	}
+	if cached.Status == cache.StatusApproved {
+		return "approved by a cached analysis verdict"
+	}
+	return cachedVerdictText
+}
+
 // analyzeQueryShunt analyzes a query for shunt mode routing.
 // Returns (approved, shunted, reason).
 // In shunt mode: approved queries go to fast node, rejected queries are shunted.
 // database is the client's connected database for accurate metadata lookup.
-func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (approved bool, shunted bool, reason string) {
+func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username, analysisRole string) (approved bool, shunted bool, reason string) {
 	if p.analyzer == nil {
 		// No agent configured - all queries go to fast node
 		return true, false, "passthrough mode"
@@ -2822,10 +2858,11 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 			p.reportIssue(ctx, query, fingerprint, cached.Reason, cached.Details, "", clientIP, database, username,
 				cached.Status == cache.StatusApproved, false, true, routedTo)
 
+			reason := cachedReasonFor(cached, analysisRole)
 			if cached.Shunted {
-				return false, true, cached.Reason + " (cached, shunted)"
+				return false, true, reason + " (cached, shunted)"
 			}
-			return cached.Status == cache.StatusApproved, false, cached.Reason + " (cached)"
+			return cached.Status == cache.StatusApproved, false, reason + " (cached)"
 		}
 		slog.Debug("cache miss (shunt)", "fingerprint", fingerprint[:8])
 	}
@@ -2837,7 +2874,7 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 
 	// Track LLM analysis latency (for logging only; shunt mode doesn't use separate metrics table yet)
 	llmStart := time.Now()
-	decision, err := p.analyzer.AnalyzeQuery(ctx, database, query)
+	decision, err := p.analyzer.AnalyzeQuery(agent.WithClientRole(ctx, analysisRole), database, query)
 	_ = int(time.Since(llmStart).Milliseconds()) // TODO: Add metrics tracking for shunt mode
 
 	if err != nil {
@@ -2866,6 +2903,7 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 			Details:     p.storableDetails(decision.Details),
 			DecidedAt:   time.Now(),
 			Shunted:     shuntedFlag,
+			AnalyzedFor: roleTag(analysisRole),
 		}
 		if err := p.cache.Set(ctx, cacheKey, approval, approvalCacheTTL); err != nil {
 			slog.Error("cache set error", "error", err)
@@ -2895,7 +2933,7 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 // Returns (approved, reason, details, suggestedFix, llmLatencyMs).
 // In non-blocking mode, issues are logged but queries are always approved.
 // database is the client's connected database for accurate metadata lookup.
-func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, string, string, string, *int) {
+func (p *Proxy) analyzeQuery(database, query, clientIP, username, analysisRole string) (bool, string, string, string, *int) {
 	if p.analyzer == nil {
 		// No agent configured - allow query through
 		return true, "passthrough mode", "", "", nil
@@ -2945,10 +2983,14 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 			p.reportIssue(ctx, query, fingerprint, cached.Reason, cached.Details, "", clientIP, database, username, approved, wasBlocked, true, reporter.RoutedToNone)
 
 			// In non-blocking mode, always approve but report the issue
-			if !approved && p.mode == config.ModeNonBlocking {
-				return true, cached.Reason + " (logged, non-blocking)", cached.Details, "", nil
+			reason, details := cachedReasonFor(cached, analysisRole), cached.Details
+			if reason != cached.Reason {
+				details = ""
 			}
-			return approved, cached.Reason + " (cached)", cached.Details, "", nil
+			if !approved && p.mode == config.ModeNonBlocking {
+				return true, reason + " (logged, non-blocking)", details, "", nil
+			}
+			return approved, reason + " (cached)", details, "", nil
 		}
 		slog.Debug("cache miss", "fingerprint", fingerprint[:8])
 	}
@@ -2960,7 +3002,7 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 
 	// Track LLM analysis latency
 	llmStart := time.Now()
-	decision, err := p.analyzer.AnalyzeQuery(ctx, database, query)
+	decision, err := p.analyzer.AnalyzeQuery(agent.WithClientRole(ctx, analysisRole), database, query)
 	llmLatencyMs := int(time.Since(llmStart).Milliseconds())
 
 	if err != nil {
@@ -2986,6 +3028,7 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 			Reason:      decision.Reason,
 			Details:     p.storableDetails(decision.Details),
 			DecidedAt:   time.Now(),
+			AnalyzedFor: roleTag(analysisRole),
 		}
 		if err := p.cache.Set(ctx, cacheKey, approval, approvalCacheTTL); err != nil {
 			slog.Error("cache set error", "error", err)
