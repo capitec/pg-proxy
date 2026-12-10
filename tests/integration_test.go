@@ -4,9 +4,10 @@ import (
 	"os"
 	"testing"
 
+	"pgproxy/tests/steps"
+
 	"github.com/cucumber/godog"
 	"github.com/cucumber/godog/colors"
-	"pgproxy/tests/steps"
 )
 
 var opts = godog.Options{
