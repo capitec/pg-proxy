@@ -213,11 +213,11 @@ func classifySessionRisks(query string) (r sessionRisks, ok bool) {
 		switch t := v.(type) {
 		case map[string]any:
 			for k, child := range t {
-				node, _ := child.(map[string]any)
+				node := jsonObject(child)
 				switch k {
 				case "RangeVar":
 					if node != nil {
-						name, _ := node["relname"].(string)
+						name := jsonString(node["relname"])
 						if serverActivityRelations[strings.ToLower(name)] {
 							r.serverActivity = true
 						}
@@ -239,13 +239,13 @@ func classifySessionRisks(query string) (r sessionRisks, ok bool) {
 					}
 				case "VariableSetStmt":
 					if node != nil {
-						if name, _ := node["name"].(string); name != "" {
+						if name := jsonString(node["name"]); name != "" {
 							setting(name)
 						}
 					}
 				case "DiscardStmt":
 					if node != nil {
-						if target, _ := node["target"].(string); target == "DISCARD_ALL" {
+						if jsonString(node["target"]) == "DISCARD_ALL" {
 							r.changesRole = true
 						}
 					}
@@ -267,43 +267,43 @@ func classifySessionRisks(query string) (r sessionRisks, ok bool) {
 // lastNamePart returns the final element of a parse-tree name list such as
 // FuncCall.funcname, lower-cased.
 func lastNamePart(v any) string {
-	parts, _ := v.([]any)
+	parts := jsonArray(v)
 	if len(parts) == 0 {
 		return ""
 	}
-	last, _ := parts[len(parts)-1].(map[string]any)
-	str, _ := last["String"].(map[string]any)
-	name, _ := str["sval"].(string)
+	last := jsonObject(parts[len(parts)-1])
+	str := jsonObject(last["String"])
+	name := jsonString(str["sval"])
 	return strings.ToLower(name)
 }
 
 // constStringArg returns the first argument of a function call when it is a
 // string constant, possibly cast (set_config('role'::text, ...)).
 func constStringArg(v any) (string, bool) {
-	args, _ := v.([]any)
+	args := jsonArray(v)
 	if len(args) == 0 {
 		return "", false
 	}
-	arg, _ := args[0].(map[string]any)
+	arg := jsonObject(args[0])
 	for {
 		tc, ok := arg["TypeCast"].(map[string]any)
 		if !ok {
 			break
 		}
-		arg, _ = tc["arg"].(map[string]any)
+		arg = jsonObject(tc["arg"])
 	}
-	c, _ := arg["A_Const"].(map[string]any)
-	sv, _ := c["sval"].(map[string]any)
+	c := jsonObject(arg["A_Const"])
+	sv := jsonObject(c["sval"])
 	s, ok := sv["sval"].(string)
 	return s, ok
 }
 
 func isSystemRangeVar(rv map[string]any) bool {
-	schema, _ := rv["schemaname"].(string)
+	schema := jsonString(rv["schemaname"])
 	if schema != "" {
 		return systemSchemas[strings.ToLower(schema)]
 	}
 	// Unqualified pg_* relations resolve to pg_catalog first by default.
-	name, _ := rv["relname"].(string)
+	name := jsonString(rv["relname"])
 	return strings.HasPrefix(strings.ToLower(name), "pg_")
 }

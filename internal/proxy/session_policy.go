@@ -125,7 +125,10 @@ func (p *Proxy) applySessionRole(conn net.Conn, role string, forwardTo net.Conn)
 	if strings.ContainsRune(role, 0) {
 		return fmt.Errorf("invalid role name")
 	}
-	q, _ := (&pgproto3.Query{String: "SET ROLE " + quoteIdent(role)}).Encode(nil)
+	q, err := (&pgproto3.Query{String: "SET ROLE " + quoteIdent(role)}).Encode(nil)
+	if err != nil {
+		return fmt.Errorf("failed to encode SET ROLE: %w", err)
+	}
 	if _, err := conn.Write(q); err != nil {
 		return fmt.Errorf("failed to send SET ROLE: %w", err)
 	}
@@ -179,11 +182,11 @@ func (p *Proxy) sessionDeadline(s AuthSession) time.Time {
 // startSessionExpiry closes the session when its JWT deadline passes, after
 // queueing a FATAL ErrorResponse for the client.
 func (p *Proxy) startSessionExpiry(clientConn net.Conn, clientWrites chan<- []byte, done <-chan struct{}, closeDone func(string), wg *sync.WaitGroup) {
-	v, ok := p.connContexts.Load(clientConn)
+	cc, ok := p.loadConnContext(clientConn)
 	if !ok {
 		return
 	}
-	deadline := v.(*connContext).expiresAt
+	deadline := cc.expiresAt
 	if deadline.IsZero() {
 		return
 	}
@@ -213,7 +216,7 @@ func createSessionExpiredResponse() []byte {
 		Hint:                "Reconnect with a fresh token.",
 		Routine:             "auth",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
