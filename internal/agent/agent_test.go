@@ -175,7 +175,6 @@ func TestAnalyzeQuery_DirectApproval(t *testing.T) {
 		},
 	}
 
-
 	agent := NewPostgreSQLAgentWithDeps(llm, nil, nil)
 	decision, err := agent.AnalyzeQuery(context.Background(), "testdb", "SELECT 1")
 
@@ -211,7 +210,6 @@ func TestAnalyzeQuery_WithToolCalls(t *testing.T) {
 			},
 		},
 	}
-
 
 	agent := NewPostgreSQLAgentWithDeps(llm, nil, nil)
 	decision, err := agent.AnalyzeQuery(context.Background(), "testdb", "SELECT * FROM users WHERE email = 'test'")
@@ -254,7 +252,6 @@ func TestAnalyzeQuery_MultipleToolCalls(t *testing.T) {
 		},
 	}
 
-
 	agent := NewPostgreSQLAgentWithDeps(llm, nil, nil)
 	decision, err := agent.AnalyzeQuery(context.Background(), "testdb", "SELECT * FROM users")
 
@@ -281,7 +278,6 @@ func TestAnalyzeQuery_ToolError(t *testing.T) {
 		},
 	}
 
-
 	agent := NewPostgreSQLAgentWithDeps(llm, nil, nil)
 	decision, err := agent.AnalyzeQuery(context.Background(), "testdb", "SELECT * FROM nonexistent")
 
@@ -300,7 +296,6 @@ func TestAnalyzeQuery_LLMError(t *testing.T) {
 		responses: []*ConverseResponse{nil},
 		errors:    []error{errors.New("LLM service unavailable")},
 	}
-
 
 	agent := NewPostgreSQLAgentWithDeps(llm, nil, nil)
 	_, err := agent.AnalyzeQuery(context.Background(), "testdb", "SELECT 1")
@@ -328,7 +323,6 @@ func TestAnalyzeQuery_MaxIterations(t *testing.T) {
 	}
 
 	llm := &mockConverser{responses: responses}
-
 
 	agent := NewPostgreSQLAgentWithDeps(llm, nil, nil)
 	_, err := agent.AnalyzeQuery(context.Background(), "testdb", "SELECT 1")
@@ -361,7 +355,6 @@ func TestAnalyzeQuery_ParallelToolCalls(t *testing.T) {
 			},
 		},
 	}
-
 
 	agent := NewPostgreSQLAgentWithDeps(llm, nil, nil)
 	decision, err := agent.AnalyzeQuery(context.Background(), "testdb", "SELECT * FROM users")
