@@ -277,20 +277,21 @@ func (w *keyWalk) walk(node any, capture, inTarget bool) {
 }
 
 func (w *keyWalk) addParam(pr map[string]any, rowCount bool) {
-	num, _ := pr["number"].(json.Number).Int64()
-	loc, _ := pr["location"].(json.Number).Int64()
+	// pg_query omits a zero field: $0 has no "number" (and a ParamRef at
+	// offset 0 no "location"). Both read as 0, which boundAnalysisText rejects.
+	num := jsonInt(pr["number"])
+	loc := jsonInt(pr["location"])
 	w.params = append(w.params, keyParam{number: int(num), location: int(loc), rowCount: rowCount})
 }
 
 // rowCountParam returns the ParamRef when a LIMIT or OFFSET value is a
 // parameter on its own ($1) or cast ($1::int).
 func rowCountParam(node any) map[string]any {
-	n, _ := node.(map[string]any)
+	n := jsonObject(node)
 	if tc, ok := n["TypeCast"].(map[string]any); ok {
-		n, _ = tc["arg"].(map[string]any)
+		n = jsonObject(tc["arg"])
 	}
-	pr, _ := n["ParamRef"].(map[string]any)
-	return pr
+	return jsonObject(n["ParamRef"])
 }
 
 // normalizeInClauses replaces variable-length IN clause placeholders with a single marker
