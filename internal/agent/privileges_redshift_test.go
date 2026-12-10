@@ -189,3 +189,26 @@ func TestRedshiftAgent_ClientPrivileges(t *testing.T) {
 		t.Errorf("privileges off: schema not returned: %s", sent)
 	}
 }
+
+// EXPLAIN refuses more than one statement itself rather than relying on the
+// driver, and still accepts Redshift syntax PostgreSQL cannot parse.
+func TestRedshiftExplain_SingleStatement(t *testing.T) {
+	d := &scriptDB{rows: map[string][]string{"EXPLAIN": {"XN Seq Scan"}}}
+	tools := NewRedshiftTools(newScriptDB(t, d), nil)
+	ctx := context.Background()
+	for q, ok := range map[string]bool{
+		"SELECT TOP 10 * FROM t00":         true,
+		"SELECT ';' FROM t00;":             true,
+		"SELECT 1 -- ; trailing comment":   true,
+		"SELECT 1; DROP TABLE t00":         false,
+		`SELECT 'a\'; DROP TABLE t00; --'`: false,
+	} {
+		_, err := tools.explainQuery(ctx, q)
+		if (err == nil) != ok {
+			t.Errorf("%q: err = %v, want allowed=%v", q, err, ok)
+		}
+	}
+	if strings.Contains(d.all(), "; DROP") {
+		t.Errorf("a second statement reached the database: %s", d.all())
+	}
+}
