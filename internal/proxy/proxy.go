@@ -176,7 +176,9 @@ type Proxy struct {
 	authenticator    Authenticator // Optional JWT authenticator for client connections
 	allowedDatabases []string      // Optional list of databases JWT users can access (empty = allow all)
 	queryFilter      *QueryFilter  // Optional filter to bypass analysis for certain patterns
+	listenerMu       sync.Mutex
 	listener         net.Listener
+	closing          bool        // Close was called: ListenAndServe must not start
 	tlsConfig        *tls.Config // TLS configuration for client connections
 	requireClientTLS bool        // Require all clients to use TLS
 	backendTLSConfig *tls.Config // TLS configuration for backend connections
@@ -201,6 +203,7 @@ type Proxy struct {
 	authWarnings      sync.Map // warnOnce keys already logged
 
 	backendKeys  sync.Map // client net.Conn -> backendKey it was given
+	audit        auditQueue
 	cancelRoutes sync.Map // backendKey -> *cancelRoute (shunt mode)
 
 	// Backend connect and startup bounds (0 = default)
@@ -337,7 +340,14 @@ func (p *Proxy) ListenAndServe() error {
 	if err != nil {
 		return err
 	}
+	p.listenerMu.Lock()
+	if p.closing {
+		p.listenerMu.Unlock()
+		_ = listener.Close()
+		return nil
+	}
 	p.listener = listener
+	p.listenerMu.Unlock()
 
 	if p.maxConnsPerIPpm > 0 {
 		go func() {
@@ -381,10 +391,41 @@ func nextAcceptBackoff(d time.Duration) time.Duration {
 
 // Close stops the proxy server.
 func (p *Proxy) Close() error {
+	p.listenerMu.Lock()
+	defer p.listenerMu.Unlock()
+	p.closing = true
 	if p.listener != nil {
 		return p.listener.Close()
 	}
 	return nil
+}
+
+// Shutdown stops accepting connections and waits until the open sessions
+// end or ctx is done. It returns the number of sessions still open.
+func (p *Proxy) Shutdown(ctx context.Context) int {
+	if err := p.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		slog.Warn("failed to close listener", "error", err)
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		n := p.ActiveConnections()
+		if n == 0 {
+			return 0
+		}
+		select {
+		case <-ctx.Done():
+			return n
+		case <-ticker.C:
+		}
+	}
+}
+
+// FlushReports stops accepting audit and metrics writes and waits up to
+// timeout for the queued ones. Call it after the sessions have ended and
+// before closing the reporters.
+func (p *Proxy) FlushReports(timeout time.Duration) {
+	p.audit.close(timeout)
 }
 
 // msgSizeLimit returns the effective per-message size limit.
@@ -1962,15 +2003,12 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 
 					// Report metrics asynchronously
 					if p.metricsReporter != nil {
-						go func(qe *queryExecution, backend, total int) {
-							defer recoverSession("metrics report", nil)
-							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-							defer cancel()
-
-							status := reporter.QueryStatusSuccess
-							if _, isError := msg.(*pgproto3.ErrorResponse); isError {
-								status = reporter.QueryStatusError
-							}
+						qe, backend, total := currentQuery, backendLatencyMs, totalLatencyMs
+						status := reporter.QueryStatusSuccess
+						if _, isError := msg.(*pgproto3.ErrorResponse); isError {
+							status = reporter.QueryStatusError
+						}
+						p.audit.submit(func(ctx context.Context) {
 
 							metrics := &reporter.QueryMetrics{
 								Timestamp:      qe.clientStart,
@@ -1988,7 +2026,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 							if err := p.metricsReporter.ReportMetrics(ctx, metrics); err != nil {
 								slog.Error("failed to report metrics", "error", err)
 							}
-						}(currentQuery, backendLatencyMs, totalLatencyMs)
+						})
 					}
 
 					// Clear current query after reporting
@@ -2191,11 +2229,8 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 
 				// Report blocked query metrics
 				if p.metricsReporter != nil && query != "" {
-					go func(q string, llm *int, start time.Time) {
-						defer recoverSession("blocked metrics report", nil)
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						defer cancel()
-
+					q, llm, start := query, llmLatency, queryStart
+					p.audit.submit(func(ctx context.Context) {
 						totalMs := int(time.Since(start).Milliseconds())
 						metrics := &reporter.QueryMetrics{
 							Timestamp:      start,
@@ -2212,7 +2247,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 						if err := p.metricsReporter.ReportMetrics(ctx, metrics); err != nil {
 							slog.Error("failed to report blocked query metrics", "error", err)
 						}
-					}(query, llmLatency, queryStart)
+					})
 				}
 
 				// Send error response to client via channel (thread-safe).
@@ -3108,7 +3143,7 @@ func (p *Proxy) storableDetails(details string) string {
 // reportIssue logs a query analysis result to the configured reporter.
 // Reports both approved and rejected queries for audit purposes.
 // Note: Performance metrics (latency) are tracked separately in query_metrics table.
-func (p *Proxy) reportIssue(ctx context.Context, query, fingerprint, reason, details, suggestedFix, clientIP, database, username string, approved, wasBlocked, cacheHit bool, routedTo reporter.RoutedTo) {
+func (p *Proxy) reportIssue(_ context.Context, query, fingerprint, reason, details, suggestedFix, clientIP, database, username string, approved, wasBlocked, cacheHit bool, routedTo reporter.RoutedTo) {
 	if p.reporter == nil {
 		return
 	}
@@ -3155,7 +3190,10 @@ func (p *Proxy) reportIssue(ctx context.Context, query, fingerprint, reason, det
 		RoutedTo:     routedTo,
 	}
 
-	if err := p.reporter.Report(ctx, issue); err != nil {
-		slog.Error("reporter error", "error", err)
-	}
+	// Written by the audit queue, off the query path.
+	p.audit.submit(func(ctx context.Context) {
+		if err := p.reporter.Report(ctx, issue); err != nil {
+			slog.Error("reporter error", "error", err)
+		}
+	})
 }

@@ -191,7 +191,15 @@ func main() {
 	// Wait for signal or error
 	select {
 	case sig := <-sigChan:
-		slog.Info("received signal, shutting down", "signal", sig)
+		slog.Info("received signal, draining connections", "signal", sig, "timeout", cfg.ShutdownDrainTimeout)
+		// Stop accepting, let open sessions finish, then write the queued
+		// reports, before the deferred closes release what sessions use.
+		drainCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownDrainTimeout)
+		if left := p.Shutdown(drainCtx); left > 0 {
+			slog.Warn("shutdown drain timed out; closing open sessions", "sessions", left)
+		}
+		cancel()
+		p.FlushReports(5 * time.Second)
 		// Graceful exit - deferred cleanup will run and coverage will be written
 	case err := <-errChan:
 		if err != nil {

@@ -395,6 +395,10 @@ type Config struct {
 	// ALLOW_MD5_AUTH. Off by default: those cases are then logged as warnings.
 	BackendAuthStrict bool
 
+	// ShutdownDrainTimeout (SHUTDOWN_DRAIN_TIMEOUT) is how long SIGTERM waits
+	// for open sessions to end, after the listener is closed.
+	ShutdownDrainTimeout time.Duration
+
 	// ValkeyTLSSkipVerify disables TLS certificate verification for Valkey.
 	// Only for development. Configured via VALKEY_TLS_SKIP_VERIFY=true.
 	ValkeyTLSSkipVerify bool
@@ -579,6 +583,7 @@ func LoadFromEnv() (*Config, error) {
 		AllowInsecureBackendPassword: env.boolean("ALLOW_INSECURE_BACKEND_PASSWORD", false),
 		ShuntAsServiceAccount:        env.boolean("SHUNT_RUN_AS_SERVICE_ACCOUNT", false),
 		BackendAuthStrict:            env.boolean("BACKEND_AUTH_STRICT", false),
+		ShutdownDrainTimeout:         env.duration("SHUTDOWN_DRAIN_TIMEOUT", 25*time.Second),
 		ValkeyTLSSkipVerify:          env.boolean("VALKEY_TLS_SKIP_VERIFY", false),
 		RedshiftSSLMode:              strings.TrimSpace(os.Getenv("REDSHIFT_SSLMODE")),
 		// Query Filter
