@@ -117,6 +117,14 @@ Key configuration options:
 | `MASKING_UNSAFE_MODE` | `allow`: forward a query masking cannot prove safe and log `masking_unverified`. `refuse`: reject it | `allow` |
 | `ANALYSIS_FAILURE_MODE` | `open`: allow a query when LLM analysis fails or times out. `closed`: refuse it | `open` |
 | `ANALYSIS_CLIENT_PRIVILEGES` | Limit the analysis tools (catalog lookups and EXPLAIN, run as the service account) to the tables and columns the client's own role may `SELECT`. Applies in password mode and to JWT users mapped to roles. A cached verdict's text is shown only to the role it was analysed for | `true` |
+| `LLM_SEND_RAW_QUERY` | Send query text to the LLM verbatim. Otherwise the LLM gets the query with literals replaced by `$n`, and EXPLAIN output and catalog details with literals redacted | `false` |
+| `PORTKEY_ALLOW_HTTP` | Accept a plain `http://` `PORTKEY_BASE_URL` (development only: the API key and every prompt cross it) | `false` |
+| `REPORTER_RETENTION_DAYS` | Delete reporter rows (`query_issues`, `query_metrics`) older than this many days, checked hourly. `0` keeps everything | `0` |
+| `ALLOW_INSECURE_BACKEND_PASSWORD` | Send the backend or shunt service-account password in cleartext over a connection without TLS | `false` |
+| `BACKEND_DIAL_TIMEOUT` | TCP connect timeout to the backend or shunt node | `10s` |
+| `BACKEND_STARTUP_TIMEOUT` | Limit on the whole backend startup (TLS, authentication, up to ReadyForQuery) | `30s` |
+| `PROXY_PROTOCOL_TRUSTED_CIDRS` | Load balancers (comma-separated CIDRs or IPs) whose PROXY protocol v1/v2 header gives the real client address. They must send it; nobody else's is read. Needed behind an AWS NLB with `target_type=ip` | - |
+| `METADATA_MAX_DATABASES` | Most databases whose metadata (each with a small pool) is kept; least recently used is evicted | `1000` |
 
 ### Valkey cache
 
