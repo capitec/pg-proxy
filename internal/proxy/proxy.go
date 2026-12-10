@@ -200,6 +200,9 @@ type Proxy struct {
 	backendAuthStrict bool
 	authWarnings      sync.Map // warnOnce keys already logged
 
+	backendKeys  sync.Map // client net.Conn -> backendKey it was given
+	cancelRoutes sync.Map // backendKey -> *cancelRoute (shunt mode)
+
 	// Backend connect and startup bounds (0 = default)
 	backendDialTimeout    time.Duration
 	backendStartupTimeout time.Duration
@@ -495,6 +498,19 @@ func (p *Proxy) handleSSLNegotiation(clientConn net.Conn) (net.Conn, error) {
 
 	// Check if this could be an SSL request (length should be 8)
 	if msgLen != 8 {
+		// A CancelRequest is served without TLS, as Postgres does: drivers
+		// before libpq 17 send it in plaintext, and it carries no secret
+		// but the key the session's own client holds.
+		if msgLen >= cancelRequestLen && msgLen <= maxCancelRequestLen {
+			protoBuf := make([]byte, 4)
+			if _, err := io.ReadFull(clientConn, protoBuf); err != nil {
+				return nil, fmt.Errorf("failed to read protocol version: %w", err)
+			}
+			lenBuf = append(lenBuf, protoBuf...)
+			if isCancelRequest(lenBuf) {
+				return &prefixedConn{Conn: clientConn, prefix: lenBuf}, nil
+			}
+		}
 		// Not an SSL request, this is the start of a regular startup message
 		// If TLS is required, reject the connection
 		if p.requireClientTLS {
@@ -563,6 +579,16 @@ func (p *Proxy) handleSSLNegotiation(clientConn net.Conn) (net.Conn, error) {
 	}
 
 	return clientConn, nil
+}
+
+// isTLSConn reports whether conn is a client TLS connection, possibly
+// wrapped in a prefixedConn.
+func isTLSConn(conn net.Conn) bool {
+	if pc, ok := conn.(*prefixedConn); ok {
+		conn = pc.Conn
+	}
+	_, ok := conn.(*tls.Conn)
+	return ok
 }
 
 // prefixedConn wraps a net.Conn and prepends some bytes to the first Read call.
@@ -751,6 +777,19 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 		return
 	}
 
+	// A CancelRequest is forwarded before any authentication: its key is
+	// the credential.
+	clientConn, cancelKey, err := readCancelRequest(clientConn)
+	if err != nil {
+		slog.Debug("reading client startup failed", "client", clientAddr, "error", err)
+		return
+	}
+	if cancelKey != nil {
+		slog.Info("forwarding cancel request", "client", clientAddr)
+		p.forwardCancel(cancelKey)
+		return
+	}
+
 	// If JWT authentication is enabled, authenticate first before connecting to backend
 	var authSession AuthSession
 	var startupBody []byte
@@ -821,6 +860,10 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	}
 
 	slog.Debug("authentication complete", "client", clientAddr, "database", clientDatabase)
+	defer p.backendKeys.Delete(clientConn)
+	if p.mode == config.ModeShunt {
+		defer p.registerCancelRoute(clientConn)()
+	}
 
 	// Clear the authentication timeout - connection is now authenticated
 	noteDeadlineErr(clientConn.SetDeadline(time.Time{}))
@@ -979,6 +1022,9 @@ func (p *Proxy) forwardStartupPhase(clientConn, serverConn net.Conn, lenBuf, sta
 		}
 
 		logServerRawMessage(msgType, body)
+		if msgType == 'K' {
+			p.noteBackendKey(clientConn, body)
+		}
 
 		// Filter SCRAM-SHA-256-PLUS from AuthenticationSASL messages when TLS is enabled.
 		// Channel binding requires the same TLS session end-to-end, but the proxy
@@ -1360,6 +1406,9 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 			}
 		}
 
+		if msgType == 'K' {
+			p.noteBackendKey(clientConn, body)
+		}
 		// Forward non-auth messages to client
 		if _, err := clientConn.Write(header); err != nil {
 			return "", fmt.Errorf("failed to forward header to client: %w", err)
@@ -2690,7 +2739,10 @@ func (p *Proxy) proxyStartupPhaseForShunt(clientConn, shuntConn net.Conn) error 
 				return err
 			}
 		}
-		// Other messages (S=ParameterStatus, K=BackendKeyData) - continue
+		if msgType == 'K' {
+			p.noteShuntKey(clientConn, body)
+		}
+		// Other messages (S=ParameterStatus) - continue
 	}
 }
 

@@ -90,8 +90,9 @@ func TestSSLNegotiationFailureClosesSocket(t *testing.T) {
 	srv, cli := net.Pipe()
 	var closed atomic.Bool
 	go func() {
-		b := make([]byte, 4)
-		binary.BigEndian.PutUint32(b, 16) // not an SSLRequest
+		b := make([]byte, 8)
+		binary.BigEndian.PutUint32(b, 16) // not an SSLRequest (nor a CancelRequest)
+		binary.BigEndian.PutUint32(b[4:], 196608)
 		_, _ = cli.Write(b)
 	}()
 	p.handleConnection(&closeTrackConn{Conn: srv, closed: &closed})

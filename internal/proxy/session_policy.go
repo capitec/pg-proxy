@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -90,8 +89,7 @@ func (p *Proxy) jwtTransportAllowed(conn net.Conn) bool {
 	if p.session.AllowJWTWithoutTLS {
 		return true
 	}
-	_, ok := conn.(*tls.Conn)
-	return ok
+	return isTLSConn(conn)
 }
 
 // errNoAllowedRole is returned when per-user roles are on and the token
