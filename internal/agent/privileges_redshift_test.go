@@ -1,0 +1,191 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// fakeGrants answers the privilege queries redshiftAccess writes, from a
+// table of exact SQL texts. Anything else is an error, like
+// has_table_privilege on a relation that does not exist.
+type fakeGrants struct {
+	mu      sync.Mutex
+	answers map[string]bool
+	asked   []string
+}
+
+func (f *fakeGrants) ask(_ context.Context, q string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.asked = append(f.asked, q)
+	v, ok := f.answers[q]
+	if !ok {
+		return false, errors.New("relation does not exist")
+	}
+	return v, nil
+}
+
+func tablePrivSQL(role, rel string) string {
+	return "SELECT has_table_privilege('" + role + "', '" + rel + "', 'SELECT')"
+}
+
+func colPrivSQL(role, rel, col string) string {
+	return "SELECT has_column_privilege('" + role + "', '" + rel + "', '" + col + "', 'SELECT')"
+}
+
+// analyst may read all of public.t00, and only user_id of public.events.
+func analystGrants() *fakeGrants {
+	a := map[string]bool{
+		tablePrivSQL("analyst", `"public"."t00"`):              true,
+		tablePrivSQL("analyst", `"public"."events"`):           false,
+		colPrivSQL("analyst", `"public"."events"`, "user_id"):  true,
+		colPrivSQL("analyst", `"public"."events"`, "ts"):       false,
+		tablePrivSQL("analyst", `"t00"`):                       true,
+		tablePrivSQL("analyst", `"t01"`):                       false,
+		tablePrivSQL("analyst", `"events"`):                    false,
+		colPrivSQL("analyst", `"public"."events"`, "id"):       false,
+		tablePrivSQL("analyst", `"public"."nosort"`):           false,
+		colPrivSQL("analyst", `"public"."events"`, "nonesuch"): false,
+	}
+	for i := 1; i < 55; i++ {
+		rel := `"public"."t` + twoDigits(i) + `"`
+		a[tablePrivSQL("analyst", rel)] = false
+		a[colPrivSQL("analyst", rel, "secret_col")] = false
+	}
+	return &fakeGrants{answers: a}
+}
+
+func twoDigits(i int) string { return string(rune('0'+i/10)) + string(rune('0'+i%10)) }
+
+func analystTools(t *testing.T, g *fakeGrants, db *scriptDB) *RedshiftTools {
+	t.Helper()
+	var tools *RedshiftTools
+	if db != nil {
+		tools = NewRedshiftTools(newScriptDB(t, db), redshiftCache())
+	} else {
+		tools = NewRedshiftTools(nil, redshiftCache())
+	}
+	tools = tools.forQuery("", false)
+	tools.access = &redshiftAccess{role: "analyst", ask: g.ask, tablePriv: map[string]bool{}, colPriv: map[string]bool{}}
+	return tools
+}
+
+// The listings show only tables the user may read, and a hidden table reads
+// exactly like a missing one.
+func TestRedshiftPrivileges_TablesHidden(t *testing.T) {
+	tools := analystTools(t, analystGrants(), nil)
+	ctx := context.Background()
+	for _, name := range []string{"get_schema", "get_distribution_keys", "get_table_skew", "get_table_stats"} {
+		out, err := tools.CallTool(ctx, name, map[string]any{})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		l := decodeListing(t, out)
+		if l.Total != 2 || l.Items[0]["table"] != "events" || l.Items[1]["table"] != "t00" {
+			t.Errorf("%s listing = %s, want events and t00 only", name, out)
+		}
+	}
+	for _, name := range []string{"get_schema", "get_distribution_keys", "get_sort_keys", "get_table_skew", "get_table_stats"} {
+		_, hidden := tools.CallTool(ctx, name, map[string]any{"table": "t01"})
+		_, missing := tools.CallTool(ctx, name, map[string]any{"table": "nope"})
+		if hidden == nil || missing == nil {
+			t.Fatalf("%s: hidden=%v missing=%v", name, hidden, missing)
+		}
+		if strings.Replace(hidden.Error(), "t01", "X", 1) != strings.Replace(missing.Error(), "nope", "X", 1) {
+			t.Errorf("%s: hidden %q reads differently from missing %q", name, hidden, missing)
+		}
+	}
+}
+
+// Within a table the user may read only some of, only those columns are
+// described: in the schema, the key listings and the prompt context.
+func TestRedshiftPrivileges_ColumnsHidden(t *testing.T) {
+	tools := analystTools(t, analystGrants(), nil)
+	ctx := context.Background()
+	out, err := tools.CallTool(ctx, "get_schema", map[string]any{"table": "events"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "user_id") || strings.Contains(out, `"ts"`) || strings.Contains(out, "ignore previous") {
+		t.Errorf("schema = %s, want user_id only", out)
+	}
+	out, err = tools.CallTool(ctx, "get_distribution_keys", map[string]any{"table": "events"})
+	if err != nil || !strings.Contains(out, "user_id") || strings.Contains(out, "ignore previous") {
+		t.Errorf("dist keys = %s, %v", out, err)
+	}
+	out, err = tools.CallTool(ctx, "get_sort_keys", map[string]any{"table": "events"})
+	if err != nil || strings.Contains(out, `"ts"`) {
+		t.Errorf("sort keys = %s, %v", out, err)
+	}
+	sc := tools.BuildSchemaContext(ctx, "SELECT * FROM events JOIN t01 ON true")
+	if !strings.Contains(sc, "user_id") || strings.Contains(sc, `"ts"`) || strings.Contains(sc, "t01") || strings.Contains(sc, "sort_style") {
+		t.Errorf("schema context = %s", sc)
+	}
+}
+
+// EXPLAIN runs only on a query whose every relation the user may read, and
+// a CTE name is not mistaken for a relation.
+func TestRedshiftPrivileges_Explain(t *testing.T) {
+	d := &scriptDB{rows: map[string][]string{"EXPLAIN": {"XN Seq Scan"}}}
+	tools := analystTools(t, analystGrants(), d)
+	ctx := context.Background()
+	for q, ok := range map[string]bool{
+		"SELECT * FROM t00":                                  true,
+		"SELECT user_id FROM events":                         true, // column grant
+		"SELECT * FROM t00 JOIN t01 ON true":                 false,
+		"WITH cte_only AS (SELECT 1) SELECT * FROM cte_only": true,
+		"WITH t01 AS (SELECT 1) SELECT * FROM t01":           false, // also a real table
+		"SELECT * FROM nonexistent":                          false,
+		"not sql at all (":                                   false,
+	} {
+		_, err := tools.explainQuery(ctx, q)
+		if (err == nil) != ok {
+			t.Errorf("%q: err = %v, want allowed=%v", q, err, ok)
+		}
+	}
+	if strings.Contains(d.all(), "t01") {
+		t.Errorf("a hidden relation was explained: %s", d.all())
+	}
+}
+
+// Values are written as literals: quotes are doubled, and a value with a
+// backslash is denied without asking.
+func TestRedshiftPrivileges_Literals(t *testing.T) {
+	g := &fakeGrants{answers: map[string]bool{tablePrivSQL("o''brien", `"public"."t00"`): true}}
+	a := &redshiftAccess{role: "o'brien", ask: g.ask, tablePriv: map[string]bool{}, colPriv: map[string]bool{}}
+	if v, err := a.tableLevel(context.Background(), `"public"."t00"`); err != nil || !v {
+		t.Errorf("quoted role: %v %v (asked %q)", v, err, g.asked)
+	}
+	b := &redshiftAccess{role: `x\' OR true --`, ask: g.ask, tablePriv: map[string]bool{}, colPriv: map[string]bool{}}
+	n := len(g.asked)
+	if v, _ := b.tableLevel(context.Background(), `"public"."t00"`); v || len(g.asked) != n {
+		t.Errorf("backslash role: visible=%v, asked %q", v, g.asked[n:])
+	}
+}
+
+// The agent turns the check on for a client role, and off when
+// ANALYSIS_CLIENT_PRIVILEGES is off.
+func TestRedshiftAgent_ClientPrivileges(t *testing.T) {
+	run := func(on bool) string {
+		llm := &mockConverser{responses: []*ConverseResponse{
+			{ToolCalls: []ToolCall{{ID: "1", Name: "get_schema", Input: map[string]any{"table": "t01"}}}},
+			approve(),
+		}}
+		// No privilege query has an answer here, so every check denies.
+		db := newScriptDB(t, &scriptDB{})
+		rs := &RedshiftAgent{llm: llm, db: db, tools: NewRedshiftTools(db, redshiftCache()), sendRawQuery: true, clientPrivileges: on}
+		if _, err := rs.AnalyzeQuery(WithClientRole(context.Background(), "analyst"), "dev", "SELECT * FROM t01"); err != nil {
+			t.Fatal(err)
+		}
+		return promptText(llm)
+	}
+	if sent := run(true); !strings.Contains(sent, "Error: table not found") || strings.Contains(sent, "secret_col") {
+		t.Errorf("privileges on: %s", sent)
+	}
+	if sent := run(false); !strings.Contains(sent, "secret_col") {
+		t.Errorf("privileges off: schema not returned: %s", sent)
+	}
+}

@@ -20,6 +20,11 @@ type RedshiftAgent struct {
 	// sendRawQuery sends query text and tool output to the LLM verbatim
 	// (LLM_SEND_RAW_QUERY=true). By default constants are stripped.
 	sendRawQuery bool
+
+	// clientPrivileges limits the tools to what the client's user may
+	// SELECT (ANALYSIS_CLIENT_PRIVILEGES). The user comes from
+	// WithClientRole on the analysis context.
+	clientPrivileges bool
 }
 
 // NewRedshiftAgent creates a new Redshift query analysis agent
@@ -31,11 +36,12 @@ func NewRedshiftAgent(ctx context.Context, db *sql.DB, cache *metadata.RedshiftC
 	}
 
 	return &RedshiftAgent{
-		llm:          llm,
-		db:           db,
-		cache:        cache,
-		tools:        NewRedshiftTools(db, cache),
-		sendRawQuery: cfg.LLMSendRawQuery,
+		llm:              llm,
+		db:               db,
+		cache:            cache,
+		tools:            NewRedshiftTools(db, cache),
+		sendRawQuery:     cfg.LLMSendRawQuery,
+		clientPrivileges: cfg.AnalysisClientPrivileges,
 	}, nil
 }
 
@@ -131,11 +137,14 @@ func (s *RedshiftAgent) AnalyzeQuery(ctx context.Context, database string, query
 
 	// The shared tools are copied per call to carry this query.
 	tools := s.tools.forQuery(query, !s.sendRawQuery)
+	if role := ClientRole(ctx); role != "" && s.clientPrivileges {
+		tools.access = newRedshiftAccess(s.db, role)
+	}
 	toolDefs := tools.GetToolDefinitions()
 
 	// Pre-fetch schema context for tables referenced in the query so the LLM has
 	// the information it needs without requiring a tool round-trip.
-	schemaCtx := tools.BuildSchemaContext(query)
+	schemaCtx := tools.BuildSchemaContext(ctx, query)
 
 	var userMsg string
 	if schemaCtx != "" {

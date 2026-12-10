@@ -159,22 +159,34 @@ func (a *relationAccess) columnsVisible(ctx context.Context, rel string, cols []
 	return out, nil
 }
 
-// queryRelations lists the relations a statement reads, as regclass text,
-// resolved the way EXPLAIN will resolve them on the service account's
-// session. Unqualified names that match a CTE of the statement are returned
-// separately: they are checked only if they also resolve to a real relation.
-func queryRelations(query string) (rels, cteShadowed []string, err error) {
+// relRef is a relation a statement reads, as written in it.
+type relRef struct {
+	catalog, schema, name string
+	// cteShadowed: unqualified and matching a CTE of the statement, so it
+	// may name the CTE rather than a relation.
+	cteShadowed bool
+}
+
+// text renders the reference as regclass text.
+func (r relRef) text() string {
+	if r.catalog != "" {
+		return pgx.Identifier{r.catalog, r.schema, r.name}.Sanitize()
+	}
+	return relName(r.schema, r.name)
+}
+
+// queryRelationRefs lists the distinct relations a statement reads.
+func queryRelationRefs(query string) ([]relRef, error) {
 	tree, err := pg_query.ParseToJSON(query)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var root any
 	if err := json.Unmarshal([]byte(tree), &root); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	ctes := map[string]bool{}
-	type rv struct{ cat, schema, name string }
-	var found []rv
+	var found []relRef
 	var walk func(v any)
 	walk = func(v any) {
 		switch n := v.(type) {
@@ -192,7 +204,7 @@ func queryRelations(query string) (rels, cteShadowed []string, err error) {
 						cat, _ := m["catalogname"].(string)
 						schema, _ := m["schemaname"].(string)
 						name, _ := m["relname"].(string)
-						found = append(found, rv{cat, schema, name})
+						found = append(found, relRef{catalog: cat, schema: schema, name: name})
 					}
 				}
 				walk(child)
@@ -205,22 +217,33 @@ func queryRelations(query string) (rels, cteShadowed []string, err error) {
 	}
 	walk(root)
 	seen := map[string]bool{}
+	var out []relRef
 	for _, f := range found {
-		var r string
-		switch {
-		case f.cat != "":
-			r = pgx.Identifier{f.cat, f.schema, f.name}.Sanitize()
-		default:
-			r = relName(f.schema, f.name)
-		}
+		r := f.text()
 		if seen[r] {
 			continue
 		}
 		seen[r] = true
-		if f.schema == "" && f.cat == "" && ctes[f.name] {
-			cteShadowed = append(cteShadowed, r)
+		f.cteShadowed = f.schema == "" && f.catalog == "" && ctes[f.name]
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+// queryRelations lists the relations a statement reads, as regclass text,
+// resolved the way EXPLAIN will resolve them on the service account's
+// session. Unqualified names that match a CTE of the statement are returned
+// separately: they are checked only if they also resolve to a real relation.
+func queryRelations(query string) (rels, cteShadowed []string, err error) {
+	refs, err := queryRelationRefs(query)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, r := range refs {
+		if r.cteShadowed {
+			cteShadowed = append(cteShadowed, r.text())
 		} else {
-			rels = append(rels, r)
+			rels = append(rels, r.text())
 		}
 	}
 	return rels, cteShadowed, nil
