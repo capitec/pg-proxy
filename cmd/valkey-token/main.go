@@ -88,7 +88,7 @@ func main() {
 	}
 
 	// Generate IAM auth token
-	token, err := generateIAMToken(ctx, awsCfg, parsedURL.Host, parsedURL.Port, cfg.ValkeyIAMUsername, cfg.ValkeyCacheName)
+	token, err := generateIAMToken(ctx, awsCfg, cfg.ValkeyIAMUsername, cfg.ValkeyCacheName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to generate IAM token: %v\n", err)
 		os.Exit(1)
@@ -234,7 +234,7 @@ func loadAWSConfig(ctx context.Context, cfg *config.Config) (awsConfig, error) {
 }
 
 // generateIAMToken generates an IAM authentication token for ElastiCache/Valkey
-func generateIAMToken(ctx context.Context, awsCfg awsConfig, host, port, username, cacheName string) (string, error) {
+func generateIAMToken(ctx context.Context, awsCfg awsConfig, username, cacheName string) (string, error) {
 	// Get AWS credentials
 	creds, err := awsCfg.Credentials.Retrieve(ctx)
 	if err != nil {
