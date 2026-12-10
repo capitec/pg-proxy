@@ -2243,6 +2243,10 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	// sender also selects on done, and the writer exits on done.
 	noteDeadlineErr(clientConn.SetReadDeadline(time.Now()))
 	noteDeadlineErr(serverConn.SetReadDeadline(time.Now()))
+	// The client reader can be blocked writing to a backend that has stopped
+	// reading (it is streaming results to a client that has gone): a write
+	// deadline unblocks it too, or wg.Wait never returns.
+	noteDeadlineErr(serverConn.SetWriteDeadline(time.Now()))
 	wg.Wait() // Wait for all goroutines to finish
 	return closeReason
 }
@@ -2591,9 +2595,11 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	// Cleanup
 	noteDeadlineErr(clientConn.SetReadDeadline(time.Now()))
 	noteDeadlineErr(fastConn.SetReadDeadline(time.Now()))
+	// See proxyQueryPhase: a write into a backend that stopped reading.
+	noteDeadlineErr(fastConn.SetWriteDeadline(time.Now()))
 	shuntMu.Lock()
 	if shuntConn != nil {
-		noteDeadlineErr(shuntConn.SetReadDeadline(time.Now()))
+		noteDeadlineErr(shuntConn.SetDeadline(time.Now()))
 		_ = shuntConn.Close()
 	}
 	shuntMu.Unlock()
