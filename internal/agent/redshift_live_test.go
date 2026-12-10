@@ -3,10 +3,13 @@ package agent
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"pgproxy/internal/metadata"
 )
@@ -78,8 +81,13 @@ func TestRedshiftLive_Access(t *testing.T) {
 			t.Errorf("tableLevel(%s) = %v, %v; want %v", rel, got, err, want)
 		}
 	}
-	if _, err := a.tableLevel(ctx, `"pgproxy_it"."nonesuch"`); err == nil {
-		t.Error("a missing relation did not fail the check")
+	// scannedNamesVisible skips a name only on these two codes.
+	for rel, code := range map[string]string{`"pgproxy_it"."nonesuch"`: "42P01", "nonesuch": "42P01", "no_schema.t": "3F000"} {
+		_, err := a.tableLevel(ctx, rel)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != code {
+			t.Errorf("tableLevel(%s) error = %v, want SQLSTATE %s", rel, err, code)
+		}
 	}
 	if !a.columnLevel(ctx, `"pgproxy_it"."t_cols"`, "user_id") || a.columnLevel(ctx, `"pgproxy_it"."t_cols"`, "ts") {
 		t.Error("column grants on t_cols not as granted")
@@ -142,6 +150,12 @@ func TestRedshiftLive_Tools(t *testing.T) {
 		"SELECT * FROM pgproxy_it.t_open JOIN pgproxy_it.t_hidden USING (id)": false,
 		"SELECT 1 FROM pgproxy_it.t_open; SELECT 1":                           false,
 		"SELECT * FROM pgproxy_it.nonesuch":                                   false,
+		// Redshift-only syntax PostgreSQL cannot parse: checked from the
+		// scanned names instead of the parse tree.
+		"SELECT APPROXIMATE COUNT(DISTINCT id) FROM pgproxy_it.t_open":                                               true,
+		"SELECT APPROXIMATE COUNT(DISTINCT user_id) FROM pgproxy_it.t_cols":                                          true,
+		"SELECT APPROXIMATE COUNT(DISTINCT id) FROM pgproxy_it.t_hidden":                                             false,
+		"SELECT APPROXIMATE COUNT(DISTINCT o.id) FROM pgproxy_it.t_open o JOIN pgproxy_it.t_hidden h ON o.id = h.id": false,
 	} {
 		plan, err := tools.explainQuery(ctx, q)
 		if (err == nil) != ok {
