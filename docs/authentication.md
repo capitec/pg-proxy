@@ -1,308 +1,173 @@
-# PostgreSQL Proxy Authentication Design
+# Authentication
 
-## Overview
+PGProxy authenticates clients in one of two modes, chosen by `OIDC_AUTH`:
 
-The proxy implements **pass-through authentication**, where client credentials are validated against the real PostgreSQL backend. This maintains PostgreSQL's native security model while adding query analysis capabilities.
+| Mode | `OIDC_AUTH` | Who the backend sees |
+|------|-------------|----------------------|
+| Password (pass-through) | `false` (default) | The client's own PostgreSQL user |
+| JWT / OIDC (Keycloak, EntraID) | `true` | The service account in `PG_BACKEND_URL`, optionally `SET ROLE` to a per-user role |
 
-## Architecture
+Every client connection gets its own backend connection. There is no connection
+pool for client sessions. `PG_BACKEND_URL` is required in both modes. It names
+the backend host and gives the credentials for the proxy's own connections
+(metadata for analysis, and the reporter when `REPORTER_DB_URL` is unset).
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                              Client (psql)                                  │
-│                         user: alice, pass: ****                             │
-└─────────────────────────────────┬───────────────────────────────────────────┘
-                                  │
-                                  │ 1. Connect with credentials
-                                  ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           PROXY (:5432)                                     │
-│  ┌───────────────────────────────────────────────────────────────────────┐  │
-│  │                     Authentication Handler                            │  │
-│  │                                                                       │  │
-│  │  1. Receive username/password from client                             │  │
-│  │  2. Attempt connection to real PostgreSQL with those credentials      │  │
-│  │  3. If connection succeeds → auth passes, store connection            │  │
-│  │  4. If connection fails → reject client with auth error               │  │
-│  └───────────────────────────────────────────────────────────────────────┘  │
-│                                  │                                          │
-│                                  │ 2. Validate credentials                  │
-│                                  ▼                                          │
-│  ┌───────────────────────────────────────────────────────────────────────┐  │
-│  │                     Connection Pool (per user)                        │  │
-│  │                                                                       │  │
-│  │  alice@db1 ──────► [conn1, conn2, conn3]                              │  │
-│  │  bob@db1   ──────► [conn1, conn2]                                     │  │
-│  │  alice@db2 ──────► [conn1]                                            │  │
-│  └───────────────────────────────────────────────────────────────────────┘  │
-│                                  │                                          │
-│                                  │ 3. Use pooled connection                 │
-│                                  ▼                                          │
-│  ┌───────────────────────────────────────────────────────────────────────┐  │
-│  │                     Query Handler                                     │  │
-│  │                                                                       │  │
-│  │  1. Check approval cache (keyed by query fingerprint)                 │  │
-│  │  2. If not cached → send to LLM for analysis                          │  │
-│  │  3. Execute approved queries using user's pooled connection           │  │
-│  │  4. Return results to client                                          │  │
-│  └───────────────────────────────────────────────────────────────────────┘  │
-└─────────────────────────────────┬───────────────────────────────────────────┘
-                                  │
-                                  │ 4. Query execution
-                                  ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                        Real PostgreSQL (:5433)                              │
-│                                                                             │
-│  Users: alice, bob, carol                                                   │
-│  Databases: db1, db2                                                        │
-│  Permissions: Standard PostgreSQL GRANT/REVOKE                              │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
+Code: `internal/proxy/proxy.go` (startup phases), `internal/proxy/session_policy.go`,
+`internal/auth/keycloak.go`, `internal/config/config.go`.
 
-## Authentication Flow
-
-### 1. Initial Connection
+## Password mode (default)
 
 ```
-Client                          Proxy                         PostgreSQL
-  │                               │                               │
-  │──── StartupMessage ──────────►│                               │
-  │     (user, database)          │                               │
-  │                               │                               │
-  │◄─── AuthenticationMD5 ────────│                               │
-  │     (request password)        │                               │
-  │                               │                               │
-  │──── PasswordMessage ─────────►│                               │
-  │     (hashed password)         │                               │
-  │                               │──── Connect ─────────────────►│
-  │                               │     (user, pass, database)    │
-  │                               │                               │
-  │                               │◄─── AuthenticationOk ─────────│
-  │                               │     (credentials valid)       │
-  │                               │                               │
-  │◄─── AuthenticationOk ─────────│                               │
-  │     (proxy accepts client)    │                               │
-  │                               │                               │
-  │◄─── ReadyForQuery ────────────│                               │
-  │                               │                               │
+Client ──startup(user, database)──► Proxy ──same startup──► PostgreSQL
+Client ◄──auth challenge──────────── Proxy ◄──auth challenge── PostgreSQL
+Client ──password / SCRAM reply────► Proxy ──forwarded──────► PostgreSQL
+                                     ... until ReadyForQuery
 ```
 
-### 2. Failed Authentication
+- The proxy relays the startup and authentication messages byte for byte until
+  `ReadyForQuery`, so PostgreSQL checks the client's credentials and applies
+  its own `GRANT`s. The proxy holds no user list.
+- Supported backend methods: trust, cleartext password, SCRAM-SHA-256 and MD5.
+- **MD5 is refused** unless `ALLOW_MD5_AUTH=true`. The client gets
+  "MD5 authentication not permitted".
+- When the proxy terminates client TLS, it removes `SCRAM-SHA-256-PLUS` from the
+  backend's mechanism list and rewrites the channel-binding flags. Channel
+  binding cannot work across a TLS-terminating proxy. Plain `SCRAM-SHA-256` is
+  unaffected.
+- In shunt mode the connection to the shunt node logs in with the credentials
+  in `SHUNT_NODE_URL`, not the client's.
+
+## JWT / OIDC mode
 
 ```
-Client                          Proxy                         PostgreSQL
-  │                               │                               │
-  │──── StartupMessage ──────────►│                               │
-  │──── PasswordMessage ─────────►│                               │
-  │                               │──── Connect ─────────────────►│
-  │                               │                               │
-  │                               │◄─── ErrorResponse ────────────│
-  │                               │     (invalid credentials)     │
-  │                               │                               │
-  │◄─── ErrorResponse ────────────│                               │
-  │     "authentication failed"   │                               │
-  │                               │                               │
+Client ──(TLS)──startup(user, database)──► Proxy
+Client ◄──AuthenticationCleartextPassword── Proxy
+Client ──password = <JWT>─────────────────► Proxy ── verify against cached JWKS
+Client ◄──AuthenticationOk──────────────── Proxy
+                                           Proxy ──startup(service account, client's database,
+                                                    application_name=jwt:<user>)──► PostgreSQL
+                                           Proxy ──[SET ROLE <mapped role>]────────► PostgreSQL
 ```
 
-## Security Properties
+1. **TLS first.** The token is a bearer credential. The proxy asks for it only
+   over a TLS connection. `OIDC_AUTH=true` fails at startup unless
+   `TLS_ENABLED=true`. `ALLOW_JWT_WITHOUT_TLS=true` overrides this; use it only
+   when TLS is terminated in front of the proxy. A plaintext client is refused
+   with "TLS is required for JWT authentication".
+2. **Token as password.** The proxy sends `AuthenticationCleartextPassword`, and
+   the client sends the access token as its password (for example
+   `PGPASSWORD=$TOKEN`).
+3. **Local verification.** The proxy does not call the IdP for each token. It
+   fetches the discovery document (`OIDC_DISCOVERY_URL`) and the JWKS at
+   startup, and verifies the token locally:
+   - signature with RS256, RS384 or RS512 only, and a `kid` header is required;
+   - `iss` must equal the discovery issuer, or `OIDC_ISSUER_OVERRIDE` if set
+     (needed for EntraID, where tokens carry `sts.windows.net`);
+   - `exp` is required; `nbf` and `iat` are checked, with a small leeway;
+   - `aud` must contain one of `OIDC_AUDIENCE` (required);
+   - `typ`, if present, must be `Bearer` (ID and refresh tokens are refused);
+     `azp`, if present, must equal `OIDC_CLIENT_ID` when that is set.
+   - The discovery and `jwks_uri` URLs must be https.
+     `OIDC_ALLOW_HTTP_DISCOVERY=true` allows plain http, for development only.
+     Redirects may not change host or drop to http.
+   - An unknown `kid` triggers a JWKS refetch, at most once every 30 seconds.
+4. **Roles.** If `OIDC_ALLOWED_ROLES` is set, the token must hold at least one
+   of these roles. Roles are read from `realm_access.roles`, the top-level
+   `roles` claim (EntraID app roles), and
+   `resource_access[OIDC_CLIENT_ID].roles`. When `OIDC_CLIENT_ID` is unset, the
+   first audience is used instead.
+5. **Identity.** The user is the first of: verified `email`, `upn`,
+   `preferred_username`, `sub`. An unverified email is skipped. A token with
+   none of these is refused.
+6. **Backend login.** The client's username is replaced with the service
+   account from `PG_BACKEND_URL`, which also supplies the password. **The client's
+   database is kept.** It is checked against `OIDC_ALLOWED_DATABASES` when that
+   is set. When it is unset, a startup warning says JWT users can reach any
+   database the service account can. `application_name` is set to `jwt:<user>`
+   (truncated to 63 bytes) for `pg_stat_activity` and audit logs. Only ordinary
+   session parameters are forwarded (`application_name`, `client_encoding`,
+   `DateStyle`, `TimeZone`, `IntervalStyle`, `extra_float_digits`,
+   `search_path`). `options`, `replication` and anything else are dropped.
+   `search_path` is also dropped when masking is on.
+7. **Session cache.** A validated token is cached by its SHA-256 hash until its
+   `exp`, capped at 5 minutes, so IdP-side revocation takes effect within
+   that window.
+8. **Session lifetime.** The session is closed with FATAL `57P01` ("access
+   token expired") at the token's `exp`, or sooner after `MAX_SESSION_LIFETIME`
+   (0, the default, means at `exp`).
 
-### What's Preserved
+### Per-user roles
 
-| Property | Description |
-|----------|-------------|
-| **User isolation** | Each client authenticates as themselves; queries run with their permissions |
-| **Permission model** | PostgreSQL's GRANT/REVOKE system remains authoritative |
-| **Password security** | Proxy never stores passwords; only validates them once |
-| **Database access** | Users can only access databases they have permission for |
-| **Audit trail** | PostgreSQL logs show the actual user executing queries |
+By default every JWT user shares the service account's role. In that mode the
+proxy refuses server-activity views (`pg_stat_activity`, `pg_stat_statements`)
+and the backend signal functions, because these would expose or affect other
+users' sessions.
 
-### What's Added
+To run each session as its own role:
 
-| Property | Description |
-|----------|-------------|
-| **Query analysis** | All queries pass through LLM before execution |
-| **Query caching** | Approved/rejected decisions cached to reduce LLM calls |
-| **DDL monitoring** | Schema changes trigger metadata cache refresh |
+| Variable | Meaning |
+|----------|---------|
+| `OIDC_ROLE_CLAIM` | Token claim whose value (string or array) selects the role |
+| `OIDC_ROLE_MAP` | Optional `claimvalue=pgrole,...`; an unmapped value is used as the role name |
+| `OIDC_ALLOWED_PG_ROLES` | Required allowlist of roles the proxy may `SET ROLE` to |
 
-## Connection Pooling
+The first claim value that maps to an allowed role wins. A token with no
+allowed role is refused at login. After the backend login the proxy runs
+`SET ROLE "<role>"`, and the client may not change the role later. The service
+account must be a member of every role in the allowlist.
 
-Each authenticated user gets their own connection pool:
+JWT sessions may not run `DO` blocks, or send `FunctionCall` protocol messages,
+because neither can be analysed or masked.
 
-```go
-type ConnectionPool struct {
-    mu    sync.RWMutex
-    pools map[string]*UserPool  // key: "user@database"
-}
-
-type UserPool struct {
-    conns    chan *sql.Conn
-    maxConns int
-    connStr  string  // Built from user's credentials
-}
-```
-
-### Pool Key Format
-
-```
-{username}@{database}
-```
-
-Examples:
-- `alice@production`
-- `bob@analytics`
-- `readonly@production`
-
-### Connection Lifecycle
-
-1. **First query**: Create pool, establish connection
-2. **Subsequent queries**: Reuse pooled connection
-3. **Idle timeout**: Close connections after 10 minutes of inactivity
-4. **Max connections**: Limit per user (default: 5)
-
-## Configuration
-
-### Environment Variables
+### Configuration
 
 ```bash
-# Backend PostgreSQL (only host:port, no credentials)
-PG_HOST=localhost
-PG_PORT=5433
+OIDC_AUTH=true
+OIDC_DISCOVERY_URL=https://keycloak.example.com/realms/myrealm/.well-known/openid-configuration
+OIDC_AUDIENCE=pgproxy                  # required; comma-separated
+OIDC_CLIENT_ID=pgproxy                 # client-role lookup and azp check
+OIDC_ALLOWED_ROLES=db_reader,analyst   # optional
+OIDC_ALLOWED_DATABASES=analytics,civic_qa
+# OIDC_ISSUER_OVERRIDE=https://sts.windows.net/<tenant-id>/   # EntraID
+# OIDC_CERT_PATH=/etc/pgproxy/idp-ca.pem                       # private IdP CA
+# OIDC_ROLE_CLAIM=pg_role
+# OIDC_ALLOWED_PG_ROLES=reader,analyst
+# MAX_SESSION_LIFETIME=8h
 
-# Proxy listen address
-PROXY_LISTEN=:5432
+TLS_ENABLED=true
+TLS_CERT_PATH=/etc/pgproxy/server.crt
+TLS_KEY_PATH=/etc/pgproxy/server.key
 
-# Connection pool settings
-POOL_MAX_CONNS_PER_USER=5
-POOL_IDLE_TIMEOUT=10m
-
-# SSL/TLS (optional)
-PROXY_TLS_CERT=/path/to/cert.pem
-PROXY_TLS_KEY=/path/to/key.pem
+# Service account; verify the backend certificate
+PG_BACKEND_URL=postgres://pgproxy_service:secret@db.internal:5432/postgres?sslmode=verify-full
 ```
 
-### No Hardcoded Credentials
-
-The proxy does NOT have a `PG_BACKEND_URL` with embedded credentials. Instead:
-
-```go
-// OLD (insecure)
-connStr = "postgres://admin:secret@localhost:5433/mydb"
-
-// NEW (pass-through)
-func buildConnString(user, pass, database string) string {
-    return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable",
-        url.QueryEscape(user),
-        url.QueryEscape(pass),
-        cfg.PGHost,
-        cfg.PGPort,
-        url.QueryEscape(database),
-    )
-}
-```
-
-## Implementation Notes
-
-### psql-wire Authentication Callback
-
-```go
-server, err := wire.NewServer(
-    wire.Port(5432),
-    wire.Auth(wire.CleartextPassword(validateCredentials)),
-)
-
-func validateCredentials(ctx context.Context, username, password string) (bool, error) {
-    // Get database from startup parameters
-    database := wire.DatabaseFromContext(ctx)
-
-    // Try to connect to real PostgreSQL
-    connStr := buildConnString(username, password, database)
-    conn, err := sql.Open("postgres", connStr)
-    if err != nil {
-        return false, nil  // Auth failed
-    }
-
-    if err := conn.Ping(); err != nil {
-        conn.Close()
-        return false, nil  // Auth failed
-    }
-
-    // Store connection for this session
-    pool.Add(username, database, conn)
-    return true, nil  // Auth succeeded
-}
-```
-
-### Session Context
-
-Each client session carries authentication context:
-
-```go
-type SessionContext struct {
-    Username string
-    Database string
-    PoolKey  string
-    ConnectedAt time.Time
-}
-```
-
-## Supported Authentication Methods
-
-| Method | Support | Notes |
-|--------|---------|-------|
-| `trust` | Yes | No password required |
-| `password` | Yes | Cleartext (not recommended) |
-| `md5` | Yes | Hashed password |
-| `scram-sha-256` | Planned | PostgreSQL 10+ default |
-| `cert` | Planned | Client certificate |
-| `gss` | No | Kerberos not supported |
-| `ldap` | No | Use PostgreSQL's native LDAP |
-
-## Limitations
-
-1. **Single backend**: All users connect to the same PostgreSQL instance
-2. **No connection multiplexing**: Each user gets dedicated connections
-3. **Session state**: SET commands affect only that user's connections
-4. **Prepared statements**: Cached per-connection, not globally
-
-## Migration from Current Design
-
-### Before (No Auth)
-
-```go
-// main.go
-realDB, err = sql.Open("postgres", os.Getenv("PG_BACKEND_URL"))
-wire.ListenAndServe(":5432", handler)
-```
-
-### After (Pass-through Auth)
-
-```go
-// main.go
-server, err := wire.NewServer(
-    wire.Port(5432),
-    wire.Auth(wire.CleartextPassword(validateCredentials)),
-    wire.SimpleQuery(handler),
-)
-server.ListenAndServe()
-```
-
-## Testing Authentication
+Client:
 
 ```bash
-# Should succeed (valid user)
-psql -h localhost -p 5432 -U alice -d mydb
-Password: ****
-mydb=>
-
-# Should fail (wrong password)
-psql -h localhost -p 5432 -U alice -d mydb
-Password: wrong
-psql: error: connection refused: authentication failed
-
-# Should fail (unknown user)
-psql -h localhost -p 5432 -U nobody -d mydb
-psql: error: connection refused: authentication failed
-
-# Should fail (no access to database)
-psql -h localhost -p 5432 -U alice -d restricted_db
-psql: error: connection refused: permission denied for database
+PGPASSWORD="$ACCESS_TOKEN" psql "host=proxy.example.com dbname=analytics user=alice sslmode=verify-full sslrootcert=ca.crt"
 ```
+
+The `user` the client sends is ignored for authorisation. Only the token's
+identity is used.
+
+## Backend credentials for the proxy's own connections
+
+The proxy opens its own service-account connections for metadata and analysis,
+for the reporter, and in JWT mode for each client's backend login. Clients in
+password mode never use these credentials.
+
+- **Password** in `PG_BACKEND_URL`. In JWT mode, if the backend asks for a
+  cleartext password over a non-TLS link, the proxy refuses unless
+  `ALLOW_INSECURE_BACKEND_PASSWORD=true`.
+- **RDS/Aurora IAM** (`PG_IAM_AUTH=true`, `PG_IAM_USERNAME`, `PG_AWS_REGION`,
+  optional `PG_ASSUME_ROLE_*`). This covers the metadata/analysis and reporter
+  pools only, with a fresh 15-minute token for each new physical connection.
+  The JWT-mode backend login still uses the password in `PG_BACKEND_URL`.
+  `sslmode` is upgraded to `verify-full` unless it is already `verify-ca` or
+  `verify-full`.
+- **Redshift IAM** (`REDSHIFT_IAM_AUTH=true`, `REDSHIFT_IAM_USERNAME`,
+  `REDSHIFT_AWS_REGION`, `REDSHIFT_CLUSTER_ID`, optional `REDSHIFT_DB_NAME`,
+  `REDSHIFT_ASSUME_ROLE_*`). `REDSHIFT_SSLMODE` defaults to `verify-full`.
+
+See [TLS setup](tls-setup.md) for client and backend certificates.

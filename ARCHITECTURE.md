@@ -24,7 +24,7 @@ flowchart TB
         end
 
         subgraph "AI Analysis Engine"
-            Claude[Claude AI<br/>AWS Bedrock]
+            Claude[Claude AI<br/>via Portkey gateway]
             QueryAnalyzer[Query Analyzer]
             Cache[Redis/Valkey Cache]
         end
@@ -83,7 +83,7 @@ flowchart LR
     subgraph "PGProxy Internal Architecture"
         subgraph "Network Layer"
             Listener[TCP Listener<br/>Port 5432]
-            ConnPool[Connection Pool<br/>Max 1000 concurrent]
+            ConnPool[Connection Limiter<br/>Max 1000 concurrent]
         end
 
         subgraph "Protocol Handler"
@@ -94,7 +94,7 @@ flowchart LR
         subgraph "Authentication Module"
             AuthHandler[Authentication Handler]
             JWTValidator[JWT Validator]
-            StandardAuth[Standard PG Auth<br/>SCRAM/MD5/Cleartext]
+            StandardAuth[Standard PG Auth<br/>SCRAM/Cleartext<br/>MD5 only if ALLOW_MD5_AUTH]
         end
 
         subgraph "Query Processing Engine"
@@ -114,13 +114,12 @@ flowchart LR
         end
 
         subgraph "Backend Management"
-            ConnManager[Connection Manager]
-            LoadBalancer[Load Balancer]
-            HealthChecker[Health Checker]
+            ConnManager[Connection Manager<br/>one backend connection per client]
+            HealthChecker[Health Endpoints<br/>/health, /ready]
         end
 
         subgraph "External Integrations"
-            AIClient[AI Client<br/>AWS Bedrock/Claude]
+            AIClient[AI Client<br/>Portkey gateway/Claude]
             CacheClient[Cache Client<br/>Redis/Valkey]
             ConfigManager[Configuration Manager]
         end
@@ -144,7 +143,6 @@ flowchart LR
     QueryRouter --> AuditLogger
 
     QueryRouter --> ConnManager
-    ConnManager --> LoadBalancer
     ConnManager --> HealthChecker
 
     QueryRouter --> AIClient
@@ -171,39 +169,40 @@ sequenceDiagram
 
     Note over Client, PostgreSQL: JWT Authentication Flow
 
-    Client->>PGProxy: Connection Request (startup message)
-    PGProxy->>PGProxy: Parse startup parameters
+    Note over PGProxy, Keycloak: At startup, and on an unknown kid (at most once per 30s), fetch the discovery document and JWKS keys
 
-    alt JWT Token Present
-        PGProxy->>Cache: Check cached token validation
-        alt Cache Hit
-            Cache-->>PGProxy: Cached validation result
-        else Cache Miss
-            PGProxy->>Keycloak: Validate JWT token
-            Keycloak-->>PGProxy: Token validation response
-            PGProxy->>Cache: Store validation result
-        end
+    Client->>PGProxy: SSLRequest
+    PGProxy-->>Client: S, then TLS handshake (without TLS the JWT is refused unless ALLOW_JWT_WITHOUT_TLS)
+    Client->>PGProxy: StartupMessage (user, database, parameters)
+    PGProxy-->>Client: AuthenticationCleartextPassword
+    Client->>PGProxy: PasswordMessage (the JWT)
 
-        alt Valid JWT
-            PGProxy->>PostgreSQL: Connect with validated credentials
-            PostgreSQL-->>PGProxy: Authentication success
-            PGProxy-->>Client: AuthenticationOK
-            PGProxy-->>Client: ReadyForQuery
-        else Invalid JWT
-            PGProxy-->>Client: AuthenticationFailed
-            PGProxy->>PGProxy: Close connection
+    PGProxy->>Cache: Check session cache (token hash)
+    alt Cache Hit
+        Cache-->>PGProxy: Cached claims (kept until token expiry, at most 5 minutes)
+    else Cache Miss
+        PGProxy->>PGProxy: Verify signature locally against cached JWKS (RS256/384/512)
+        PGProxy->>PGProxy: Check iss, exp, nbf, iat, aud, typ, azp and OIDC_ALLOWED_ROLES
+        PGProxy->>Cache: Store result
+    end
+
+    alt Valid JWT and database allowed by OIDC_ALLOWED_DATABASES
+        PGProxy->>PostgreSQL: Startup as the PG_BACKEND_URL service account, client's database, application_name=jwt:user
+        PostgreSQL-->>PGProxy: Authentication success
+        opt OIDC_ROLE_CLAIM set
+            PGProxy->>PostgreSQL: SET ROLE to the mapped role (must be in OIDC_ALLOWED_PG_ROLES)
         end
-    else No JWT Token
-        PGProxy->>PGProxy: Fall back to standard auth
-        PGProxy->>PostgreSQL: Forward auth request
-        PostgreSQL-->>PGProxy: Auth challenge (SCRAM/MD5)
-        PGProxy-->>Client: Forward auth challenge
-        Client->>PGProxy: Auth response
-        PGProxy->>PostgreSQL: Forward auth response
-        PostgreSQL-->>PGProxy: Auth result
-        PGProxy-->>Client: Forward auth result
+        PGProxy-->>Client: AuthenticationOK
+        PGProxy-->>Client: ReadyForQuery
+    else Invalid JWT or database not allowed
+        PGProxy-->>Client: ErrorResponse (authentication failed)
+        PGProxy->>PGProxy: Close connection
     end
 ```
+
+With `OIDC_AUTH=true` every client must present a JWT; there is no fallback to
+password authentication. With `OIDC_AUTH=false` the startup and authentication
+exchange is relayed between client and backend (see the two-phase flow below).
 
 ### Shunt Mode Query Routing
 
@@ -220,6 +219,10 @@ sequenceDiagram
 
     Client->>PGProxy: SQL Query
     PGProxy->>PGProxy: Parse and fingerprint query
+
+    alt Write or transaction control (INSERT/UPDATE/DELETE, BEGIN, ...)
+        PGProxy-->>Client: ErrorResponse P0001 (refused in shunt mode)
+    end
 
     PGProxy->>Cache: Check query analysis cache
     alt Cache Hit
@@ -240,11 +243,13 @@ sequenceDiagram
         ShuntDB-->>PGProxy: Query results
         PGProxy-->>Client: Return results
         Note over PGProxy: Shunt path - protects fast database
-    else Analysis Fails (Fail-Open)
-        Note over PGProxy: Safety mechanism - when in doubt, allow
+    else Analysis Fails, ANALYSIS_FAILURE_MODE=open (default)
+        Note over PGProxy: Fail-open - when in doubt, allow
         PGProxy->>FastDB: Execute query on fast database
         FastDB-->>PGProxy: Query results
         PGProxy-->>Client: Return results
+    else Analysis Fails, ANALYSIS_FAILURE_MODE=closed
+        PGProxy-->>Client: ErrorResponse (query refused)
     end
 
     Note over PGProxy, Cache: Audit trail logged for all decisions
@@ -263,20 +268,20 @@ sequenceDiagram
     Note over Client, ConfigStore: Data Masking Query Flow
 
     Client->>PGProxy: Original SQL Query
-    PGProxy->>ConfigStore: Check table masking rules
+    PGProxy->>AST_Parser: Parse SQL into AST
+    AST_Parser-->>PGProxy: Abstract Syntax Tree (a parse error refuses the query)
+    PGProxy->>ConfigStore: Look up masking rules for the tables the AST references
     ConfigStore-->>PGProxy: Masking configuration for tables
 
     alt Query Contains Masked Tables
-        PGProxy->>AST_Parser: Parse SQL into AST
-        AST_Parser-->>PGProxy: Abstract Syntax Tree
-
         PGProxy->>PGProxy: Analyze AST for SELECT columns
         PGProxy->>PGProxy: Apply masking rules to AST nodes
 
-        Note over PGProxy: Examples of masking transformations:
-        Note over PGProxy: email -> CONCAT(LEFT(email, 3), '***')
-        Note over PGProxy: ssn -> 'XXX-XX-' || RIGHT(ssn, 4)
-        Note over PGProxy: credit_card -> REGEXP_REPLACE(card, '.(?=.{4})', '*', 'g')
+        Note over PGProxy: Examples (internal/masking/expressions.go), each inside CASE WHEN col IS NULL THEN NULL ELSE ... END:
+        Note over PGProxy: full -> '***'
+        Note over PGProxy: first_n_chars -> CONCAT(LEFT(col::TEXT, 3), '***')
+        Note over PGProxy: last_n_chars -> CONCAT('***', RIGHT(col::TEXT, 4))
+        Note over PGProxy: hash -> LEFT(MD5(col::TEXT), 8)
 
         PGProxy->>AST_Parser: Generate rewritten SQL from modified AST
         AST_Parser-->>PGProxy: Rewritten SQL with masking functions
@@ -285,14 +290,14 @@ sequenceDiagram
         PostgreSQL-->>PGProxy: Masked results
         PGProxy-->>Client: Return masked data
 
-        Note over PGProxy: Audit log: Original query + rewritten query + user
+        Note over PGProxy: Debug-level log "query masked" (no user field)
     else Query Has No Masked Tables
         PGProxy->>PostgreSQL: Execute original query (passthrough)
         PostgreSQL-->>PGProxy: Unmodified results
         PGProxy-->>Client: Return original data
     end
 
-    Note over PGProxy, ConfigStore: All masking operations logged for compliance
+    Note over PGProxy, ConfigStore: A query masking cannot prove safe is forwarded and logged (MASKING_UNSAFE_MODE=allow) or refused (refuse)
 ```
 
 ### Two-Phase Proxy Connection Flow
@@ -322,7 +327,7 @@ sequenceDiagram
         else Standard PostgreSQL Auth
             PGProxy->>PostgreSQL: Forward StartupMessage
             PostgreSQL-->>PGProxy: Authentication method required
-            Note over PostgreSQL: SCRAM-SHA-256, MD5, or cleartext
+            Note over PostgreSQL: SCRAM-SHA-256 or cleartext (MD5 only with ALLOW_MD5_AUTH=true)
 
             PGProxy-->>Client: Forward auth challenge
             Client->>PGProxy: Authentication response
@@ -350,16 +355,13 @@ sequenceDiagram
         loop Query Processing Loop
             Client->>PGProxy: Query message (Simple/Extended)
 
-            alt Shunt Mode Active
-                PGProxy->>PGProxy: Analyze query for routing decision
-                Note over PGProxy: Route to fast or shunt database
-            else Data Masking Active
-                PGProxy->>PGProxy: Check if query needs masking
-                Note over PGProxy: AST-based query rewriting
-            else Blocking Mode Active
-                PGProxy->>PGProxy: Analyze query efficiency with AI
-                Note over PGProxy: Block inefficient queries
+            opt Data Masking Enabled
+                PGProxy->>PGProxy: Rewrite the query to mask sensitive columns (AST-based)
             end
+            opt Analysis Enabled (all modes)
+                PGProxy->>PGProxy: Analyze query efficiency with AI (cached)
+            end
+            Note over PGProxy: Then by mode. Blocking refuses a rejected query, non-blocking logs it, shunt routes it to the shunt node
 
             PGProxy->>PostgreSQL: Execute processed query
             PostgreSQL-->>PGProxy: Query results
@@ -375,7 +377,9 @@ sequenceDiagram
 ## Key Architecture Principles
 
 ### Fail-Open Design Philosophy
-PGProxy implements a fail-open design where system failures default to allowing operations rather than blocking them. This ensures business continuity while maintaining enhanced features when available.
+By default an analysis failure or timeout lets the query through, for business continuity. This is configurable, and does not apply to masking:
+- `ANALYSIS_FAILURE_MODE=closed` refuses a query whose analysis failed.
+- Masking fails closed: a query masking cannot parse is always refused. `MASKING_UNSAFE_MODE` decides whether a query masking cannot prove safe is forwarded (`allow`, default) or refused (`refuse`).
 
 ### Two-Phase Proxy Design
 1. **Phase 1: Connection Startup & Authentication**
@@ -399,23 +403,24 @@ PGProxy implements a fail-open design where system failures default to allowing 
 
 ### Security & Compliance Features
 
-- **JWT/OIDC Authentication**: Keycloak integration with token caching
+- **JWT/OIDC Authentication**: Keycloak/EntraID tokens verified locally against JWKS, with a short session cache
 - **Data Masking**: AST-based SQL rewriting for sensitive data protection
-- **Audit Trail**: Comprehensive logging for compliance requirements
+- **Audit Trail**: `application_name=jwt:<user>` on backend sessions, and the `query_issues`/`query_metrics` reporter tables
 - **Connection Limits**: DoS protection with configurable connection limits
 
 ### Performance Optimizations
 
-- **Query Fingerprinting**: Efficient query identification and caching
-- **AI Result Caching**: Redis/Valkey caching for AI analysis results
-- **Connection Pooling**: Efficient backend connection management
-- **Load Balancing**: Intelligent routing across multiple database backends
+- **Query Fingerprinting**: Query identification for logs and reporting
+- **AI Result Caching**: Redis/Valkey caching for AI analysis results, keyed per database by `approvalCacheKey`
+- **Metadata Caching**: Per-database catalog metadata cached in Valkey for the analysis tools
+
+There is no backend connection pooling or load balancing: each client connection gets its own backend connection (and, in shunt mode, its own shunt-node connection).
 
 ## Technology Stack
 
-- **Language**: Go 1.21+
+- **Language**: Go 1.26+ (`go.mod`; toolchain 1.27.5)
 - **SQL Parsing**: pg_query_go (libpg_query wrapper)
-- **AI Integration**: AWS Bedrock with Claude AI
+- **AI Integration**: Claude through the Portkey AI gateway
 - **Authentication**: JWT/OIDC with Keycloak
 - **Caching**: Redis/Valkey
 - **Testing**: BDD integration tests with godog
@@ -433,17 +438,15 @@ Key configuration areas:
 
 ## Development Workflow
 
-- **Build**: `make build` (Note: requires cmd/pgproxy/main.go)
+- **Build**: `make build`
 - **Testing**: `make test` (unit + BDD integration tests)
 - **Infrastructure**: `make infra-up/down` (Docker services)
 - **Coverage**: `make coverage` (combined test coverage)
 
 ## Critical Architecture Notes
 
-1. **Missing Main Entry Point**: The build process references `./cmd/pgproxy/main.go` which doesn't exist in the current codebase.
+1. **Multi-Database Setup**: The system is designed to work with multiple PostgreSQL backends for different purposes (fast queries, inefficient queries, reporting).
 
-2. **Multi-Database Setup**: The system is designed to work with multiple PostgreSQL backends for different purposes (fast queries, inefficient queries, reporting).
+2. **Agentic AI System**: The AI integration includes tool-based database analysis capabilities for sophisticated query optimization.
 
-3. **Agentic AI System**: The AI integration includes tool-based database analysis capabilities for sophisticated query optimization.
-
-4. **Wire Protocol Compliance**: Full PostgreSQL wire protocol v3.0 implementation ensuring compatibility with existing PostgreSQL clients and tools.
+3. **Wire Protocol Compliance**: PostgreSQL wire protocol v3.0 (simple and extended query), compatible with standard PostgreSQL clients. Not everything is passed through: `FunctionCall` messages are refused in JWT mode and whenever masking is on, and JWT sessions have further restrictions (see README "Per-User Roles").

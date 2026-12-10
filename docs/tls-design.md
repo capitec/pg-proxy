@@ -2,100 +2,99 @@
 
 ## Overview
 
-This document outlines the TLS implementation plan for pgproxy to secure client connections from on-prem to the VPC.
+This document describes how pgproxy uses TLS on each of its connections. It
+covers client connections from on-prem into the VPC, and connections from the
+proxy to its backends. For setup steps see [tls-setup.md](tls-setup.md).
 
 ## Architecture
 
 ```
-┌─────────┐    TLS     ┌─────┐   TCP    ┌─────────┐   TCP/TLS   ┌──────────┐
-│ DBeaver │ ─────────► │ NLB │ ───────► │ pgproxy │ ──────────► │ Redshift │
-│ on-prem │            │(L4) │          │  (K8s)  │             │  (VPC)   │
-└─────────┘            └─────┘          └─────────┘             └──────────┘
-                                             │
-                                        TLS to Keycloak
+┌─────────┐    TLS     ┌─────┐  TCP (TLS   ┌─────────┐    TLS      ┌──────────┐
+│ DBeaver │ ─────────► │ NLB │  passes ──► │ pgproxy │ ──────────► │ Redshift │
+│ on-prem │            │(L4) │  through)   │  (K8s)  │ verify-full │ / RDS    │
+└─────────┘            └─────┘             └─────────┘             └──────────┘
+                                                │
+                                           TLS to Keycloak (JWKS)
 ```
 
-### Why Proxy Must Terminate TLS
+### Why the proxy terminates TLS
 
-- NLB operates at Layer 4 (TCP) - it passes packets through without TLS termination
-- ALB (Layer 7) can't be used because PostgreSQL wire protocol is not HTTP
-- Traffic crosses untrusted network (on-prem → VPC), encryption is required
+- An NLB works at Layer 4 (TCP) and passes the TLS bytes through unchanged.
+- An ALB (Layer 7) can't be used because the PostgreSQL wire protocol is not HTTP.
+- Traffic crosses an untrusted network (on-prem to VPC), so it must be encrypted.
+- In JWT mode the access token is sent as the password, and a bearer token
+  must never cross the network in cleartext.
 
-## TLS Connections
+### Client addresses behind an NLB
 
-| Connection | Current State | Target State |
-|------------|---------------|--------------|
-| Client → Proxy | Denied (`'N'` response) | TLS terminated at proxy |
-| Proxy → Backend | `sslmode=disable` | Keep as-is (same VPC) |
-| Proxy → Keycloak | TLS with custom CA | No change |
+With an NLB using `target_type=ip`, every connection appears to come from the
+NLB. To fix this, enable PROXY protocol v2 on the target group and set
+`PROXY_PROTOCOL_TRUSTED_CIDRS` to the NLB subnets. The proxy then uses the real
+client address for per-IP rate limiting (`MAX_CONNS_PER_IP_PER_MIN`), logs and
+the reporter.
 
-## PostgreSQL SSL Handshake
+- Peers in those CIDRs must send the header.
+- A PROXY header from any other peer is not read.
+
+## TLS connections
+
+| Connection | Behaviour | Settings |
+|------------|-----------|----------|
+| Client → Proxy | TLS terminated at the proxy, TLS 1.2 minimum | `TLS_ENABLED`, `TLS_CERT_PATH`, `TLS_KEY_PATH`, `REQUIRE_CLIENT_TLS` |
+| Proxy → Backend / shunt / reporter | libpq `sslmode` semantics from each URL | `sslmode=` in `PG_BACKEND_URL`, `SHUNT_NODE_URL`, `REPORTER_DB_URL`; `PG_BACKEND_CA_PATH`; `REQUIRE_BACKEND_TLS` |
+| Proxy → Keycloak | https only, custom CA allowed | `OIDC_CERT_PATH` |
+
+## Client side: PostgreSQL SSL handshake
 
 ```
 Client                              Proxy
-  │                                    │
   │─── SSLRequest (80877103) ─────────►│
-  │                                    │
-  │◄────────── 'S' (accept) ───────────│
-  │                                    │
+  │◄────────── 'S' (accept) ───────────│   TLS_ENABLED=true
   │◄═══════ TLS Handshake ════════════►│
-  │                                    │
   │─── StartupMessage (encrypted) ────►│
-  │                                    │
 ```
 
-Currently the proxy responds with `'N'` to deny SSL. We will change this to `'S'` and upgrade the connection.
+Implemented in `handleSSLNegotiation` (`internal/proxy/proxy.go`). The client
+certificate is loaded at startup (`cmd/pgproxy/main.go`).
 
-## Implementation Plan
+| `TLS_ENABLED` | `REQUIRE_CLIENT_TLS` | Result |
+|---------------|----------------------|--------|
+| `false` | (must be false) | SSLRequest answered `'N'`; plaintext only |
+| `true` | `false` | Client chooses; TLS when it sends SSLRequest |
+| `true` | `true` | Connections without an SSLRequest are rejected and logged |
 
-### Configuration
+`OIDC_AUTH=true` requires `TLS_ENABLED=true`, and a JWT is never requested over
+a plaintext connection. The exception is `ALLOW_JWT_WITHOUT_TLS=true`, for
+when something in front of the proxy terminates TLS.
 
-New environment variables:
+The proxy terminates TLS, so it cannot pass channel binding through. It
+removes `SCRAM-SHA-256-PLUS` from the backend's offer, and clients use
+plain `SCRAM-SHA-256`.
 
-```bash
-# Enable TLS for client connections
-TLS_ENABLED=true
+## Backend side
 
-# Certificate and key paths (mounted from K8s secret)
-TLS_CERT_PATH=/etc/pgproxy/tls/tls.crt
-TLS_KEY_PATH=/etc/pgproxy/tls/tls.key
-```
+The proxy follows libpq semantics (`cmd/pgproxy/backend_tls.go`):
 
-### Code Changes
+| `sslmode` | Encrypted | Certificate verified | Startup log |
+|-----------|-----------|----------------------|-------------|
+| `disable` / unset | No | — | WARN: unencrypted |
+| `allow`, `prefer`, `require` | Yes | No (chain only if `PG_BACKEND_CA_PATH` is set) | WARN for `require`: NOT verified |
+| `verify-ca` | Yes | Chain | — |
+| `verify-full` | Yes | Chain and hostname | — |
 
-1. **config/config.go** - Add TLS config fields
-2. **proxy/proxy.go** - Modify SSL request handling:
-   - If `TLS_ENABLED=true` and client sends SSLRequest → accept and upgrade
-   - If `TLS_ENABLED=false` → deny as before (backward compatible)
+- **Use `sslmode=verify-full`.** Set `PG_BACKEND_CA_PATH` to a PEM bundle
+  (for example the AWS RDS CA bundle) when the backend's CA is not in the
+  system roots. When it is unset, the system roots are used.
+- `REQUIRE_BACKEND_TLS=true` makes startup fail unless every backend URL
+  (`PG_BACKEND_URL`, `SHUNT_NODE_URL`, and `REPORTER_DB_URL` if different) uses
+  `verify-ca` or `verify-full`. Enable it in production.
+- IAM tokens (RDS, Redshift) are bearer credentials, so with IAM auth the
+  proxy upgrades `sslmode` to `verify-full` unless it is already `verify-ca`
+  or `verify-full`.
+- In JWT mode the service-account password is not sent in cleartext over a
+  non-TLS backend link, unless `ALLOW_INSECURE_BACKEND_PASSWORD=true`.
 
-### Pseudocode
-
-```go
-// In proxyStartupPhase or authenticateClient:
-if protocolVersion == sslRequestCode {
-    if p.tlsConfig != nil {
-        // Accept SSL
-        clientConn.Write([]byte{'S'})
-
-        // Upgrade to TLS
-        tlsConn := tls.Server(clientConn, p.tlsConfig)
-        if err := tlsConn.Handshake(); err != nil {
-            return fmt.Errorf("TLS handshake failed: %w", err)
-        }
-        clientConn = tlsConn  // Replace connection
-    } else {
-        // Deny SSL (current behavior)
-        clientConn.Write([]byte{'N'})
-    }
-
-    // Read actual startup message
-    ...
-}
-```
-
-## Kubernetes Deployment
-
-### Secret Structure
+## Kubernetes deployment
 
 ```yaml
 apiVersion: v1
@@ -106,11 +105,7 @@ type: kubernetes.io/tls
 data:
   tls.crt: <base64-encoded-cert>
   tls.key: <base64-encoded-key>
-```
-
-### Pod Volume Mount
-
-```yaml
+---
 spec:
   containers:
   - name: pgproxy
@@ -131,60 +126,50 @@ spec:
       secretName: pgproxy-tls
 ```
 
-## Certificate Management
+## Certificate management
 
-- **Provider**: Certigo
-- **Delivery**: Kubernetes Secret (managed by platform)
-- **Rotation**: Handled by platform
-- **mTLS**: Not required
+- **Provider**: Certigo; delivered as a Kubernetes Secret managed by the platform.
+- **Rotation**: the certificate is read once at startup, so restart the pods
+  after the secret changes. There is no hot reload.
+- **mTLS**: not supported (client certificates are not requested).
 
-### Certificate Rotation
+## Client configuration
 
-The platform handles rotation by updating the Kubernetes secret. Options for the proxy:
-
-1. **Pod restart** - Simplest, platform restarts pods after secret update
-2. **File watch** - Proxy watches cert files and reloads (more complex)
-
-Recommendation: Start with pod restart, add hot-reload later if needed.
-
-## Client Configuration
-
-### DBeaver
-
-Connection properties:
-- SSL Mode: `require`
-- SSL Factory: (default)
-
-### psql
+Clients must verify the proxy's certificate: use `sslmode=verify-full`.
+`sslmode=require` encrypts but does not check the certificate. A
+man-in-the-middle could then read the password or JWT.
 
 ```bash
-psql "host=pgproxy.yourdomain.com port=5432 dbname=mydb sslmode=require"
+psql "host=pgproxy.yourdomain.com port=5432 dbname=mydb sslmode=verify-full sslrootcert=/path/to/ca.crt"
 ```
 
-### JDBC
-
 ```
-jdbc:postgresql://pgproxy.yourdomain.com:5432/mydb?sslmode=require
+jdbc:postgresql://pgproxy.yourdomain.com:5432/mydb?sslmode=verify-full&sslrootcert=/path/to/ca.crt
 ```
 
-## Testing Plan
+In DBeaver, set SSL mode to `verify-full` and point the root certificate at the
+CA bundle.
 
-1. **Without TLS** - Verify backward compatibility when `TLS_ENABLED=false`
-2. **With TLS** - Connect with `sslmode=require`, verify handshake succeeds
-3. **Invalid cert** - Verify client rejects if cert doesn't match hostname
-4. **JWT + TLS** - Verify authentication works over TLS connection
+## Testing checklist
 
-## Security Considerations
+1. `TLS_ENABLED=false`: plaintext connections work; SSLRequest gets `'N'`.
+2. `TLS_ENABLED=true`: `sslmode=verify-full` succeeds.
+3. Wrong hostname: a `verify-full` client refuses the certificate. A `require`
+   client would accept it, which is why `require` is not recommended.
+4. `REQUIRE_CLIENT_TLS=true`: `sslmode=disable` is rejected.
+5. JWT over TLS authenticates. JWT over plaintext is refused.
 
-- Private key must have restricted permissions (0600)
-- Certificate should match the DNS name clients use
-- Consider certificate expiry monitoring/alerting
+## Security considerations
 
-## Out of Scope
+- The private key file must have restricted permissions (0600).
+- The certificate must match the DNS name clients use.
+- Monitor certificate expiry.
 
-- mTLS (mutual TLS / client certificates)
-- TLS to backend PostgreSQL (same VPC, trusted network)
+## Out of scope
+
+- mTLS (client certificates)
 - Certificate generation (handled by Certigo/platform)
+- Hot reload of certificates
 
 ## References
 

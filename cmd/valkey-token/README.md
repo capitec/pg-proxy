@@ -21,9 +21,13 @@ go build -o valkey-token ./cmd/valkey-token/
 
 ### Basic Usage
 
-The tool reads configuration from environment variables (or `.env` file):
+The tool reads configuration from environment variables (or `.env` file).
+It loads the full proxy configuration (`config.LoadFromEnv`), so `PG_BACKEND_URL`
+must be set and every other proxy setting in the environment is validated too;
+an invalid unrelated setting stops the tool.
 
 ```bash
+export PG_BACKEND_URL=postgres://user@db.example.com:5432/mydb?sslmode=verify-full  # required by config loading
 export VALKEY_URL=redis://your-cache.cache.amazonaws.com:6379
 export VALKEY_IAM_AUTH=true
 export VALKEY_IAM_USERNAME=your-iam-username
@@ -78,20 +82,22 @@ export VALKEY_ASSUME_ROLE_DURATION=3600
 
 | Variable | Description | Example |
 |----------|-------------|---------|
+| `PG_BACKEND_URL` | Required by the shared proxy config loader, though the tool does not connect to it | `postgres://user@db:5432/mydb?sslmode=verify-full` |
 | `VALKEY_URL` | Valkey connection URL | `redis://cache.amazonaws.com:6379` |
 | `VALKEY_IAM_AUTH` | Must be `true` | `true` |
 | `VALKEY_IAM_USERNAME` | IAM username for auth | `pgproxy-cache-user` |
 | `VALKEY_CACHE_NAME` | ElastiCache cluster name | `my-cache-cluster` |
-| `VALKEY_AWS_REGION` | AWS region | `us-east-1` |
+
 
 ## Optional Environment Variables
 
 | Variable | Description | Default |
 |----------|-------------|---------|
+| `VALKEY_AWS_REGION` | AWS region | `AWS_REGION`, then `eu-west-1` |
 | `VALKEY_ASSUME_ROLE_ARN` | IAM role ARN to assume | (none) |
 | `VALKEY_ASSUME_ROLE_EXTERNAL_ID` | External ID for role assumption | (none) |
-| `VALKEY_ASSUME_ROLE_SESSION_NAME` | Session name for CloudTrail | `pgproxy-valkey-token-generator` |
-| `VALKEY_ASSUME_ROLE_DURATION` | Session duration in seconds | `3600` |
+| `VALKEY_ASSUME_ROLE_SESSION_NAME` | Session name for CloudTrail | `pgproxy-valkey-{hostname}-{pid}` |
+| `VALKEY_ASSUME_ROLE_DURATION` | Session duration in seconds (900-43200) | `3600` |
 
 ## Using the Token
 

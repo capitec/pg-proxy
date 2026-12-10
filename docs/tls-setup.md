@@ -40,21 +40,28 @@ TLS_KEY_PATH=/path/to/server.key
 Backend SSL is configured in the connection URL using the `sslmode` parameter:
 
 ```bash
-# Backend PostgreSQL connection with SSL
-PG_BACKEND_URL=postgres://user:pass@backend.example.com:5432/dbname?sslmode=require
+# Backend PostgreSQL connection with verified TLS
+PG_BACKEND_URL=postgres://user:pass@backend.example.com:5432/dbname?sslmode=verify-full
 
-# Shunt node with SSL (if using shunt mode)
-SHUNT_NODE_URL=postgres://user:pass@shunt.example.com:5432/dbname?sslmode=require
+# Shunt node (if using shunt mode)
+SHUNT_NODE_URL=postgres://user:pass@shunt.example.com:5432/dbname?sslmode=verify-full
+
+# CA bundle for the backend certificate, if it is not in the system roots
+# (for example the AWS RDS CA bundle)
+PG_BACKEND_CA_PATH=/etc/pgproxy/rds-ca-bundle.pem
+
+# Refuse to start unless every backend URL uses verify-ca or verify-full
+REQUIRE_BACKEND_TLS=true
 ```
 
 #### SSL Modes
 
-- **`disable`**: No SSL (default if sslmode not specified)
-- **`require`**: Require SSL but don't verify server certificate
-- **`verify-ca`**: Require SSL and verify server certificate is signed by a trusted CA
-- **`verify-full`**: Require SSL and verify hostname matches certificate
+- **`disable`** (or unset): No SSL. The proxy logs a startup warning that the backend connection is unencrypted.
+- **`allow`, `prefer`, `require`**: Encrypt, but don't verify the server certificate unless `PG_BACKEND_CA_PATH` is set. `require` logs a startup warning that the certificate is NOT verified, and fails startup when `REQUIRE_BACKEND_TLS=true`.
+- **`verify-ca`**: Encrypt and verify the certificate chain (against `PG_BACKEND_CA_PATH`, or the system roots when that is unset).
+- **`verify-full`**: Encrypt, verify the chain, and verify that the hostname matches the certificate.
 
-**Production Recommendation**: Use `verify-full` for maximum security.
+**Recommendation**: Use `verify-full`, with `PG_BACKEND_CA_PATH` when the CA is private. IAM auth (RDS, Redshift) upgrades `sslmode` to `verify-full` automatically.
 
 ## Generating Self-Signed Certificates (Development Only)
 
@@ -105,26 +112,26 @@ Purchase a certificate from a commercial CA (DigiCert, Comodo, etc.) and follow 
 ### Using psql with TLS
 
 ```bash
-# Require SSL connection
-psql "host=localhost port=5432 user=myuser dbname=mydb sslmode=require"
-
-# Verify server certificate (recommended for production)
+# Verify the proxy's certificate (recommended)
 psql "host=your-domain.com port=5432 user=myuser dbname=mydb sslmode=verify-full"
 
-# For self-signed certificates in development
-psql "host=localhost port=5432 user=myuser dbname=mydb sslmode=require"
+# Self-signed or private-CA certificate: trust that CA explicitly
+psql "host=localhost port=5432 user=myuser dbname=mydb sslmode=verify-full sslrootcert=./server.crt"
 ```
+
+`sslmode=require` encrypts but accepts any certificate. A man-in-the-middle
+can then read the password, or the JWT in OIDC mode. Use `verify-full`.
 
 ### Connection String Format
 
 ```
-postgresql://user:password@host:port/database?sslmode=require
+postgresql://user:password@host:port/database?sslmode=verify-full&sslrootcert=/path/to/ca.crt
 
 # SSL modes:
-# - disable: No SSL (default if TLS_ENABLED=false)
-# - require: Require SSL but don't verify certificate
-# - verify-ca: Require SSL and verify CA
-# - verify-full: Require SSL and verify hostname
+# - disable: No SSL (the proxy answers 'N' when TLS_ENABLED=false)
+# - require: Encrypt but don't verify the certificate (not recommended)
+# - verify-ca: Encrypt and verify the CA
+# - verify-full: Encrypt and verify the CA and hostname (recommended)
 ```
 
 ## TLS Security Settings
@@ -132,8 +139,10 @@ postgresql://user:password@host:port/database?sslmode=require
 PGProxy uses secure TLS defaults:
 
 - **Minimum Version**: TLS 1.2
-- **Cipher Suites**: Modern, secure ciphers only (ECDHE + AES-GCM)
-- **Certificate Validation**: Server certificate is presented to clients
+- **Cipher Suites**: TLS 1.2 limited to ECDHE + AES-GCM; TLS 1.3 suites are Go's defaults
+- **Client certificates**: Not requested (no mTLS)
+- **Require TLS**: `REQUIRE_CLIENT_TLS=true` rejects clients that don't send an SSL request
+- **Certificate reload**: The certificate is read once at startup. Restart the proxy after renewing it
 
 ## Testing TLS Setup
 
@@ -152,12 +161,17 @@ export TLS_KEY_PATH=./server.key
 ### 2. Verify TLS negotiation
 
 ```bash
-# Connect with psql requiring SSL
-psql "host=localhost port=5432 user=testuser dbname=testdb sslmode=require"
+# Connect with psql, verifying the certificate
+psql "host=localhost port=5432 user=testuser dbname=testdb sslmode=verify-full sslrootcert=./server.crt"
 
-# Check the connection encryption
-SELECT ssl_is_used();  -- Should return true
+# In psql, show the client-to-proxy connection, including the SSL protocol and cipher
+\conninfo
 ```
+
+Don't use `SELECT ssl_is_used()` or `pg_stat_ssl` for this check. They run on
+the backend, so they describe the proxy-to-backend connection, not the
+client-to-proxy one. You can also run
+`openssl s_client -starttls postgres -connect localhost:5432`.
 
 ### 3. Check logs
 
@@ -180,16 +194,21 @@ INFO: TLS connection established
 - Verify certificate and key paths are correct
 - Check file permissions (certificates should be readable)
 - Ensure certificate is valid and not expired
-- Try with `sslmode=require` instead of `verify-full`
+- Check the proxy has `TLS_ENABLED=true` (otherwise it answers 'N' to the SSL request)
 
 ### Certificate verification fails
 
 **Problem**: `sslmode=verify-full` fails with certificate error
 
 **Solutions**:
-- For self-signed certs, use `sslmode=require` (skips verification)
-- Ensure Common Name (CN) matches hostname
+- Pass the issuing CA (or the self-signed certificate) with `sslrootcert=`
+- Ensure the certificate's Subject Alternative Name (or CN) matches the hostname clients use
+- Include any intermediate certificates in `TLS_CERT_PATH` (full chain)
 - Check certificate is not expired: `openssl x509 -in server.crt -noout -dates`
+
+Do not fall back to `sslmode=require`. It turns verification off, and a
+password or JWT sent over that connection can be intercepted. Fix the CA or
+the name instead.
 
 ### Permission denied reading certificate
 
@@ -213,7 +232,8 @@ sudo chown pgproxy-user:pgproxy-group server.key server.crt
 4. **Rotate Certificates**: Renew certificates before expiration
 5. **Monitor Expiration**: Set up alerts for certificate expiration
 6. **Use Strong Ciphers**: PGProxy defaults are secure (TLS 1.2+)
-7. **Require SSL on Backend**: Set `sslmode=require` or higher in `PG_BACKEND_URL`
+7. **Verify the Backend**: Use `sslmode=verify-full` in every backend URL (plus `PG_BACKEND_CA_PATH` if needed), and set `REQUIRE_BACKEND_TLS=true`
+8. **Behind an NLB**: Set `PROXY_PROTOCOL_TRUSTED_CIDRS` so rate limiting and audit logs see real client addresses
 
 ## Complete Example: End-to-End Encryption
 
@@ -240,15 +260,15 @@ REQUIRE_BACKEND_TLS=true
 This configuration provides:
 - **Client → Proxy**: Encrypted with your certificate
 - **Proxy → Backend**: Encrypted with backend's certificate
-- **Full chain encryption**: End-to-end security
+- **Verified on both legs**: Clients should connect with `sslmode=verify-full` too
 
 ## Architecture Notes
 
 - **SSL Negotiation**: Handled before authentication phase for both client and backend
 - **Connection Upgrade**: Plain TCP → TLS seamlessly
 - **Independent TLS Settings**: Client and backend TLS are configured separately
-- **Performance Impact**: Minimal overhead with modern hardware (~5-10%)
-- **Compatibility**: Works with all PostgreSQL clients and servers that support SSL
+- **Performance Impact**: The TLS handshake adds latency at connect time; per-query overhead is small
+- **Compatibility**: Works with PostgreSQL clients and servers that support SSL. Channel binding (`SCRAM-SHA-256-PLUS`) is removed, because the proxy terminates TLS
 - **Certificate Verification**: Backend SSL modes support different verification levels
 
 ## Startup Logging

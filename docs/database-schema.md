@@ -9,8 +9,12 @@ PGProxy uses **two separate tables** for different purposes:
 1. **`query_issues`** - AI analysis decisions and audit trail
 2. **`query_metrics`** - Performance metrics and latency tracking
 
+Both are written only with `REPORTER_TYPE=postgres` (to `REPORTER_DB_URL`).
+The default, `REPORTER_TYPE=log`, writes issues to the log and records no
+metrics at all.
+
 This separation allows for:
-- Independent retention policies (keep issues longer than metrics)
+- Different access patterns (built-in retention applies one value to both; see Data Retention)
 - Optimized queries for each use case
 - Clean separation of concerns (what happened vs. how long it took)
 
@@ -49,11 +53,14 @@ CREATE TABLE query_issues (
     cache_hit BOOLEAN DEFAULT FALSE,
     routed_to VARCHAR(10),  -- 'fast', 'shunt', or NULL
 
-    -- Agent metadata
+    -- Agent metadata (columns exist but the proxy never writes them; always NULL)
     agent_persona VARCHAR(100),
     analysis_duration_ms INTEGER
 );
 ```
+
+`query` holds the query **fingerprint** (constants replaced) by default; the
+full query text is stored only with `STORE_RAW_QUERY=true`.
 
 ### Indexes
 
@@ -114,7 +121,7 @@ CREATE TABLE query_metrics (
 
     -- Additional metrics
     rows_returned BIGINT,                -- Number of rows returned (if available)
-    query_status VARCHAR(20),            -- success, error, timeout, blocked
+    query_status VARCHAR(20),            -- success, error, blocked ('timeout' is defined but never written)
     error_message TEXT                   -- If query failed
 );
 ```
@@ -154,7 +161,7 @@ CREATE INDEX idx_query_metrics_time_db ON query_metrics(timestamp DESC, database
 |-------|-------------|---------------|-------|
 | **id** | ✅ | ✅ | Different IDs per table |
 | **timestamp** | ✅ | ✅ | When event occurred |
-| **query** / **query_text** | ✅ Full | ⚠️ Optional | Issues always have query, metrics may omit |
+| **query** / **query_text** | ✅ Fingerprint | ⚠️ Optional | Fingerprint by default, full text only with `STORE_RAW_QUERY=true`; metrics may omit |
 | **fingerprint** | ✅ | ✅ | **Join key between tables** |
 | **database_name** | ✅ | ✅ | Client's database |
 | **username** | ✅ | ✅ | User or JWT email |
@@ -238,6 +245,18 @@ FROM blocked_metrics;
 | `000008` | **Clean up** - Remove latency columns from `query_issues` |
 
 ## Data Retention Recommendations
+
+### Built-in retention: `REPORTER_RETENTION_DAYS`
+
+The proxy can delete old rows itself. Set `REPORTER_RETENTION_DAYS` to a
+number of days (default `0` = keep everything). One value applies to **both**
+`query_issues` (or your `REPORTER_TABLE_NAME`) and `query_metrics`; the check
+runs at startup and then hourly, deleting in batches of 10,000 rows. It only
+runs with `REPORTER_TYPE=postgres`.
+
+If you want different periods per table (as recommended below), leave
+`REPORTER_RETENTION_DAYS` at 0 and schedule your own deletes, for example with
+`pg_cron`.
 
 ### query_issues
 **Retention**: 90-180 days

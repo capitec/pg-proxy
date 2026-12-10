@@ -16,7 +16,7 @@ This creates a poor user experience for the first user to query each unknown tab
 
 - Caches LLM-inferred masking decisions per table
 - Includes metadata hash to detect schema changes and invalidate stale cache
-- Pre-warms cache asynchronously when metadata is available
+- Includes a prewarm routine (`PrewarmUnknownTables`), but the proxy does not call it (see below)
 - Query-time: checks cache first, only calls LLM on cache miss
 
 ## Architecture
@@ -27,7 +27,7 @@ This creates a poor user experience for the first user to query each unknown tab
    - `ValkeyInferenceCache` - Production implementation using Valkey/Redis
    - `MemoryInferenceCache` - Development/testing implementation
 
-2. **Metadata Hashing** ([inference_cache.go:170](../internal/masking/inference_cache.go#L170))
+2. **Metadata Hashing** (`ComputeTableMetadataHash`, [inference_cache.go:225](../internal/masking/inference_cache.go#L225))
    - SHA256 hash of table schema (columns + types)
    - Detects schema changes and invalidates stale cache
    - Format: `{schema}.{table}|col1:type1,col2:type2,...`
@@ -37,10 +37,11 @@ This creates a poor user experience for the first user to query each unknown tab
    - Caches LLM inference results automatically
    - `InferTableMasking()` method for manual/async inference
 
-4. **Service Prewarming** ([service.go:251](../internal/masking/service.go#L251))
-   - `PrewarmUnknownTables()` discovers all unknown tables
-   - Asynchronously infers masking using LLM
-   - Caches results for future queries
+4. **Service Prewarming** ([service.go:372](../internal/masking/service.go#L372))
+   - `PrewarmUnknownTables()` discovers all unknown tables, infers masking with
+     the LLM and caches the results
+   - **Not wired in:** nothing in the proxy (or its tests) calls it, and no
+     setting enables it. Every unknown table is inferred on its first query.
 
 ## Cache Keys
 
@@ -80,26 +81,29 @@ fails verification is a cache miss and the table is inferred again.
     }
   },
   "metadata_hash": "a3f5e8...",
-  "inferred_at": "2026-03-12T10:30:00Z",
-  "inference_model": "claude-sonnet-4"
+  "inferred_at": "2026-03-12T10:30:00Z"
 }
 ```
+
+The struct also has an `inference_model` field (`omitempty`), but the proxy
+never sets it, so it does not appear in stored entries.
 
 ## Configuration
 
 ### Environment Variables
 
 ```bash
-# Enable Valkey for inference caching (production)
-VALKEY_URL=redis://valkey:6379
-
-# Database name for cache keys
-DATABASE_NAME=mydb
-
-# Optional: Override default TTL (defaults to 2 weeks)
-# Long TTL is safe because metadata hash validation catches schema changes
-INFERENCE_CACHE_TTL=336h  # 2 weeks (default)
+# Enable Valkey for inference caching (production). The compose Valkey needs
+# its password and is standalone, so cluster mode (default true) must be off.
+VALKEY_URL=redis://:pgproxy-dev@valkey:6379
+VALKEY_CLUSTER_MODE=false
 ```
+
+- The database name in cache keys is taken from `PG_BACKEND_URL`'s path
+  (`extractDatabaseName` in `cmd/pgproxy/main.go`); there is no separate setting.
+- The TTL is a constant, `DefaultInferenceCacheTTL` = 14 days
+  (`inference_cache.go`); it is not configurable. A long TTL is safe because
+  the metadata hash catches schema changes.
 
 ### Service Configuration
 
@@ -128,10 +132,9 @@ maskingService, err := masking.NewService(ctx, db, masking.ServiceConfig{
     DatabaseName:   "mydb",
 }, proxyCfg)
 
-// Prewarm cache asynchronously (optional but recommended)
-if err := maskingService.PrewarmUnknownTables(ctx); err != nil {
-    log.Warn("failed to prewarm inference cache", "error", err)
-}
+// The proxy stops here. PrewarmUnknownTables exists but cmd/pgproxy never
+// calls it; a caller embedding the package could:
+// if err := maskingService.PrewarmUnknownTables(ctx); err != nil { ... }
 ```
 
 ## Query Flow
@@ -170,7 +173,7 @@ Execute Query
 
 **First query latency: ~5ms (99% improvement)**
 
-### With Async Prewarming (Best)
+### With Async Prewarming (not wired into the proxy)
 
 ```
 Proxy Startup
@@ -191,7 +194,7 @@ Client Query (to prewarmed table)
 Execute Query
 ```
 
-**All queries fast from the start**
+**All queries fast from the start**, if something calls `PrewarmUnknownTables()`. The proxy does not.
 
 ## Schema Change Handling
 
@@ -231,8 +234,10 @@ err := inferenceCache.FlushDatabase(ctx, "mydb")
 
 ### Trigger Prewarming
 
+Only available to code that embeds the package; the proxy has no setting or
+command for it.
+
 ```go
-// After DDL changes or to refresh inference
 err := maskingService.PrewarmUnknownTables(ctx)
 ```
 
@@ -240,17 +245,17 @@ err := maskingService.PrewarmUnknownTables(ctx)
 
 ### Cache Hit (Typical)
 - **Latency**: ~5ms
-- **Bedrock Calls**: 0
+- **LLM (Portkey) Calls**: 0
 - **Cost**: $0
 - **Cache TTL**: 2 weeks (automatically invalidated on schema changes)
 
 ### Cache Miss (First Query)
 - **Latency**: 2-5 seconds
-- **Bedrock Calls**: 1 per unknown table
+- **LLM (Portkey) Calls**: 1 per unknown table
 - **Cost**: ~$0.003 per table (Claude Sonnet)
 - **Frequency**: Once per table per 2 weeks (unless schema changes)
 
-### Prewarming (Startup)
+### Prewarming (if called; the proxy does not)
 - **Duration**: 2-5 seconds per unknown table
 - **Parallelism**: Sequential with 500ms delay between tables
 - **Best Practice**: Run async, don't block startup
@@ -277,9 +282,8 @@ go test -v ./internal/masking/... -run TestValkeyInferenceCache
 ### Existing Deployments
 
 1. **No code changes required** - inference caching is backward compatible
-2. Add `VALKEY_URL` and `DATABASE_NAME` environment variables
+2. Set `VALKEY_URL` (and `VALKEY_CLUSTER_MODE=false` for a standalone Valkey); the database name comes from `PG_BACKEND_URL`
 3. Restart proxy - inference caching activates automatically
-4. (Optional) Call `PrewarmUnknownTables()` on startup for best performance
 
 ### Development/Testing
 
@@ -307,7 +311,7 @@ maskingService, _ := masking.NewService(ctx, db, masking.ServiceConfig{
 // LLM inference cached
 {"level":"info","msg":"cached inference decision","table":"public.orders","columns":8}
 
-// Prewarming
+// Prewarming (only if PrewarmUnknownTables is called)
 {"level":"info","msg":"prewarmed table masking inference","table":"public.customers","sensitive_columns":2,"total_columns":5}
 {"level":"info","msg":"prewarming complete","tables_processed":12}
 
@@ -319,17 +323,13 @@ maskingService, _ := masking.NewService(ctx, db, masking.ServiceConfig{
 
 - Inference cache hit rate
 - LLM inference latency (when cache miss occurs)
-- Number of tables prewarmed
 - Cache invalidations due to schema changes
 
 ## Best Practices
 
 1. **Always use Valkey in production** - MemoryInferenceCache is for development only
-2. **Enable prewarming** - Call `PrewarmUnknownTables()` on startup or after DDL changes
-3. **Use default TTL** - 2-week TTL is safe thanks to metadata hash validation
-4. **Monitor cache hits** - Low hit rate indicates frequent schema changes
-5. **Run prewarming async** - Don't block startup waiting for prewarming to complete
-6. **Trust metadata hashing** - Schema changes are automatically detected and cached entries invalidated
+2. **Monitor cache hits** - Low hit rate indicates frequent schema changes
+3. **Trust metadata hashing** - Schema changes are automatically detected and cached entries invalidated
 
 ## Troubleshooting
 
@@ -339,16 +339,17 @@ maskingService, _ := masking.NewService(ctx, db, masking.ServiceConfig{
 
 **Cause**: Inference cache miss, synchronous LLM call
 
-**Solution**: Enable prewarming on startup
+**Solution**: Expected once per table per TTL; the proxy has no prewarming. Check that Valkey is in use so the result is shared across restarts and instances.
 
 ### Cache Always Missing
 
 **Symptom**: Every query triggers LLM inference
 
 **Causes**:
-1. Valkey not configured (`VALKEY_URL` missing)
-2. Database name not set (`DATABASE_NAME` missing)
-3. Schema changing frequently (check metadata hash)
+1. Valkey not configured (`VALKEY_URL` missing), or the proxy fell back to its
+   in-memory cache (look for the startup warning; a standalone Valkey with
+   `VALKEY_CLUSTER_MODE` left at its default `true` fails this way)
+2. Schema changing frequently (check metadata hash)
 
 **Solution**: Verify configuration, check logs for cache errors
 
@@ -361,7 +362,6 @@ maskingService, _ := masking.NewService(ctx, db, masking.ServiceConfig{
 **Solution**:
 1. Verify metadata hash is being computed correctly
 2. Manually flush cache: `inferenceCache.FlushDatabase(ctx, "mydb")`
-3. Re-run prewarming: `maskingService.PrewarmUnknownTables(ctx)`
 
 ## Future Enhancements
 

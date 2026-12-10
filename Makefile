@@ -14,7 +14,7 @@ help:
 	@echo "  test        Run all tests (unit + BDD, excludes @real-bedrock)"
 	@echo "  test-unit   Run unit tests only"
 	@echo "  test-bdd    Run BDD tests only (excludes @real-bedrock)"
-	@echo "  test-all    Run all tests including @real-bedrock (requires AWS creds)"
+	@echo "  test-all    Run all tests including @real-bedrock (requires PORTKEY_* settings, costs money)"
 	@echo "  coverage    Run all tests with merged coverage report"
 	@echo "  infra-up    Start test infrastructure containers"
 	@echo "  infra-down  Stop and remove test infrastructure containers"
@@ -28,7 +28,7 @@ build:
 	go build -o valkey-token ./cmd/valkey-token
 	@echo "Built: pgproxy, loadgen, valkey-token"
 
-# Default target: quick pre-commit check
+# Unit + BDD tests (the default target is help, the first rule above)
 test: clean infra-up test-unit test-bdd
 	@echo ""
 	@echo "=== All tests passed ==="
@@ -49,7 +49,8 @@ test-bdd: infra-up
 	go clean -testcache
 	INTEGRATION_TESTS=true GODOG_TAGS="~@real-bedrock" go test -race -v ./tests/...
 
-# All tests including real-bedrock (requires AWS credentials)
+# All tests including @real-bedrock (live LLM: requires PORTKEY_BASE_URL,
+# PORTKEY_API_KEY and PORTKEY_MODEL_ID; costs money)
 test-all: clean infra-up test-unit
 	@echo ""
 	@echo "=== Running all BDD tests (including @real-bedrock) ==="
