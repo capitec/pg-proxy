@@ -466,9 +466,9 @@ func (s *Service) prewarmTablesAsync(ctx context.Context, tables []struct{ schem
 
 		if s.agent.inferenceCache != nil && s.agent.dbName != "" {
 			// A cache error is treated as a miss: the table is inferred again.
-			cached, err := s.agent.inferenceCache.Get(ctx, s.agent.dbName, t.schema, t.table, metadataHash)
-			if err != nil {
-				slog.Warn("inference cache lookup failed", "table", t.schema+"."+t.table, "error", err)
+			cached, cerr := s.agent.inferenceCache.Get(ctx, s.agent.dbName, t.schema, t.table, metadataHash)
+			if cerr != nil {
+				slog.Warn("inference cache lookup failed", "table", t.schema+"."+t.table, "error", cerr)
 			}
 			if cached != nil {
 				slog.Debug("table already cached, skipping",

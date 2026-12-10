@@ -739,7 +739,6 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	var startupBody []byte
 	var lenBuf []byte
 	if p.authenticator != nil {
-		var err error
 		authSession, startupBody, lenBuf, err = p.authenticateClient(clientConn)
 		if err != nil {
 			slog.Warn("client authentication failed", "client", clientAddr, "error", err)
@@ -754,7 +753,6 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	if p.authenticator == nil {
 		// Read the startup before dialling: a client that connects and stays
 		// silent must not hold a backend connection for the auth timeout.
-		var err error
 		lenBuf, startupBody, err = readClientStartup(clientConn)
 		if err != nil {
 			slog.Warn("reading client startup failed", "client", clientAddr, "error", err)
@@ -1628,20 +1626,20 @@ func (p *Proxy) performSCRAMAuth(serverConn net.Conn, user, password string) err
 	clientFinalMessage := clientFinalMessageWithoutProof + ",p=" + base64.StdEncoding.EncodeToString(clientProof)
 
 	// Send SASLResponse
-	if err := p.sendSASLResponse(serverConn, []byte(clientFinalMessage)); err != nil {
+	if err = p.sendSASLResponse(serverConn, []byte(clientFinalMessage)); err != nil {
 		return fmt.Errorf("failed to send SASL response: %w", err)
 	}
 
 	// Read AuthenticationSASLFinal (auth type 12) or ErrorResponse
-	if _, err := io.ReadFull(serverConn, header); err != nil {
+	if _, err = io.ReadFull(serverConn, header); err != nil {
 		return fmt.Errorf("failed to read SASL final: %w", err)
 	}
 
 	// Check if backend sent an error response
 	if header[0] == 'E' {
-		errBody, err := p.readBackendBody(serverConn, header)
-		if err != nil {
-			return fmt.Errorf("SCRAM authentication failed (error reading details): %w", err)
+		errBody, rerr := p.readBackendBody(serverConn, header)
+		if rerr != nil {
+			return fmt.Errorf("SCRAM authentication failed (error reading details): %w", rerr)
 		}
 
 		// Parse error fields from ErrorResponse

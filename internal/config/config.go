@@ -578,11 +578,11 @@ func LoadFromEnv() (*Config, error) {
 		ReporterRetentionDays: env.integer("REPORTER_RETENTION_DAYS", 0),
 	}
 
-	if err := env.err(); err != nil {
+	if err = env.err(); err != nil {
 		return nil, err
 	}
 
-	if err := loadValkeyCacheSettings(cfg); err != nil {
+	if err = loadValkeyCacheSettings(cfg); err != nil {
 		return nil, err
 	}
 

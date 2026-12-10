@@ -108,7 +108,7 @@ func TestGetColumnStats_TableAndColumn(t *testing.T) {
 		t.Fatal(err)
 	}
 	var all []map[string]any
-	if err := json.Unmarshal([]byte(out), &all); err != nil {
+	if err = json.Unmarshal([]byte(out), &all); err != nil {
 		t.Fatal(err)
 	}
 	if len(all) != 2 {

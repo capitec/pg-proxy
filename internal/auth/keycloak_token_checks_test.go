@@ -196,13 +196,13 @@ func TestHTTPClientRefusesUnsafeRedirects(t *testing.T) {
 		t.Fatal(err)
 	}
 	get := func(path string) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, self.URL+path, nil)
-		if err != nil {
-			t.Fatal(err)
+		req, rerr := http.NewRequestWithContext(t.Context(), http.MethodGet, self.URL+path, nil)
+		if rerr != nil {
+			t.Fatal(rerr)
 		}
 		return c.Do(req)
 	}
-	if resp, err := get("/cross-host"); err == nil {
+	if resp, gerr := get("/cross-host"); gerr == nil {
 		_ = resp.Body.Close()
 		t.Fatal("redirect to another host must be refused")
 	}

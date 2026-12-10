@@ -539,8 +539,8 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		if dirty {
 			discardConn(conn)
 		}
-		if err := conn.Close(); err != nil && !errors.Is(err, sql.ErrConnDone) {
-			slog.Warn("explain: release connection failed", "error", err)
+		if cerr := conn.Close(); cerr != nil && !errors.Is(cerr, sql.ErrConnDone) {
+			slog.Warn("explain: release connection failed", "error", cerr)
 		}
 	}()
 
@@ -551,25 +551,25 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		return "", fmt.Errorf("explain: begin transaction failed: %w", err)
 	}
 	defer func() {
-		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-			slog.Warn("explain: rollback failed", "error", err)
+		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+			slog.Warn("explain: rollback failed", "error", rerr)
 		}
 	}()
 
 	if t.access != nil {
 		// EXPLAIN only what the client's role could read itself. The
 		// original query is checked too, since it may be explained instead.
-		if err := t.access.queryVisible(ctx, query); err != nil {
+		if err = t.access.queryVisible(ctx, query); err != nil {
 			return "", fmt.Errorf("explain: %w", err)
 		}
 		if t.original != "" && sameQueryShape(query, t.original) {
-			if err := t.access.queryVisible(ctx, t.original); err != nil {
+			if err = t.access.queryVisible(ctx, t.original); err != nil {
 				return "", fmt.Errorf("explain: %w", err)
 			}
 		}
 	}
 
-	if _, err := tx.ExecContext(ctx, "SET LOCAL statement_timeout = '5s'"); err != nil {
+	if _, err = tx.ExecContext(ctx, "SET LOCAL statement_timeout = '5s'"); err != nil {
 		return "", fmt.Errorf("explain: set timeout failed: %w", err)
 	}
 
@@ -593,7 +593,7 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 	case t.original != "" && sameQueryShape(query, t.original):
 		// Same query as the one under review: explain the real one, so the
 		// plan reflects the real constants, then redact them from the plan.
-		if _, err := parseSingleStatement(t.original); err != nil {
+		if _, err = parseSingleStatement(t.original); err != nil {
 			return "", fmt.Errorf("explain: %w", err)
 		}
 		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+t.original).Scan(&planJSON) //nolint:gosec // G701: explaining the client's own query is the purpose; parsed as one statement above, in a read-only transaction that is rolled back
@@ -621,7 +621,7 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int) (planJSON string, dirty bool, err error) {
 	simple := pgx.QueryExecModeSimpleProtocol
 
-	if _, err := tx.ExecContext(ctx, "SAVEPOINT pgproxy_explain", simple); err != nil {
+	if _, err = tx.ExecContext(ctx, "SAVEPOINT pgproxy_explain", simple); err != nil {
 		return "", false, err
 	}
 	err = tx.QueryRowContext(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+query, simple).Scan(&planJSON)

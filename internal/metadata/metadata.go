@@ -495,8 +495,8 @@ func (c *Cache) loadTableStats(ctx context.Context) error {
 		return err
 	}
 	defer func() {
-		if err := rows.Close(); err != nil {
-			slog.Warn("failed to close rows", "error", err)
+		if cerr := rows.Close(); cerr != nil {
+			slog.Warn("failed to close rows", "error", cerr)
 		}
 	}()
 
@@ -514,7 +514,7 @@ func (c *Cache) loadTableStats(ctx context.Context) error {
 		var liveTup, deadTup int64
 		var lastVacuum, lastAnalyze, lastAutoVacuum, lastAutoAnalyze *string
 
-		if err := rows.Scan(&schema, &tableName, &liveTup, &deadTup,
+		if err = rows.Scan(&schema, &tableName, &liveTup, &deadTup,
 			&lastVacuum, &lastAnalyze, &lastAutoVacuum, &lastAutoAnalyze); err != nil {
 			return err
 		}

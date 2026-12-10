@@ -259,7 +259,7 @@ func (pr *PostgresReporter) GetStats(ctx context.Context) (*ReporterStats, error
 	for rows.Next() {
 		var severity string
 		var count int64
-		if err := rows.Scan(&severity, &count); err != nil {
+		if err = rows.Scan(&severity, &count); err != nil {
 			return nil, err
 		}
 		stats.BySeverity[Severity(severity)] = count
