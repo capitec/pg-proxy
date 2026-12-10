@@ -3,11 +3,13 @@ package agent
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	pg_query "github.com/pganalyze/pg_query_go/v6"
 
 	"pgproxy/internal/metadata"
@@ -145,7 +147,9 @@ func (a *redshiftAccess) tableVisible(ctx context.Context, tbl *metadata.Redshif
 func (a *redshiftAccess) queryVisible(ctx context.Context, query string, cache *metadata.RedshiftCache) error {
 	refs, err := queryRelationRefs(withoutTop(query))
 	if err != nil {
-		return err
+		// Redshift syntax PostgreSQL's grammar rejects: check every name
+		// in the query that is a relation instead.
+		return a.scannedNamesVisible(ctx, query, cache)
 	}
 	for _, r := range refs {
 		rel := r.text()
@@ -202,4 +206,119 @@ func withoutTop(query string) string {
 		query = query[:cuts[k][0]] + query[cuts[k][1]:]
 	}
 	return query
+}
+
+// maxScannedNames bounds the names scannedNamesVisible checks, one
+// privilege query each. A query with more is denied.
+const maxScannedNames = 100
+
+// scannedNamesVisible is queryVisible for a query PostgreSQL's parser
+// cannot read. It cannot tell relations from columns, aliases or keywords,
+// so it checks every name: each dotted name in the query, other than a
+// type name, that Redshift resolves to a relation must be readable.
+// Function names are checked too, since "INSERT INTO t (a)" reads like a
+// call of t. That is a superset of the relations the query reads, so it
+// can deny a readable query (a column named like a hidden table), never
+// pass an unreadable one. A name Redshift reports as no relation (42P01,
+// or 3F000 for no schema) is skipped; any other error denies, as does a
+// three-part name (another database) or a query with too many names.
+func (a *redshiftAccess) scannedNamesVisible(ctx context.Context, query string, cache *metadata.RedshiftCache) error {
+	names, err := scannedNames(query)
+	if err != nil {
+		return err
+	}
+	if len(names) > maxScannedNames {
+		return fmt.Errorf("query has too many names to check (%d)", len(names))
+	}
+	for _, n := range names {
+		if n.parts > 2 {
+			return errNotVisible(n.text)
+		}
+		all, err := a.tableLevel(ctx, n.text)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "3F000") {
+				continue // not a relation
+			}
+			return err
+		}
+		if all {
+			continue
+		}
+		if cache != nil {
+			if tbl := cache.GetTable(n.cacheKey()); tbl != nil && a.tableVisible(ctx, tbl) {
+				continue
+			}
+		}
+		return errNotVisible(n.text)
+	}
+	return nil
+}
+
+// scannedName is a dotted name as written in the query.
+type scannedName struct {
+	text  string   // as written: quoted parts keep their quotes
+	part  []string // parts, unquoted parts lowercased
+	parts int
+}
+
+// cacheKey is the metadata cache key for an unquoted or quoted name
+// (schema.table, public when unqualified).
+func (n scannedName) cacheKey() string {
+	if n.parts == 1 {
+		return "public." + n.part[0]
+	}
+	return n.part[0] + "." + n.part[1]
+}
+
+// scannedNames lists the distinct dotted names in query, in order, leaving
+// out type names (after ::). Function names stay in: a name followed by a
+// parenthesis can be a relation (INSERT INTO t (a)).
+func scannedNames(query string) ([]scannedName, error) {
+	scan, err := pg_query.Scan(query)
+	if err != nil {
+		return nil, fmt.Errorf("query does not scan: %w", err)
+	}
+	toks := scan.GetTokens()
+	isName := func(t *pg_query.ScanToken) bool {
+		return t.GetToken() == pg_query.Token_IDENT ||
+			(t.GetKeywordKind() != pg_query.KeywordKind_NO_KEYWORD && t.GetKeywordKind() != pg_query.KeywordKind_RESERVED_KEYWORD)
+	}
+	text := func(t *pg_query.ScanToken) string { return query[t.GetStart():t.GetEnd()] }
+	seen := map[string]bool{}
+	var out []scannedName
+	for i := 0; i < len(toks); i++ {
+		if !isName(toks[i]) {
+			continue
+		}
+		afterCast := i > 0 && toks[i-1].GetToken() == pg_query.Token_TYPECAST
+		start := i
+		for i+2 < len(toks) && toks[i+1].GetToken() == pg_query.Token_ASCII_46 && isName(toks[i+2]) {
+			i += 2
+		}
+		if afterCast {
+			continue
+		}
+		var n scannedName
+		var b strings.Builder
+		for j := start; j <= i; j += 2 {
+			if j > start {
+				b.WriteByte('.')
+			}
+			raw := text(toks[j])
+			b.WriteString(raw)
+			if strings.HasPrefix(raw, `"`) {
+				raw = strings.ReplaceAll(strings.Trim(raw, `"`), `""`, `"`)
+			} else {
+				raw = strings.ToLower(raw)
+			}
+			n.part = append(n.part, raw)
+		}
+		n.text, n.parts = b.String(), len(n.part)
+		if !seen[n.text] {
+			seen[n.text] = true
+			out = append(out, n)
+		}
+	}
+	return out, nil
 }

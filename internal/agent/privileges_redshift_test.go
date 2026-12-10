@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // fakeGrants answers the privilege queries redshiftAccess writes, from a
@@ -14,6 +16,7 @@ import (
 type fakeGrants struct {
 	mu      sync.Mutex
 	answers map[string]bool
+	errs    map[string]error
 	asked   []string
 }
 
@@ -21,9 +24,12 @@ func (f *fakeGrants) ask(_ context.Context, q string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.asked = append(f.asked, q)
+	if err, ok := f.errs[q]; ok {
+		return false, err
+	}
 	v, ok := f.answers[q]
 	if !ok {
-		return false, errors.New("relation does not exist")
+		return false, &pgconn.PgError{Code: "42P01", Message: "relation does not exist"}
 	}
 	return v, nil
 }
@@ -227,5 +233,68 @@ func TestWithoutTop(t *testing.T) {
 		if got := withoutTop(in); got != want {
 			t.Errorf("%q: got %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A query PostgreSQL cannot parse (APPROXIMATE COUNT is Redshift's) is
+// checked name by name: names that are not relations are skipped, a hidden
+// relation anywhere denies, and an error other than "no such relation"
+// denies.
+func TestRedshiftPrivileges_UnparsableQuery(t *testing.T) {
+	g := analystGrants()
+	// Names as written, unquoted, as Redshift is asked about them here.
+	g.answers[tablePrivSQL("analyst", "t00")] = true
+	g.answers[tablePrivSQL("analyst", "t01")] = false
+	g.answers[tablePrivSQL("analyst", "events")] = false
+	d := &scriptDB{rows: map[string][]string{"EXPLAIN": {"XN Seq Scan"}}}
+	tools := analystTools(t, g, d)
+	ctx := context.Background()
+	for q, ok := range map[string]bool{
+		"SELECT APPROXIMATE COUNT(DISTINCT id) FROM t00":                      true,
+		"SELECT APPROXIMATE COUNT(DISTINCT user_id) FROM events":              true, // column grant
+		"SELECT APPROXIMATE COUNT(DISTINCT x.id) FROM t00 x JOIN t01 ON true": false,
+		"SELECT APPROXIMATE COUNT(*) FROM other_db.public.t00":                false,
+		"SELECT APPROXIMATE COUNT(*), 't01' FROM t00":                         true, // a string, not a name
+		"SELECT APPROXIMATE COUNT(*)::t01 FROM t00":                           true, // a type name
+	} {
+		_, err := tools.explainQuery(ctx, q)
+		if (err == nil) != ok {
+			t.Errorf("%q: err = %v, want allowed=%v", q, err, ok)
+		}
+	}
+	if strings.Contains(d.all(), "JOIN t01") || strings.Contains(d.all(), "other_db") {
+		t.Errorf("a hidden relation was explained: %s", d.all())
+	}
+
+	// A failed check (not "no such relation") denies.
+	g2 := analystGrants()
+	g2.answers[tablePrivSQL("analyst", "t00")] = true
+	g2.errs = map[string]error{tablePrivSQL("analyst", "x"): errors.New("connection reset")}
+	tools2 := analystTools(t, g2, d)
+	if _, err := tools2.explainQuery(ctx, "SELECT APPROXIMATE COUNT(DISTINCT x.id) FROM t00 x"); err == nil {
+		t.Error("a failed privilege check let EXPLAIN run")
+	}
+}
+
+func TestScannedNames(t *testing.T) {
+	names, err := scannedNames(`SELECT a.b, "Q"."R", f(x), y::date FROM s.t AS z WHERE id = 'lit'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, n := range names {
+		got = append(got, n.text)
+	}
+	want := []string{"a.b", `"Q"."R"`, "f", "x", "y", "s.t", "z", "id"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if k := names[1].cacheKey(); k != "Q.R" {
+		t.Errorf("cache key %q", k)
+	}
+	// A relation followed by a column list is still a name to check.
+	ins, err := scannedNames("INSERT INTO s.t01 (id) SELECT APPROXIMATE COUNT(*) FROM t00")
+	if err != nil || len(ins) < 2 || ins[1].text != "s.t01" {
+		t.Errorf("INSERT target not listed: %+v, %v", ins, err)
 	}
 }
