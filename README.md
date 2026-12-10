@@ -91,6 +91,7 @@ Key configuration options:
 | `VALKEY_URL` | Valkey/Redis URL for query cache | - |
 | `VALKEY_KEY_PREFIX` | Prefix of every Valkey key. Changing it empties the cache once (see [Valkey cache](#valkey-cache)) | `pgproxy:<backend host>:<port>:` |
 | `VALKEY_HMAC_KEY` / `VALKEY_HMAC_KEY_FILE` | Key (at least 32 bytes) used to sign and verify every cached value | - (values trusted, startup warning) |
+| `VALKEY_HMAC_PREVIOUS_KEYS` / `VALKEY_HMAC_PREVIOUS_KEYS_FILE` | Keys from before an HMAC key rotation (comma separated, or one per line in the file; each at least 32 bytes, at most 8). Values signed with them are still accepted; new values are signed with `VALKEY_HMAC_KEY` only. Requires `VALKEY_HMAC_KEY` | - |
 | `VALKEY_MAX_VALUE_BYTES` | Largest Valkey value read; larger values are a cache miss | `67108864` (64 MiB) |
 | `REDSHIFT_SSLMODE` | sslmode for Redshift IAM connections: `require`, `verify-ca` or `verify-full` | `verify-full` |
 | `METADATA_CACHE_TTL` | TTL for schema metadata cache | `1h` |
@@ -135,8 +136,23 @@ the data live.
   is written with an HMAC-SHA256 tag over its key and contents and verified on
   read. An unsigned, tampered or moved value is a cache miss, logged at Warn at
   most once a minute. Without a key the proxy logs a startup warning that cache
-  contents are trusted. Adding, changing or removing the key also empties the
-  cache once. Proxies that share a prefix must share the key.
+  contents are trusted. Adding or removing the key empties the cache once.
+  Proxies that share a prefix must share the key.
+- **Key rotation.** `VALKEY_HMAC_PREVIOUS_KEYS` (or
+  `VALKEY_HMAC_PREVIOUS_KEYS_FILE`) lists keys that are still accepted on read
+  but never used to sign. Values are always written with `VALKEY_HMAC_KEY`, and
+  a value signed with a key in neither setting is a cache miss. To change the
+  key without emptying the cache, on every proxy that shares the prefix:
+  1. Add the new key to `VALKEY_HMAC_PREVIOUS_KEYS` (the old key stays current).
+  2. Make the new key `VALKEY_HMAC_KEY` and move the old one to
+     `VALKEY_HMAC_PREVIOUS_KEYS`.
+  3. After at least the longest cache TTL, remove the old key.
+
+  Finishing each step everywhere before the next means every proxy accepts
+  what every other one writes during a rolling deploy. Skipping step 1 is
+  safe too; proxies not yet updated just miss on new values until they are.
+  Startup fails if a previous key is shorter than 32 bytes, empty, duplicated,
+  equal to the current key, more than 8 are given, or no current key is set.
 - **Size.** Values larger than `VALKEY_MAX_VALUE_BYTES` (default 64 MiB) are a
   cache miss and are never transferred in full.
 

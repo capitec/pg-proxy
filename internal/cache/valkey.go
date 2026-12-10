@@ -52,6 +52,10 @@ type ValkeyConfig struct {
 	// read; a value that fails is a cache miss. See VALKEY_HMAC_KEY.
 	HMACKey []byte
 
+	// PreviousHMACKeys verify values signed before a key rotation; they
+	// never sign. See VALKEY_HMAC_PREVIOUS_KEYS.
+	PreviousHMACKeys [][]byte
+
 	// MaxValueBytes caps the size of a value read; larger values are a
 	// cache miss. Zero means vstore.DefaultMaxValueBytes.
 	MaxValueBytes int64
@@ -95,9 +99,10 @@ func NewValkeyApprovalCache(ctx context.Context, cfg ValkeyConfig) (*ValkeyAppro
 	}
 
 	store := vstore.New(client, vstore.Options{
-		Prefix:        cfg.KeyPrefix,
-		HMACKey:       cfg.HMACKey,
-		MaxValueBytes: cfg.MaxValueBytes,
+		Prefix:           cfg.KeyPrefix,
+		HMACKey:          cfg.HMACKey,
+		PreviousHMACKeys: cfg.PreviousHMACKeys,
+		MaxValueBytes:    cfg.MaxValueBytes,
 	})
 
 	slog.Info("valkey cache initialized",
@@ -105,6 +110,7 @@ func NewValkeyApprovalCache(ctx context.Context, cfg ValkeyConfig) (*ValkeyAppro
 		"cluster_mode", cfg.ClusterMode,
 		"key_prefix", store.Prefix(),
 		"signed_values", store.Signed(),
+		"previous_hmac_keys", store.PreviousKeyCount(),
 		"max_value_bytes", store.MaxValueBytes(),
 	)
 

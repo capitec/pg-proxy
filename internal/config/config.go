@@ -148,6 +148,14 @@ type Config struct {
 	// VALKEY_HMAC_KEY or VALKEY_HMAC_KEY_FILE. Never logged.
 	ValkeyHMACKey []byte
 
+	// ValkeyHMACPreviousKeys are keys from before an HMAC key rotation.
+	// Values signed with any of them still verify on read; nothing is
+	// signed with them. Each is at least MinValkeyHMACKeyBytes bytes, at
+	// most MaxValkeyHMACPreviousKeys are accepted, and they require
+	// ValkeyHMACKey. Configured via VALKEY_HMAC_PREVIOUS_KEYS or
+	// VALKEY_HMAC_PREVIOUS_KEYS_FILE. Never logged.
+	ValkeyHMACPreviousKeys [][]byte
+
 	// ValkeyMaxValueBytes caps the size of a value read from Valkey; a
 	// larger value is a cache miss. Configured via VALKEY_MAX_VALUE_BYTES.
 	ValkeyMaxValueBytes int64
@@ -835,10 +843,15 @@ const (
 
 	// MinValkeyHMACKeyBytes is the shortest VALKEY_HMAC_KEY accepted.
 	MinValkeyHMACKeyBytes = 32
+
+	// MaxValkeyHMACPreviousKeys is the most previous HMAC keys accepted.
+	// Matches vstore.MaxPreviousHMACKeys.
+	MaxValkeyHMACPreviousKeys = 8
 )
 
 // loadValkeyCacheSettings fills in and validates VALKEY_KEY_PREFIX,
-// VALKEY_HMAC_KEY / VALKEY_HMAC_KEY_FILE and VALKEY_MAX_VALUE_BYTES.
+// VALKEY_HMAC_KEY / VALKEY_HMAC_KEY_FILE, VALKEY_HMAC_PREVIOUS_KEYS /
+// VALKEY_HMAC_PREVIOUS_KEYS_FILE and VALKEY_MAX_VALUE_BYTES.
 func loadValkeyCacheSettings(cfg *Config) error {
 	if cfg.ValkeyKeyPrefix == "" {
 		cfg.ValkeyKeyPrefix = DefaultValkeyKeyPrefix(cfg.BackendURL)
@@ -874,7 +887,72 @@ func loadValkeyCacheSettings(cfg *Config) error {
 		}
 		cfg.ValkeyHMACKey = []byte(key)
 	}
+
+	prev, err := loadValkeyHMACPreviousKeys()
+	if err != nil {
+		return err
+	}
+	if len(prev) > 0 && cfg.ValkeyHMACKey == nil {
+		return fmt.Errorf("VALKEY_HMAC_PREVIOUS_KEYS requires VALKEY_HMAC_KEY or VALKEY_HMAC_KEY_FILE")
+	}
+	for i, p := range prev {
+		if string(p) == key {
+			return fmt.Errorf("VALKEY_HMAC_PREVIOUS_KEYS entry %d is the current VALKEY_HMAC_KEY", i+1)
+		}
+	}
+	cfg.ValkeyHMACPreviousKeys = prev
 	return nil
+}
+
+// loadValkeyHMACPreviousKeys reads VALKEY_HMAC_PREVIOUS_KEYS (comma
+// separated) or VALKEY_HMAC_PREVIOUS_KEYS_FILE (one key per line). Spaces
+// around a key and blank lines in the file are ignored. Error messages name
+// entries by position, never by value.
+func loadValkeyHMACPreviousKeys() ([][]byte, error) {
+	raw := os.Getenv("VALKEY_HMAC_PREVIOUS_KEYS")
+	file := strings.TrimSpace(os.Getenv("VALKEY_HMAC_PREVIOUS_KEYS_FILE"))
+	var entries []string
+	switch {
+	case raw != "" && file != "":
+		return nil, fmt.Errorf("set only one of VALKEY_HMAC_PREVIOUS_KEYS and VALKEY_HMAC_PREVIOUS_KEYS_FILE")
+	case file != "":
+		data, err := os.ReadFile(file) //nolint:gosec // path comes from operator configuration
+		if err != nil {
+			return nil, fmt.Errorf("cannot read VALKEY_HMAC_PREVIOUS_KEYS_FILE: %w", err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				entries = append(entries, line)
+			}
+		}
+		if len(entries) == 0 {
+			return nil, fmt.Errorf("VALKEY_HMAC_PREVIOUS_KEYS_FILE is empty")
+		}
+	case strings.TrimSpace(raw) != "":
+		for i, e := range strings.Split(raw, ",") {
+			e = strings.TrimSpace(e)
+			if e == "" {
+				return nil, fmt.Errorf("VALKEY_HMAC_PREVIOUS_KEYS entry %d is empty", i+1)
+			}
+			entries = append(entries, e)
+		}
+	}
+	if len(entries) > MaxValkeyHMACPreviousKeys {
+		return nil, fmt.Errorf("VALKEY_HMAC_PREVIOUS_KEYS has %d keys, at most %d are allowed", len(entries), MaxValkeyHMACPreviousKeys)
+	}
+	var keys [][]byte
+	seen := make(map[string]bool, len(entries))
+	for i, e := range entries {
+		if len(e) < MinValkeyHMACKeyBytes {
+			return nil, fmt.Errorf("VALKEY_HMAC_PREVIOUS_KEYS entry %d must be at least %d bytes, got %d", i+1, MinValkeyHMACKeyBytes, len(e))
+		}
+		if seen[e] {
+			return nil, fmt.Errorf("VALKEY_HMAC_PREVIOUS_KEYS entry %d is a duplicate", i+1)
+		}
+		seen[e] = true
+		keys = append(keys, []byte(e))
+	}
+	return keys, nil
 }
 
 // DefaultValkeyKeyPrefix returns the Valkey key prefix used when
