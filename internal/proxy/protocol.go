@@ -142,8 +142,9 @@ func fingerprintQuery(query string) string {
 // approvalKeyLiterals). Other literals, e.g. in WHERE, still share a key.
 // A query that does not parse is keyed by its full text.
 //
-// The version prefix keeps entries written under older key schemes ("v2:",
-// keyed by the coarse fingerprint) from being read.
+// The version prefix keeps entries written under older key schemes from
+// being read: "v2:" was keyed by the coarse fingerprint, and "v3:" left out
+// the arguments of functions in the select list.
 func approvalCacheKey(database, query string) string {
 	material := strings.TrimSpace(query)
 	if normalized, err := pg_query.Normalize(query); err == nil {
@@ -154,14 +155,15 @@ func approvalCacheKey(database, query string) string {
 			material = strings.TrimSpace(query)
 		}
 	}
-	h := sha256.Sum256([]byte("v3\x00" + database + "\x00" + material))
-	return "v3:" + hex.EncodeToString(h[:16])
+	h := sha256.Sum256([]byte("v4\x00" + database + "\x00" + material))
+	return "v4:" + hex.EncodeToString(h[:16])
 }
 
 // approvalKeyLiterals returns, in a stable order, the constants that
 // pg_query.Normalize hides but that change how much work a query does: those
 // in LIMIT, OFFSET and FETCH FIRST clauses, and those among the arguments of
-// set-returning functions in FROM (generate_series, unnest, ...).
+// set-returning functions (generate_series, unnest, ...), whether called in
+// FROM or in the select list.
 //
 // Parameters ($1) are not values here: a prepared statement's LIMIT $1 is
 // bound later and is not part of the key.
@@ -177,18 +179,24 @@ func approvalKeyLiterals(query string) ([]string, error) {
 		return nil, err
 	}
 	var out []string
-	collectKeyLiterals(root, false, &out)
+	collectKeyLiterals(root, false, false, &out)
 	return out, nil
 }
 
-// collectKeyLiterals walks a pg_query JSON tree in sorted-key order. Inside a
-// LIMIT/OFFSET expression or a RangeFunction (a function call in FROM) every
-// A_Const is recorded, without its location.
-func collectKeyLiterals(node any, capture bool, out *[]string) {
+// collectKeyLiterals walks a pg_query JSON tree in sorted-key order and
+// records every A_Const, without its location, found inside a LIMIT/OFFSET
+// expression, a RangeFunction (a function call in FROM), or a function call
+// in a select list. Without the catalog it cannot tell which functions return
+// sets, so every function call in a select list counts.
+//
+// inTarget is set within a select list and cleared at each nested SELECT, so
+// a subquery's WHERE literals are not recorded just because the subquery sits
+// in a select list.
+func collectKeyLiterals(node any, capture, inTarget bool, out *[]string) {
 	switch n := node.(type) {
 	case []any:
 		for _, item := range n {
-			collectKeyLiterals(item, capture, out)
+			collectKeyLiterals(item, capture, inTarget, out)
 		}
 	case map[string]any:
 		if c, ok := n["A_Const"].(map[string]any); ok && capture {
@@ -208,7 +216,18 @@ func collectKeyLiterals(node any, capture bool, out *[]string) {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			collectKeyLiterals(n[k], capture || k == "limitCount" || k == "limitOffset" || k == "RangeFunction", out)
+			c, t := capture, inTarget
+			switch k {
+			case "limitCount", "limitOffset", "RangeFunction":
+				c = true
+			case "targetList":
+				t = true
+			case "FuncCall":
+				c = c || t
+			case "SelectStmt":
+				t = false
+			}
+			collectKeyLiterals(n[k], c, t, out)
 		}
 	}
 }
