@@ -181,6 +181,9 @@ type keyParam struct {
 	number   int  // n in $n
 	location int  // byte offset of the '$' in the query text
 	rowCount bool // the whole LIMIT, OFFSET or FETCH FIRST value, alone or cast
+	// castToArray: the parameter is cast to an array type where it is
+	// written ($1::int[]), so a value of unspecified type is an array.
+	castToArray bool
 }
 
 // approvalKeyParams returns the parameters of query in the positions
@@ -246,6 +249,13 @@ func (w *keyWalk) walk(node any, capture, inTarget bool) {
 			if pr, ok := n["ParamRef"].(map[string]any); ok {
 				w.addParam(pr, false)
 				return
+			}
+			if tc, ok := n["TypeCast"].(map[string]any); ok {
+				if pr := jsonObject(jsonObject(tc["arg"])["ParamRef"]); pr != nil {
+					w.addParam(pr, false)
+					w.params[len(w.params)-1].castToArray = jsonObject(tc["typeName"])["arrayBounds"] != nil
+					return
+				}
 			}
 		}
 		keys := make([]string, 0, len(n))
