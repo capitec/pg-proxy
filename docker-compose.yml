@@ -5,7 +5,7 @@
 # BDD tests (tests/support) use the same default.
 services:
   valkey:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:8.1.13-alpine3.25@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f
     container_name: valkey
     ports:
       - "127.0.0.1:6379:6379"
@@ -16,7 +16,7 @@ services:
 
   # Fast node - primary database for approved queries
   postgres-fast:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine3.25@sha256:8b1bbf3ac5d470303d7527c747efb286ceda32b3eded14a0af0f5be860c1f8c6
     container_name: pgproxy-fast
     ports:
       - "127.0.0.1:5433:5432"
@@ -37,7 +37,7 @@ services:
   # Shunt node - slow/penalty node for rejected queries
   # Same schema as fast node
   postgres-shunt:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine3.25@sha256:8b1bbf3ac5d470303d7527c747efb286ceda32b3eded14a0af0f5be860c1f8c6
     container_name: pgproxy-shunt
     ports:
       - "127.0.0.1:5434:5432"
@@ -58,7 +58,7 @@ services:
   # Reporter database - stores query issues
   # Schema managed by proxy migrations (internal/db/migrations)
   postgres-reporter:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine3.25@sha256:8b1bbf3ac5d470303d7527c747efb286ceda32b3eded14a0af0f5be860c1f8c6
     container_name: pgproxy-reporter
     ports:
       - "127.0.0.1:5435:5432"
@@ -86,16 +86,28 @@ services:
       PG_BACKEND_URL: ${PG_BACKEND_URL:-postgres://testuser:testpass@postgres-fast:5432/testdb?sslmode=disable}
       # Shunt node for rejected queries (shunt mode)
       SHUNT_NODE_URL: ${SHUNT_NODE_URL:-postgres://testuser:testpass@postgres-shunt:5432/testdb?sslmode=disable}
-      # Reporter database URL (migrations run automatically)
+      # Reporter database (migrations run automatically). REPORTER_TYPE=postgres
+      # writes query_issues and query_metrics there; the code default, log,
+      # ignores REPORTER_DB_URL and records no metrics.
+      REPORTER_TYPE: ${REPORTER_TYPE:-postgres}
       REPORTER_DB_URL: ${REPORTER_DB_URL:-postgres://testuser:testpass@postgres-reporter:5432/testdb?sslmode=disable}
       # Valkey/Redis URL for approval cache (standalone, password protected)
       VALKEY_URL: ${VALKEY_URL:-redis://:${VALKEY_PASSWORD:-pgproxy-dev}@valkey:6379}
       VALKEY_CLUSTER_MODE: ${VALKEY_CLUSTER_MODE:-false}
-      # AWS credentials for Bedrock
+      # AI analysis via the Portkey gateway. PORTKEY_MODEL_ID has no default.
+      # PORTKEY_CA_CERT_PATH must name a PEM file inside the container (mount
+      # it): the default, asgard.capi.pem, is not in the image, and a missing
+      # file switches analysis off with only a startup warning.
+      PORTKEY_BASE_URL: ${PORTKEY_BASE_URL:-}
+      PORTKEY_API_KEY: ${PORTKEY_API_KEY:-}
+      PORTKEY_VIRTUAL_KEY: ${PORTKEY_VIRTUAL_KEY:-}
+      PORTKEY_MODEL_ID: ${PORTKEY_MODEL_ID:-}
+      PORTKEY_CA_CERT_PATH: ${PORTKEY_CA_CERT_PATH:-}
+      # AWS credentials, only for RDS/ElastiCache/Redshift IAM auth
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
       AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN}
-      BEDROCK_AWS_REGION: ${BEDROCK_AWS_REGION:-${AWS_REGION:-eu-west-1}}
+      AWS_REGION: ${AWS_REGION:-eu-west-1}
       # Proxy mode: non-blocking, blocking, shunt
       PROXY_MODE: ${PROXY_MODE:-non-blocking}
     extra_hosts:
