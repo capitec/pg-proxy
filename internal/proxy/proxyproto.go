@@ -63,8 +63,8 @@ func (p *Proxy) proxyProtoTrusted(addr net.Addr) bool {
 // UNKNOWN (v1) header, as sent by load balancer health checks, keeps the
 // peer's own address.
 func acceptProxyHeader(conn net.Conn) (net.Conn, error) {
-	_ = conn.SetReadDeadline(time.Now().Add(proxyHeaderTimeout))
-	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	noteDeadlineErr(conn.SetReadDeadline(time.Now().Add(proxyHeaderTimeout)))
+	defer func() { noteDeadlineErr(conn.SetReadDeadline(time.Time{})) }()
 
 	first := make([]byte, 1)
 	if _, err := io.ReadFull(conn, first); err != nil {
@@ -177,6 +177,9 @@ func rateLimitKey(ip string) string {
 	if addr.Is4() {
 		return addr.String()
 	}
-	pfx, _ := addr.Prefix(64)
+	pfx, err := addr.Prefix(64)
+	if err != nil {
+		return ip
+	}
 	return pfx.String()
 }

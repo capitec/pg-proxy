@@ -229,7 +229,7 @@ func (tc *TestContext) prepareProxyCommand() error {
 	}
 
 	// Find available port
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		return fmt.Errorf("failed to find available port: %w", err)
 	}
@@ -283,7 +283,7 @@ func (tc *TestContext) prepareProxyCommand() error {
 	}
 	env = appendBaseTestConfig(env, tc.proxyEnv, projectRoot)
 
-	tc.proxyCmd = exec.Command(binaryPath)
+	tc.proxyCmd = exec.CommandContext(context.Background(), binaryPath)
 	tc.proxyCmd.Dir = projectRoot // Run from project root so .env.test can be found
 	tc.proxyCmd.Env = env
 	tc.proxyCmd.Stdout = tc.proxyStdout
@@ -304,7 +304,7 @@ func (tc *TestContext) findProxyBinary() (binaryPath string, projectRoot string,
 	if coverDir != "" {
 		// Build instrumented binary for coverage
 		buildPath := filepath.Join(os.TempDir(), "pgproxy-test-cover")
-		buildCmd := exec.Command("go", "build", "-cover", "-o", buildPath, "./cmd/pgproxy")
+		buildCmd := exec.CommandContext(context.Background(), "go", "build", "-cover", "-o", buildPath, "./cmd/pgproxy")
 		buildCmd.Dir = wd
 
 		if output, err := buildCmd.CombinedOutput(); err != nil {
@@ -316,7 +316,7 @@ func (tc *TestContext) findProxyBinary() (binaryPath string, projectRoot string,
 
 	// Build the binary (non-instrumented)
 	buildPath := filepath.Join(os.TempDir(), "pgproxy-test")
-	buildCmd := exec.Command("go", "build", "-o", buildPath, "./cmd/pgproxy")
+	buildCmd := exec.CommandContext(context.Background(), "go", "build", "-o", buildPath, "./cmd/pgproxy")
 	buildCmd.Dir = wd
 
 	if output, err := buildCmd.CombinedOutput(); err != nil {
@@ -374,7 +374,7 @@ func (tc *TestContext) waitForProxy() error {
 			stdout, stderr := tc.GetProxyOutput()
 			return fmt.Errorf("timeout waiting for proxy to start\nstdout: %s\nstderr: %s", stdout, stderr)
 		default:
-			conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", tc.proxyPort))
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", tc.proxyPort))
 			if err == nil {
 				_ = conn.Close()
 				// Give it a moment to fully initialize
@@ -419,7 +419,7 @@ func (tc *TestContext) ConnectDatabases() error {
 	if err != nil {
 		return fmt.Errorf("failed to connect to fast DB: %w", err)
 	}
-	if err := tc.fastDB.Ping(); err != nil {
+	if err := tc.fastDB.PingContext(context.Background()); err != nil {
 		return fmt.Errorf("failed to ping fast DB: %w", err)
 	}
 
@@ -428,7 +428,7 @@ func (tc *TestContext) ConnectDatabases() error {
 	if err != nil {
 		// Not fatal - shunt DB is optional for non-shunt tests
 		tc.shuntDB = nil
-	} else if err := tc.shuntDB.Ping(); err != nil {
+	} else if err := tc.shuntDB.PingContext(context.Background()); err != nil {
 		// Not fatal - shunt DB is optional for non-shunt tests
 		tc.shuntDB = nil
 	}
@@ -439,7 +439,7 @@ func (tc *TestContext) ConnectDatabases() error {
 	if err != nil {
 		// Not fatal - reporter DB is optional
 		tc.reporterDB = nil
-	} else if err := tc.reporterDB.Ping(); err != nil {
+	} else if err := tc.reporterDB.PingContext(context.Background()); err != nil {
 		// Not fatal - reporter DB is optional
 		tc.reporterDB = nil
 	}
@@ -480,7 +480,7 @@ func (tc *TestContext) ExecuteQueryThroughProxy(query string) error {
 	tc.queryResults = nil
 	tc.lastError = nil
 
-	rows, err := tc.proxyDB.Query(query)
+	rows, err := tc.proxyDB.QueryContext(context.Background(), query)
 	if err != nil {
 		tc.lastError = err
 		return nil // Don't return error - let step definitions check it
@@ -526,7 +526,7 @@ func (tc *TestContext) QueryReporterDB(query string, args ...interface{}) ([]map
 	if tc.reporterDB == nil {
 		return nil, fmt.Errorf("reporter database not available")
 	}
-	rows, err := tc.reporterDB.Query(query, args...)
+	rows, err := tc.reporterDB.QueryContext(context.Background(), query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -567,7 +567,7 @@ func (tc *TestContext) CleanupReporterDB() error {
 	if tc.reporterDB == nil {
 		return nil
 	}
-	_, err := tc.reporterDB.Exec("DELETE FROM query_issues")
+	_, err := tc.reporterDB.ExecContext(context.Background(), "DELETE FROM query_issues")
 	return err
 }
 
@@ -582,7 +582,7 @@ func (tc *TestContext) FlushValkeyCache() error {
 		}
 	}
 	args = append(args, "valkey", "redis-cli", "FLUSHALL")
-	cmd := exec.Command("docker", args...)
+	cmd := exec.CommandContext(context.Background(), "docker", args...)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	return cmd.Run()
@@ -595,8 +595,8 @@ func (tc *TestContext) CleanupSharedState() {
 	reporterDB, err := sql.Open("postgres", "postgres://testuser:testpass@localhost:5435/testdb?sslmode=disable")
 	if err == nil {
 		defer func() { _ = reporterDB.Close() }()
-		if reporterDB.Ping() == nil {
-			_, _ = reporterDB.Exec("DELETE FROM query_issues")
+		if reporterDB.PingContext(context.Background()) == nil {
+			_, _ = reporterDB.ExecContext(context.Background(), "DELETE FROM query_issues")
 		}
 	}
 
@@ -631,7 +631,7 @@ func (tc *TestContext) RunConfigGenerator() error {
 	env = appendBaseTestConfig(env, tc.proxyEnv, projectRoot)
 
 	// Run the generator (it exits after generating)
-	cmd := exec.Command(binaryPath)
+	cmd := exec.CommandContext(context.Background(), binaryPath)
 	cmd.Dir = projectRoot
 	cmd.Env = env
 

@@ -7,8 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"pgproxy/internal/config"
+
+	"github.com/google/uuid"
 )
 
 // quoteIdentifier quotes a SQL identifier to prevent SQL injection.
@@ -105,6 +106,7 @@ func (pr *PostgresReporter) Report(ctx context.Context, issue *QueryIssue) error
 		issue.Timestamp = time.Now()
 	}
 
+	//nolint:gosec // G201: only the configured table name is formatted in, through quoteIdentifier; values are bound
 	query := fmt.Sprintf(`
 		INSERT INTO %s (id, timestamp, query, fingerprint, reason, details, suggested_fix, severity, client_ip, database_name, username, approved, was_blocked, cache_hit, routed_to)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
@@ -151,6 +153,7 @@ func (pr *PostgresReporter) GetIssues(ctx context.Context, limit int) ([]*QueryI
 
 // GetIssuesByFingerprint gets issues for a specific query pattern
 func (pr *PostgresReporter) GetIssuesByFingerprint(ctx context.Context, fingerprint string, limit int) ([]*QueryIssue, error) {
+	//nolint:gosec // G201: only the configured table name is formatted in, through quoteIdentifier; values are bound
 	query := fmt.Sprintf(`
 		SELECT id, timestamp, query, fingerprint, reason, details, suggested_fix, severity, client_ip, database_name, username, approved, was_blocked, routed_to
 		FROM %s

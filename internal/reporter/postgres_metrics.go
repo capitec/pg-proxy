@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/google/uuid"
 	"pgproxy/internal/config"
+
+	"github.com/google/uuid"
 )
 
 // PostgresMetricsReporter logs query metrics to a PostgreSQL database
@@ -53,6 +54,7 @@ func NewPostgresMetricsReporter(ctx context.Context, cfg PostgresMetricsConfig) 
 func (pm *PostgresMetricsReporter) ensureTable(ctx context.Context) error {
 	quotedTable := quoteIdentifier(pm.tableName)
 
+	//nolint:gosec // G201: only the configured table name is formatted in, through quoteIdentifier; values are bound
 	query := fmt.Sprintf(`
 		CREATE TABLE IF NOT EXISTS %s (
 			id UUID PRIMARY KEY,
@@ -91,6 +93,7 @@ func (pm *PostgresMetricsReporter) ReportMetrics(ctx context.Context, metrics *Q
 		metrics.Timestamp = time.Now()
 	}
 
+	//nolint:gosec // G201: only the configured table name is formatted in, through quoteIdentifier; values are bound
 	query := fmt.Sprintf(`
 		INSERT INTO %s (id, timestamp, fingerprint, query_text, database_name, client_ip, username, llm_latency_ms, backend_latency_ms, total_latency_ms, rows_returned, query_status, error_message)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
@@ -116,6 +119,7 @@ func (pm *PostgresMetricsReporter) ReportMetrics(ctx context.Context, metrics *Q
 
 // GetMetrics retrieves recent metrics
 func (pm *PostgresMetricsReporter) GetMetrics(ctx context.Context, limit int) ([]*QueryMetrics, error) {
+	//nolint:gosec // G201: only the configured table name is formatted in, through quoteIdentifier; values are bound
 	query := fmt.Sprintf(`
 		SELECT id, timestamp, fingerprint, query_text, database_name, client_ip, username, llm_latency_ms, backend_latency_ms, total_latency_ms, rows_returned, query_status, error_message
 		FROM %s
@@ -134,6 +138,7 @@ func (pm *PostgresMetricsReporter) GetMetrics(ctx context.Context, limit int) ([
 
 // GetMetricsByFingerprint gets metrics for a specific query pattern
 func (pm *PostgresMetricsReporter) GetMetricsByFingerprint(ctx context.Context, fingerprint string, limit int) ([]*QueryMetrics, error) {
+	//nolint:gosec // G201: only the configured table name is formatted in, through quoteIdentifier; values are bound
 	query := fmt.Sprintf(`
 		SELECT id, timestamp, fingerprint, query_text, database_name, client_ip, username, llm_latency_ms, backend_latency_ms, total_latency_ms, rows_returned, query_status, error_message
 		FROM %s
@@ -207,6 +212,7 @@ func (pm *PostgresMetricsReporter) scanRows(rows *sql.Rows) ([]*QueryMetrics, er
 
 // GetAverageLatency returns average latency metrics for a time window
 func (pm *PostgresMetricsReporter) GetAverageLatency(ctx context.Context, since time.Time) (*LatencyStats, error) {
+	//nolint:gosec // G201: only the configured table name is formatted in, through quoteIdentifier; values are bound
 	query := fmt.Sprintf(`
 		SELECT
 			COUNT(*) as total_queries,

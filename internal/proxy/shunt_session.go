@@ -295,11 +295,10 @@ func mixedBatchError() []byte {
 }
 
 func unnamedStatementMissing() []byte {
-	b, _ := (&pgproto3.ErrorResponse{
+	return encodeMessage(&pgproto3.ErrorResponse{
 		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "26000",
 		Message: "unnamed prepared statement does not exist",
-	}).Encode(nil)
-	return b
+	})
 }
 
 // place decides the node for a message that wants node want, given the open
@@ -453,12 +452,16 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 		if ok, refused := r.start(n, msg); !ok {
 			return refused
 		}
-		if !r.write(n, fwd) {
+		parse, isParse := fwd.(*pgproto3.Parse)
+		if !isParse {
+			parse = m
+		}
+		if !r.write(n, parse) {
 			return false
 		}
 		r.forget(m.Name, n, m.Name)
 		r.stmts[m.Name] = &shuntStatement{
-			parse: fwd.(*pgproto3.Parse),
+			parse: parse,
 			bound: bound,
 			home:  n,
 			local: map[shuntNode]string{n: m.Name},

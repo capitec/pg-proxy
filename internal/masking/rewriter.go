@@ -141,7 +141,7 @@ func (r *Rewriter) Rewrite(sql string) *RewriteResult {
 		}
 
 		// Resolve table for this column
-		tableKey := r.resolveColumnTable(col, parsed.Tables, knownTables)
+		tableKey := r.resolveColumnTable(col, knownTables)
 		if tableKey == "" {
 			slog.Warn("unable to resolve table for column, skipping masking", "column", col.Column, "table_ref", col.Table)
 			continue
@@ -197,7 +197,7 @@ type columnMaskPlan struct {
 }
 
 // resolveColumnTable finds which table a column belongs to
-func (r *Rewriter) resolveColumnTable(col ColumnRef, tables []TableRef, knownTables map[string]*TableMaskingInfo) string {
+func (r *Rewriter) resolveColumnTable(col ColumnRef, knownTables map[string]*TableMaskingInfo) string {
 	// If column has explicit table reference
 	if col.Table != "" {
 		// Check if it's an alias

@@ -44,11 +44,11 @@ jobs:
           wget https://github.com/golangci/golangci-lint/releases/download/v${{ env.LINT_VERSION }}/golangci-lint-${{ env.LINT_VERSION }}-linux-amd64.deb
           sudo apt install --assume-yes ./golangci-lint-${{ env.LINT_VERSION }}-linux-amd64.deb
 
-      # --no-config stays for now: .golangci.yml is in the v1 format, which
-      # golangci-lint v2 refuses, and it enables checks (errcheck check-blank,
-      # gosec) the tree has never been run against.
+      # Runs with the repo's .golangci.yml (v2 format). Findings are fixed or
+      # suppressed at the line with //nolint:<linter> // reason, never by
+      # disabling a linter or adding a broad exclusion.
       - name: Run golangci-lint
-        run: golangci-lint run --no-config
+        run: golangci-lint run
 
   # ============================================================================
   # UNIT TESTS JOB

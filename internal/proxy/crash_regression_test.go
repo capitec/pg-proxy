@@ -24,7 +24,7 @@ import (
 
 func regTCPPair(t *testing.T) (net.Conn, net.Conn) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func regTCPPair(t *testing.T) (net.Conn, net.Conn) {
 		c, _ := ln.Accept()
 		ch <- c
 	}()
-	a, err := net.Dial("tcp", ln.Addr().String())
+	a, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +250,7 @@ func TestMaskingFailureKeepsSessionUsable(t *testing.T) {
 // fakeShunt accepts connections, completes a trivial startup, reads one query
 // and optionally answers it.
 func fakeShunt(t *testing.T, respond bool) string {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

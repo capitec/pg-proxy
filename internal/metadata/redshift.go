@@ -153,23 +153,15 @@ func (c *RedshiftCache) Reload(ctx context.Context) error {
 		return fmt.Errorf("failed to load tables: %w", err)
 	}
 
-	if err := c.loadDistributionKeys(ctx); err != nil {
-		return fmt.Errorf("failed to load distribution keys: %w", err)
-	}
-
-	if err := c.loadSortKeys(ctx); err != nil {
-		return fmt.Errorf("failed to load sort keys: %w", err)
-	}
+	c.loadDistributionKeys()
+	c.loadSortKeys()
 
 	if err := c.loadTableStats(ctx); err != nil {
 		slog.Warn("failed to load table stats", "error", err)
 		// Non-fatal - continue without stats
 	}
 
-	if err := c.loadTableSkew(ctx); err != nil {
-		slog.Warn("failed to load table skew", "error", err)
-		// Non-fatal - continue without skew
-	}
+	c.loadTableSkew()
 
 	slog.Info("metadata loaded", "tables", len(c.Tables), "with_stats", len(c.TableStats))
 
@@ -231,8 +223,8 @@ func (c *RedshiftCache) loadFromValkey(ctx context.Context) error {
 	c.Tables = cached.Tables
 
 	// Recompute derived maps from Tables — no DB queries required.
-	_ = c.loadDistributionKeys(ctx)
-	_ = c.loadSortKeys(ctx)
+	c.loadDistributionKeys()
+	c.loadSortKeys()
 
 	slog.Info("Redshift metadata loaded from Valkey cache",
 		"key", key,
@@ -366,7 +358,7 @@ func (c *RedshiftCache) loadTables(ctx context.Context) error {
 
 // loadDistributionKeys derives distribution information from the already-loaded
 // table structs. No additional database queries are issued.
-func (c *RedshiftCache) loadDistributionKeys(_ context.Context) error {
+func (c *RedshiftCache) loadDistributionKeys() {
 	for key, tbl := range c.Tables {
 		distInfo := &DistributionInfo{
 			Schema:         tbl.Schema,
@@ -395,15 +387,13 @@ func (c *RedshiftCache) loadDistributionKeys(_ context.Context) error {
 
 		c.DistributionKeys[key] = distInfo
 	}
-
-	return nil
 }
 
 // loadSortKeys derives sort-key information from the already-loaded table structs.
 // No additional database queries are issued. Sort style defaults to COMPOUND
 // (the Redshift default); detecting INTERLEAVED requires svv_table_info which
 // demands elevated privileges not available to the service account.
-func (c *RedshiftCache) loadSortKeys(_ context.Context) error {
+func (c *RedshiftCache) loadSortKeys() {
 	for key, tbl := range c.Tables {
 		sortInfo := &SortKeyInfo{
 			Schema:      tbl.Schema,
@@ -435,8 +425,6 @@ func (c *RedshiftCache) loadSortKeys(_ context.Context) error {
 
 		c.SortKeys[key] = sortInfo
 	}
-
-	return nil
 }
 
 // loadTableStats loads approximate table statistics from pg_catalog.
@@ -485,7 +473,7 @@ func (c *RedshiftCache) loadTableStats(ctx context.Context) error {
 }
 
 // loadTableSkew loads table skew information at startup
-func (c *RedshiftCache) loadTableSkew(ctx context.Context) error {
+func (c *RedshiftCache) loadTableSkew() {
 	// For each table with stats, calculate skew from the skew_rows metric
 	// This is faster than querying stv_blocklist for each table
 	for key, stats := range c.TableStats {
@@ -501,8 +489,6 @@ func (c *RedshiftCache) loadTableSkew(ctx context.Context) error {
 			SkewRatio: skewRatio,
 		}
 	}
-
-	return nil
 }
 
 // GetTable returns a table by key

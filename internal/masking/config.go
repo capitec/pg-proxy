@@ -231,9 +231,15 @@ func DefaultMaskingConfig() *MaskingConfig {
 		},
 	}
 
-	// Compile patterns
+	// Compile patterns. A pattern that does not compile keeps a nil re and is
+	// skipped by MatchInferencePattern.
 	for i := range cfg.InferencePatterns {
-		cfg.InferencePatterns[i].re, _ = regexp.Compile(cfg.InferencePatterns[i].Pattern)
+		re, err := regexp.Compile(cfg.InferencePatterns[i].Pattern)
+		if err != nil {
+			slog.Error("default masking inference pattern does not compile", "pattern", cfg.InferencePatterns[i].Pattern, "error", err)
+			continue
+		}
+		cfg.InferencePatterns[i].re = re
 	}
 
 	return cfg

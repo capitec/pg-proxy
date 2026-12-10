@@ -29,6 +29,8 @@ func TestApprovalKeyParams(t *testing.T) {
 		{"SELECT * FROM t WHERE id = $1", nil},
 		{"SELECT (SELECT count(*) FROM t WHERE id = $1)", nil},
 		{"SELEC $1", nil},
+		// pg_query omits the zero "number" of $0; reading it used to panic.
+		{"SELECT 1 LIMIT $0", []keyParam{{number: 0, rowCount: true}}},
 	}
 	for _, c := range cases {
 		got := approvalKeyParams(c.query)

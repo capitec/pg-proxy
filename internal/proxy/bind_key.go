@@ -122,11 +122,11 @@ func boundLiteral(p keyParam, oids []uint32, bind *pgproto3.Bind) (string, bool)
 func binaryInt(v []byte, oid uint32, rowCount bool) (int64, bool) {
 	switch {
 	case oid == int2OID && len(v) == 2, oid == 0 && rowCount && len(v) == 2:
-		return int64(int16(binary.BigEndian.Uint16(v))), true
+		return int64(int16(binary.BigEndian.Uint16(v))), true //nolint:gosec // G115: deliberate two's-complement reading of a wire int2
 	case oid == int4OID && len(v) == 4, oid == 0 && rowCount && len(v) == 4:
-		return int64(int32(binary.BigEndian.Uint32(v))), true
+		return int64(int32(binary.BigEndian.Uint32(v))), true //nolint:gosec // G115: deliberate two's-complement reading of a wire int4
 	case oid == int8OID && len(v) == 8, oid == 0 && rowCount && len(v) == 8:
-		return int64(binary.BigEndian.Uint64(v)), true
+		return int64(binary.BigEndian.Uint64(v)), true //nolint:gosec // G115: deliberate two's-complement reading of a wire int8
 	}
 	return 0, false
 }

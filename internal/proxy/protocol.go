@@ -239,7 +239,7 @@ func (w *keyWalk) walk(node any, capture, inTarget bool) {
 						v[k] = val
 					}
 				}
-				b, _ := json.Marshal(v) // map keys are sorted
+				b, _ := json.Marshal(v) //nolint:errcheck // v was just decoded from JSON, so it re-encodes without error; map keys are sorted
 				w.literals = append(w.literals, string(b))
 				return
 			}
@@ -277,20 +277,21 @@ func (w *keyWalk) walk(node any, capture, inTarget bool) {
 }
 
 func (w *keyWalk) addParam(pr map[string]any, rowCount bool) {
-	num, _ := pr["number"].(json.Number).Int64()
-	loc, _ := pr["location"].(json.Number).Int64()
+	// pg_query omits a zero field: $0 has no "number" (and a ParamRef at
+	// offset 0 no "location"). Both read as 0, which boundAnalysisText rejects.
+	num := jsonInt(pr["number"])
+	loc := jsonInt(pr["location"])
 	w.params = append(w.params, keyParam{number: int(num), location: int(loc), rowCount: rowCount})
 }
 
 // rowCountParam returns the ParamRef when a LIMIT or OFFSET value is a
 // parameter on its own ($1) or cast ($1::int).
 func rowCountParam(node any) map[string]any {
-	n, _ := node.(map[string]any)
+	n := jsonObject(node)
 	if tc, ok := n["TypeCast"].(map[string]any); ok {
-		n, _ = tc["arg"].(map[string]any)
+		n = jsonObject(tc["arg"])
 	}
-	pr, _ := n["ParamRef"].(map[string]any)
-	return pr
+	return jsonObject(n["ParamRef"])
 }
 
 // normalizeInClauses replaces variable-length IN clause placeholders with a single marker
@@ -353,7 +354,7 @@ func createErrorResponse(reason, detail, suggestedFix string) []byte {
 		Hint:                suggestedFix,
 		Routine:             "sqlengineer",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
@@ -368,7 +369,7 @@ func createShuntBlockedError(reason string) []byte {
 		Hint:                "Use a direct connection for write operations.",
 		Routine:             "sqlengineer_shunt",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
@@ -395,7 +396,7 @@ func createShuntedQueryError(upstreamError *pgproto3.ErrorResponse) []byte {
 		Line:                upstreamError.Line,
 		Routine:             upstreamError.Routine,
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
@@ -413,7 +414,7 @@ func createReadyForQueryStatus(status byte) []byte {
 		status = 'I'
 	}
 	rfq := &pgproto3.ReadyForQuery{TxStatus: status}
-	encoded, _ := rfq.Encode(nil)
+	encoded := encodeMessage(rfq)
 	return encoded
 }
 
@@ -774,7 +775,7 @@ func buildStartupMessage(params StartupParams) []byte {
 
 	// Build message
 	msg := make([]byte, totalLen)
-	binary.BigEndian.PutUint32(msg[:4], uint32(totalLen))
+	binary.BigEndian.PutUint32(msg[:4], uint32(totalLen)) //nolint:gosec // G115: params come from a startup packet capped at maxStartupPacketLen
 	binary.BigEndian.PutUint32(msg[4:8], params.ProtocolVersion)
 	copy(msg[8:], paramBytes)
 
@@ -810,7 +811,7 @@ func createStartupFailedResponse(id string) []byte {
 		Detail:              errorReference(id),
 		Routine:             "sqlengineer",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
@@ -824,7 +825,7 @@ func createAuthErrorResponse(message, detail string) []byte {
 		Detail:              detail,
 		Routine:             "auth",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 

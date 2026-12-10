@@ -74,7 +74,7 @@ func newTestPKI(t *testing.T) testPKI {
 // the way it can on a synchronous net.Pipe).
 func handshake(t *testing.T, clientCfg *tls.Config, cert tls.Certificate) error {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,16 +87,16 @@ func handshake(t *testing.T, clientCfg *tls.Config, cert tls.Certificate) error 
 		}
 		defer func() { _ = s.Close() }()
 		_ = s.SetDeadline(time.Now().Add(5 * time.Second))
-		_ = tls.Server(s, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}).Handshake()
+		_ = tls.Server(s, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}).HandshakeContext(t.Context())
 	}()
 
-	c, err := net.Dial("tcp", ln.Addr().String())
+	c, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	return tls.Client(c, clientCfg).Handshake()
+	return tls.Client(c, clientCfg).HandshakeContext(t.Context())
 }
 
 func TestBuildBackendTLSConfig_Modes(t *testing.T) {

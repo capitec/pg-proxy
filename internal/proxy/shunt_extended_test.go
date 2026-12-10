@@ -149,7 +149,7 @@ type shuntTestSession struct {
 
 func startShuntSession(t *testing.T, shuntDelay time.Duration) *shuntTestSession {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +346,7 @@ func TestShuntExtended_PrepareDescribeFlow(t *testing.T) {
 // When the shunt node cannot be reached, a shunted statement is refused and
 // the session carries on.
 func TestShuntExtended_ShuntUnavailable(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -142,21 +144,32 @@ func (t *PostgreSQLTools) GetToolDefinitions() []ToolDefinition {
 	}
 }
 
+// stringArg returns m[key] when it is a string, and "" otherwise: a tool
+// argument the model left out or gave the wrong type, or an absent field of
+// a parse tree.
+func stringArg(m map[string]any, key string) string {
+	s, ok := m[key].(string)
+	if !ok {
+		return ""
+	}
+	return s
+}
+
 // CallTool executes a tool and returns the result
 func (t *PostgreSQLTools) CallTool(ctx context.Context, name string, args map[string]any) (string, error) {
 	switch name {
 	case "get_schema":
-		table, _ := args["table"].(string)
+		table := stringArg(args, "table")
 		return t.getSchema(ctx, table)
 	case "get_indexes":
-		table, _ := args["table"].(string)
+		table := stringArg(args, "table")
 		return t.getIndexes(ctx, table)
 	case "get_table_stats":
-		table, _ := args["table"].(string)
+		table := stringArg(args, "table")
 		return t.getTableStats(ctx, table)
 	case "get_column_stats":
-		table, _ := args["table"].(string)
-		column, _ := args["column"].(string)
+		table := stringArg(args, "table")
+		column := stringArg(args, "column")
 		return t.getColumnStats(ctx, table, column)
 	case "get_pg_settings":
 		if t.db == nil {
@@ -167,7 +180,7 @@ func (t *PostgreSQLTools) CallTool(ctx context.Context, name string, args map[st
 		if t.db == nil {
 			return "", fmt.Errorf("no database connection available")
 		}
-		query, _ := args["query"].(string)
+		query := stringArg(args, "query")
 		return t.explainQuery(ctx, query)
 	default:
 		return "", fmt.Errorf("unknown tool: %s", name)
@@ -520,7 +533,11 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 	if err != nil {
 		return "", fmt.Errorf("explain: begin transaction failed: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			slog.Warn("explain: rollback failed", "error", err)
+		}
+	}()
 
 	if t.access != nil {
 		// EXPLAIN only what the client's role could read itself. The
@@ -562,7 +579,7 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		if _, err := parseSingleStatement(t.original); err != nil {
 			return "", fmt.Errorf("explain: %w", err)
 		}
-		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+t.original).Scan(&planJSON)
+		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+t.original).Scan(&planJSON) //nolint:gosec // G701: explaining the client's own query is the purpose; parsed as one statement above, in a read-only transaction that is rolled back
 	case maxParam > 0:
 		planJSON, err = explainGeneric(ctx, tx, query, maxParam)
 	default:
@@ -607,8 +624,12 @@ func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int)
 	// Prepared statements belong to the session, not the transaction:
 	// remove it before the connection goes back to the pool.
 	defer func() {
-		_, _ = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pgproxy_explain", simple)
-		_, _ = tx.ExecContext(ctx, "DEALLOCATE "+name, simple)
+		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pgproxy_explain", simple); err != nil {
+			slog.Warn("explain: rollback to savepoint failed", "error", err)
+		}
+		if _, err := tx.ExecContext(ctx, "DEALLOCATE "+name, simple); err != nil {
+			slog.Warn("explain: deallocate failed; the prepared statement stays on the pooled connection", "statement", name, "error", err)
+		}
 	}()
 	args := strings.TrimSuffix(strings.Repeat("NULL,", maxParam), ",")
 	if err := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) EXECUTE "+name+"("+args+")", simple).Scan(&planJSON); err != nil {

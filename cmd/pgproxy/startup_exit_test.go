@@ -65,7 +65,7 @@ func TestExitScenario(t *testing.T) {
 
 func runExitScenario(t *testing.T, scenario string, env ...string) (int, string) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestExitScenario$", "-test.count=1")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestExitScenario$", "-test.count=1")
 	cmd.Env = append(os.Environ(), append([]string{exitScenarioEnv + "=" + scenario}, env...)...)
 	out, err := cmd.CombinedOutput()
 	var exitErr *exec.ExitError
@@ -88,7 +88,7 @@ func TestStartupExits(t *testing.T) {
 	if err := os.WriteFile(noPEM, []byte("not a certificate\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
