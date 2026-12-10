@@ -6,6 +6,32 @@ Docker image tags take the form `VERSION-BUILDNUMBER` (e.g. `1.3.0-42`).
 
 ---
 
+## [Unreleased]
+
+### Security
+- AI analysis fails open by default (`ANALYSIS_FAILURE_MODE=open|closed`): an LLM or cache failure no longer fails a read.
+- JWT mode: a token over a non-TLS client connection is refused (`ALLOW_JWT_WITHOUT_TLS` to opt out); sessions close at token expiry or `MAX_SESSION_LIFETIME`; `SET application_name`, DO blocks and (with masking) `SET search_path` are refused; `pg_stat_activity`, `pg_stat_statements` and `pg_*_backend` are blocked unless per-user roles are configured.
+- Optional per-user roles in JWT mode (`OIDC_ROLE_CLAIM`, `OIDC_ROLE_MAP`, `OIDC_ALLOWED_PG_ROLES`).
+- Analysis tools (catalog lookups, EXPLAIN) only see what the client's role may `SELECT`, and a cached verdict's text is shown only to the role it was analysed for (`ANALYSIS_CLIENT_PRIVILEGES`, default `true`).
+- The approval cache key separates queries that differ in select-list function arguments, and extended-protocol LIMIT/OFFSET parameters are analysed at Bind with their bound values (rounded up to a power of ten). Key version is now `v4`.
+- Valkey values are signed with `VALKEY_HMAC_KEY`; `VALKEY_HMAC_PREVIOUS_KEYS` allows key rotation. Values above `VALKEY_MAX_VALUE_BYTES` are ignored; keys carry `VALKEY_KEY_PREFIX`. A Valkey outage is reported as an error, not a cache miss.
+- Literals are stripped from what the LLM sees (`LLM_SEND_RAW_QUERY` to opt out). The config generator is schema-only unless `CONFIG_GENERATOR_ALLOW_SAMPLE_DATA=true`.
+- Backend: service-account password not sent in cleartext without TLS (`ALLOW_INSECURE_BACKEND_PASSWORD`); dial and startup timeouts (`BACKEND_DIAL_TIMEOUT`, `BACKEND_STARTUP_TIMEOUT`).
+- Masking that cannot prove a query safe is logged as `masking_unverified` (`MASKING_UNSAFE_MODE=allow|refuse`).
+
+### Added
+- `PROXY_PROTOCOL_TRUSTED_CIDRS` (PROXY protocol v1/v2 behind an NLB), `METADATA_MAX_DATABASES`, `REPORTER_RETENTION_DAYS`, `PORTKEY_ALLOW_HTTP`, `PGPROXY_ENV_FILE`.
+
+### Changed
+- Settings parse strictly; startup fails on an invalid value, a missing `OIDC_AUDIENCE`, a non-https OIDC discovery URL (unless `OIDC_ALLOW_HTTP_DISCOVERY`) or JWT without TLS.
+- `.env` is not loaded in production; `REDSHIFT_SSLMODE` defaults to `verify-full`.
+- The approval cache starts cold once after upgrading (new key version and prefix): roll out in batches.
+
+### Removed
+- Unused `RedisRewriteCache`.
+
+---
+
 ## [1.5.0] - 2026-06-10
 
 ### Security (Internal Pentest PGP-2026-06)
