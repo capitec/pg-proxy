@@ -580,7 +580,7 @@ func (p *Proxy) connectBackend(addr, sslMode string, tlsConfig *tls.Config) (net
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to %s: %w", addr, err)
 	}
-	_ = conn.SetDeadline(deadline)
+	noteDeadlineErr(conn.SetDeadline(deadline))
 
 	// If SSL is disabled, return plain connection
 	if sslMode == "disable" || sslMode == "" {
@@ -618,7 +618,7 @@ func (p *Proxy) connectBackend(addr, sslMode string, tlsConfig *tls.Config) (net
 		if err != nil {
 			return nil, err
 		}
-		_ = plain.SetDeadline(deadline)
+		noteDeadlineErr(plain.SetDeadline(deadline))
 		return plain, nil
 	}
 
@@ -685,14 +685,14 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 
 	// Per-IP rate limit — checked before TLS handshake or backend dial (IPT-012).
 	if p.maxConnsPerIPpm > 0 {
-		ip, _, _ := net.SplitHostPort(clientAddr)
-		if ip == "" {
+		ip, _, err := net.SplitHostPort(clientAddr)
+		if err != nil || ip == "" {
 			ip = clientAddr
 		}
 		if !p.getIPLimiter(rateLimitKey(ip)).Allow() {
 			slog.Warn("connection rejected: per-IP rate limit exceeded", "client", clientAddr)
 			errMsg := createAuthErrorResponse("rate limit exceeded", "Too many connection attempts from your IP, please slow down")
-			_, _ = clientConn.Write(errMsg)
+			writeBestEffort(clientConn, errMsg)
 			return
 		}
 	}
@@ -706,7 +706,7 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 		)
 		// Send error to client before closing
 		errMsg := createAuthErrorResponse("connection limit exceeded", "Too many active connections, please try again later")
-		_, _ = clientConn.Write(errMsg) // Best effort write in error path
+		writeBestEffort(clientConn, errMsg) // Best effort write in error path
 		return
 	}
 	defer p.releaseConnection()
@@ -714,7 +714,7 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	slog.Debug("new connection", "client", clientAddr, "mode", p.mode, "active_conns", p.activeConnCount())
 
 	// Set authentication timeout to prevent slowloris attacks
-	_ = clientConn.SetDeadline(time.Now().Add(authTimeout))
+	noteDeadlineErr(clientConn.SetDeadline(time.Now().Add(authTimeout)))
 
 	// Handle SSL negotiation
 	var err error
@@ -763,7 +763,7 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	if err != nil {
 		errID := newErrorID()
 		slog.Error("failed to connect to backend", "backend", p.backendAddr, "error", err, "error_id", errID)
-		_, _ = clientConn.Write(createStartupFailedResponse(errID))
+		writeBestEffort(clientConn, createStartupFailedResponse(errID))
 		return
 	}
 	// closeReason and clientDatabase are declared here so the defer below captures
@@ -804,8 +804,8 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	slog.Debug("authentication complete", "client", clientAddr, "database", clientDatabase)
 
 	// Clear the authentication timeout - connection is now authenticated
-	_ = clientConn.SetDeadline(time.Time{})
-	_ = serverConn.SetDeadline(time.Time{})
+	noteDeadlineErr(clientConn.SetDeadline(time.Time{}))
+	noteDeadlineErr(serverConn.SetDeadline(time.Time{}))
 
 	// Eagerly load and cache metadata for this database in the background
 	// This ensures metadata is saved to Valkey soon after connection,
@@ -870,7 +870,7 @@ func readClientStartup(clientConn net.Conn) (lenBuf, startupBody []byte, err err
 	if protocolVersion == sslRequestCode {
 		// SSL request - deny it
 		slog.Debug("SSL request received, denying")
-		_, _ = clientConn.Write([]byte{'N'})
+		writeBestEffort(clientConn, []byte{'N'})
 
 		// Now read the real startup message
 		if _, err := io.ReadFull(clientConn, lenBuf); err != nil {
@@ -988,7 +988,7 @@ func (p *Proxy) forwardStartupPhase(clientConn, serverConn net.Conn, lenBuf, sta
 			if authType == 5 { // AuthenticationMD5Password
 				slog.Warn("rejecting MD5 authentication request from backend — set ALLOW_MD5_AUTH=true to permit it")
 				errResp := createAuthErrorResponse("MD5 authentication not permitted", "Upgrade the database connection to SCRAM-SHA-256 or enable ALLOW_MD5_AUTH=true")
-				_, _ = clientConn.Write(errResp)
+				writeBestEffort(clientConn, errResp)
 				return "", fmt.Errorf("MD5 authentication rejected (ALLOW_MD5_AUTH not set)")
 			}
 		}
@@ -1099,7 +1099,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 	if protocolVersion == sslRequestCode {
 		// SSL request - deny it
 		slog.Debug("SSL request received during auth, denying")
-		_, _ = clientConn.Write([]byte{'N'})
+		writeBestEffort(clientConn, []byte{'N'})
 
 		// Now read the real startup message
 		if _, err := io.ReadFull(clientConn, lenBuf); err != nil {
@@ -1125,7 +1125,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 
 	// The token is a bearer credential: never ask for it over plaintext.
 	if !p.jwtTransportAllowed(clientConn) {
-		_, _ = clientConn.Write(createAuthErrorResponse("TLS is required for JWT authentication",
+		writeBestEffort(clientConn, createAuthErrorResponse("TLS is required for JWT authentication",
 			"Connect with sslmode=require (or stronger); the proxy will not accept a token over an unencrypted connection."))
 		return nil, nil, nil, fmt.Errorf("refused JWT login over a non-TLS connection")
 	}
@@ -1148,7 +1148,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 
 	msgType := header[0]
 	if msgType != 'p' { // PasswordMessage
-		_, _ = clientConn.Write(createAuthErrorResponse("Authentication failed", "Expected password message"))
+		writeBestEffort(clientConn, createAuthErrorResponse("Authentication failed", "Expected password message"))
 		return nil, nil, nil, fmt.Errorf("expected password message, got %c", msgType)
 	}
 
@@ -1169,11 +1169,11 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 	session, err := p.authenticator.ValidateToken(ctx, token)
 	if err != nil {
 		slog.Warn("JWT validation failed", "user", params.User, "error", err)
-		_, _ = clientConn.Write(createAuthErrorResponse("Authentication failed", "Invalid or expired token"))
+		writeBestEffort(clientConn, createAuthErrorResponse("Authentication failed", "Invalid or expired token"))
 		return nil, nil, nil, fmt.Errorf("token validation failed: %w", err)
 	}
 	if _, err := p.resolvePGRole(session); err != nil {
-		_, _ = clientConn.Write(createAuthErrorResponse("Authentication failed", "Your token does not grant an allowed database role"))
+		writeBestEffort(clientConn, createAuthErrorResponse("Authentication failed", "Your token does not grant an allowed database role"))
 		return nil, nil, nil, err
 	}
 
@@ -1366,14 +1366,14 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 		if msgType == 'E' {
 			errID := newErrorID()
 			slog.Error("backend error during startup with JWT auth", "error", parseErrorFields(body), "error_id", errID)
-			_, _ = clientConn.Write(createStartupFailedResponse(errID))
+			writeBestEffort(clientConn, createStartupFailedResponse(errID))
 			return "", fmt.Errorf("backend error during startup (error_id %s)", errID)
 		}
 
 		// Assume the per-user role before the client gets its first ReadyForQuery.
 		if msgType == 'Z' && pgRole != "" {
 			if err := p.applySessionRole(serverConn, pgRole, clientConn); err != nil {
-				_, _ = clientConn.Write(createAuthErrorResponse("Authentication failed", "Could not assume the database role for your identity"))
+				writeBestEffort(clientConn, createAuthErrorResponse("Authentication failed", "Could not assume the database role for your identity"))
 				return "", err
 			}
 		}
@@ -1849,8 +1849,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 
 	// Retrieve connection context for audit trail
 	var clientIP, username, analysisRole string
-	if ctx, ok := p.connContexts.Load(clientConn); ok {
-		connCtx := ctx.(*connContext)
+	if connCtx, ok := p.loadConnContext(clientConn); ok {
 		clientIP = connCtx.clientIP
 		username = connCtx.username
 		analysisRole = connCtx.analysisRole
@@ -2122,7 +2121,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			case *pgproto3.Terminate:
 				// Forward to server for a clean backend close, then exit
 				if encoded, err := msg.Encode(nil); err == nil {
-					_, _ = serverConn.Write(encoded)
+					writeBestEffort(serverConn, encoded)
 				}
 				closeDone("client sent Terminate")
 				return
@@ -2229,8 +2228,8 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	// clientWrites is deliberately never closed: other goroutines may still be
 	// selecting on a send to it, and a send on a closed channel panics. Every
 	// sender also selects on done, and the writer exits on done.
-	_ = clientConn.SetReadDeadline(time.Now())
-	_ = serverConn.SetReadDeadline(time.Now())
+	noteDeadlineErr(clientConn.SetReadDeadline(time.Now()))
+	noteDeadlineErr(serverConn.SetReadDeadline(time.Now()))
 	wg.Wait() // Wait for all goroutines to finish
 	return closeReason
 }
@@ -2260,7 +2259,7 @@ func runClientWriter(clientConn net.Conn, clientWrites <-chan []byte, done <-cha
 				return
 			}
 		case <-done:
-			_ = clientConn.SetWriteDeadline(time.Now().Add(clientWriteDrainTimeout))
+			noteDeadlineErr(clientConn.SetWriteDeadline(time.Now().Add(clientWriteDrainTimeout)))
 			for {
 				select {
 				case data := <-clientWrites:
@@ -2348,8 +2347,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 
 	// Retrieve connection context for audit trail
 	var clientIP, username, analysisRole string
-	if ctx, ok := p.connContexts.Load(clientConn); ok {
-		connCtx := ctx.(*connContext)
+	if connCtx, ok := p.loadConnContext(clientConn); ok {
 		clientIP = connCtx.clientIP
 		username = connCtx.username
 		analysisRole = connCtx.analysisRole
@@ -2415,7 +2413,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 			return nil, nil, fmt.Errorf("shunt node auth failed: %w", err)
 		}
 		// connectBackend's deadline covered the startup; queries run unbounded.
-		_ = conn.SetDeadline(time.Time{})
+		noteDeadlineErr(conn.SetDeadline(time.Time{}))
 
 		// The startup above can take a while; re-check under the same lock.
 		select {
@@ -2597,7 +2595,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				query = m.Query
 			case *pgproto3.Terminate:
 				if encoded, err := msg.Encode(nil); err == nil {
-					_, _ = fastConn.Write(encoded)
+					writeBestEffort(fastConn, encoded)
 				}
 				closeDone("client sent Terminate")
 				return
@@ -2701,11 +2699,11 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 
 	<-done
 	// Cleanup
-	_ = clientConn.SetReadDeadline(time.Now())
-	_ = fastConn.SetReadDeadline(time.Now())
+	noteDeadlineErr(clientConn.SetReadDeadline(time.Now()))
+	noteDeadlineErr(fastConn.SetReadDeadline(time.Now()))
 	shuntMu.Lock()
 	if shuntConn != nil {
-		_ = shuntConn.SetReadDeadline(time.Now())
+		noteDeadlineErr(shuntConn.SetReadDeadline(time.Now()))
 		_ = shuntConn.Close()
 	}
 	shuntMu.Unlock()
@@ -2775,8 +2773,8 @@ func (p *Proxy) proxyStartupPhaseForShunt(clientConn, shuntConn net.Conn) error 
 		switch msgType {
 		case 'Z': // ReadyForQuery
 			slog.Debug("shunt node ready")
-			if v, ok := p.connContexts.Load(clientConn); ok && v.(*connContext).pgRole != "" {
-				return p.applySessionRole(shuntConn, v.(*connContext).pgRole, nil)
+			if cc, ok := p.loadConnContext(clientConn); ok && cc.pgRole != "" {
+				return p.applySessionRole(shuntConn, cc.pgRole, nil)
 			}
 			return nil
 		case 'E': // ErrorResponse

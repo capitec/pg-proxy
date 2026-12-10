@@ -239,7 +239,7 @@ func (w *keyWalk) walk(node any, capture, inTarget bool) {
 						v[k] = val
 					}
 				}
-				b, _ := json.Marshal(v) // map keys are sorted
+				b, _ := json.Marshal(v) //nolint:errcheck // v was just decoded from JSON, so it re-encodes without error; map keys are sorted
 				w.literals = append(w.literals, string(b))
 				return
 			}
@@ -354,7 +354,7 @@ func createErrorResponse(reason, detail, suggestedFix string) []byte {
 		Hint:                suggestedFix,
 		Routine:             "sqlengineer",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
@@ -369,7 +369,7 @@ func createShuntBlockedError(reason string) []byte {
 		Hint:                "Use a direct connection for write operations.",
 		Routine:             "sqlengineer_shunt",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
@@ -396,7 +396,7 @@ func createShuntedQueryError(upstreamError *pgproto3.ErrorResponse) []byte {
 		Line:                upstreamError.Line,
 		Routine:             upstreamError.Routine,
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
@@ -414,7 +414,7 @@ func createReadyForQueryStatus(status byte) []byte {
 		status = 'I'
 	}
 	rfq := &pgproto3.ReadyForQuery{TxStatus: status}
-	encoded, _ := rfq.Encode(nil)
+	encoded := encodeMessage(rfq)
 	return encoded
 }
 
@@ -811,7 +811,7 @@ func createStartupFailedResponse(id string) []byte {
 		Detail:              errorReference(id),
 		Routine:             "sqlengineer",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
@@ -825,7 +825,7 @@ func createAuthErrorResponse(message, detail string) []byte {
 		Detail:              detail,
 		Routine:             "auth",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
