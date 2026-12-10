@@ -241,7 +241,7 @@ func TestValidateToken(t *testing.T) {
 			t.Fatalf("failed to create auth with override: %v", err)
 		}
 
-		if err := authWithOverride.Initialize(ctx); err != nil {
+		if err = authWithOverride.Initialize(ctx); err != nil {
 			t.Fatalf("failed to initialize auth with override: %v", err)
 		}
 

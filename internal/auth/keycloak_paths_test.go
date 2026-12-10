@@ -64,7 +64,7 @@ func TestValidateToken_NoExpectedIssuer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Initialize(context.Background()); err != nil {
+	if err = a.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	_, err = a.ValidateToken(context.Background(), idp.sign(t, jwt.SigningMethodRS256, idp.kid, idp.claims()))

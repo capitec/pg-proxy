@@ -339,10 +339,10 @@ func (k *KeycloakAuth) ValidateToken(ctx context.Context, tokenString string) (*
 	}
 
 	// Validate audience
-	if err := k.validateAudience(claims); err != nil {
+	if err = k.validateAudience(claims); err != nil {
 		return nil, err
 	}
-	if err := k.validateTypeAndParty(claims); err != nil {
+	if err = k.validateTypeAndParty(claims); err != nil {
 		return nil, err
 	}
 

@@ -419,7 +419,7 @@ func (tc *TestContext) ConnectDatabases() error {
 	if err != nil {
 		return fmt.Errorf("failed to connect to fast DB: %w", err)
 	}
-	if err := tc.fastDB.PingContext(context.Background()); err != nil {
+	if err = tc.fastDB.PingContext(context.Background()); err != nil {
 		return fmt.Errorf("failed to ping fast DB: %w", err)
 	}
 
@@ -428,7 +428,7 @@ func (tc *TestContext) ConnectDatabases() error {
 	if err != nil {
 		// Not fatal - shunt DB is optional for non-shunt tests
 		tc.shuntDB = nil
-	} else if err := tc.shuntDB.PingContext(context.Background()); err != nil {
+	} else if err = tc.shuntDB.PingContext(context.Background()); err != nil {
 		// Not fatal - shunt DB is optional for non-shunt tests
 		tc.shuntDB = nil
 	}
@@ -439,7 +439,7 @@ func (tc *TestContext) ConnectDatabases() error {
 	if err != nil {
 		// Not fatal - reporter DB is optional
 		tc.reporterDB = nil
-	} else if err := tc.reporterDB.PingContext(context.Background()); err != nil {
+	} else if err = tc.reporterDB.PingContext(context.Background()); err != nil {
 		// Not fatal - reporter DB is optional
 		tc.reporterDB = nil
 	}

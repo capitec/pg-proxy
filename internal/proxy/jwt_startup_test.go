@@ -84,7 +84,7 @@ func startJWTBackend(t *testing.T) (string, *jwtBackend) {
 		b.params = sm.(*pgproto3.StartupMessage).Parameters
 		b.mu.Unlock()
 		_, _ = c.Write(regMsg(&pgproto3.AuthenticationCleartextPassword{}))
-		if err := be.SetAuthType(pgproto3.AuthTypeCleartextPassword); err != nil {
+		if err = be.SetAuthType(pgproto3.AuthTypeCleartextPassword); err != nil {
 			return
 		}
 		m, err := be.Receive()

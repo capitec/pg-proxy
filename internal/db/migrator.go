@@ -105,7 +105,7 @@ func MustMigrate(db *sql.DB, dbName string) {
 	}
 	defer func() { _ = migrator.Close() }()
 
-	if err := migrator.Up(); err != nil {
+	if err = migrator.Up(); err != nil {
 		slog.Error("failed to run migrations", "error", err)
 		os.Exit(1)
 	}

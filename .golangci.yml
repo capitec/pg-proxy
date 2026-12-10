@@ -12,6 +12,9 @@ linters:
     - unconvert
     - unparam
   settings:
+    govet:
+      enable:
+        - shadow
     errcheck:
       check-type-assertions: true
       check-blank: true

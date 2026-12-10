@@ -81,8 +81,8 @@ func handshake(t *testing.T, clientCfg *tls.Config, cert tls.Certificate) error 
 	defer func() { _ = ln.Close() }()
 
 	go func() {
-		s, err := ln.Accept()
-		if err != nil {
+		s, aerr := ln.Accept()
+		if aerr != nil {
 			return
 		}
 		defer func() { _ = s.Close() }()

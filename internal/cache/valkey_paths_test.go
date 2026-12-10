@@ -57,7 +57,7 @@ func TestNewValkeyApprovalCache_StandaloneTLS(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if c, err := NewValkeyApprovalCache(ctx, ValkeyConfig{URL: url}); err == nil {
+	if c, cerr := NewValkeyApprovalCache(ctx, ValkeyConfig{URL: url}); cerr == nil {
 		_ = c.Close()
 		t.Fatal("self-signed certificate accepted without VALKEY_TLS_SKIP_VERIFY")
 	}

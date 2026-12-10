@@ -384,7 +384,7 @@ func initReporter(ctx context.Context, cfg *config.Config) reporter.Reporter {
 			os.Exit(1)
 		}
 		dbPkg.MustMigrate(migrationDB, "pgproxy")
-		if err := migrationDB.Close(); err != nil {
+		if err = migrationDB.Close(); err != nil {
 			slog.Warn("failed to close migration connection", "error", err)
 		}
 
@@ -800,8 +800,8 @@ func runConfigGenerator(ctx context.Context, cfg *config.Config) {
 		os.Exit(1)
 	}
 	defer func() {
-		if err := generator.Close(); err != nil {
-			slog.Warn("failed to close generator", "error", err)
+		if cerr := generator.Close(); cerr != nil {
+			slog.Warn("failed to close generator", "error", cerr)
 		}
 	}()
 
