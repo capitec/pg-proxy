@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -498,8 +499,10 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 			return refused
 		}
 		parse, isParse := fwd.(*pgproto3.Parse)
-		if !isParse {
-			parse = m
+		if !isParse || parse == m {
+			// pgproto3 reuses its Parse struct for every message it decodes,
+			// so a later Parse would overwrite the statement held here.
+			parse = &pgproto3.Parse{Name: m.Name, Query: m.Query, ParameterOIDs: slices.Clone(m.ParameterOIDs)}
 		}
 		if !r.write(n, parse) {
 			return false
