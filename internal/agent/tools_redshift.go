@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
 	"sort"
 	"strings"
+
+	pg_query "github.com/pganalyze/pg_query_go/v6"
 
 	"pgproxy/internal/metadata"
 	"pgproxy/internal/redact"
@@ -452,6 +455,9 @@ func rsStatsToMap(stats *metadata.TableStatsInfo) map[string]any {
 
 func (t *RedshiftTools) explainQuery(ctx context.Context, query string) (string, error) {
 	target := t.explainTarget(query)
+	if err := redshiftSingleStatement(target); err != nil {
+		return "", fmt.Errorf("explain: %w", err)
+	}
 	if t.access != nil {
 		// EXPLAIN only what the client's user could read itself, checking
 		// the query actually explained.
@@ -468,6 +474,24 @@ func (t *RedshiftTools) explainQuery(ctx context.Context, query string) (string,
 		plan = cleanText(redact.Literals(plan))
 	}
 	return plan, nil
+}
+
+// redshiftSingleStatement requires q to be one statement. Redshift syntax
+// (TOP, Redshift-only functions) does not always parse as PostgreSQL, so the
+// statements are split with pg_query's scanner, which tolerates it, rather
+// than its parser. The scanner follows PostgreSQL's quoting; where Redshift
+// reads a literal differently (backslash escapes), the scanner ends the
+// literal early, so it sees more statements, not fewer, and refuses. The
+// driver's own refusal of multiple statements remains a second check.
+func redshiftSingleStatement(q string) error {
+	stmts, err := pg_query.SplitWithScanner(q, true)
+	if err != nil {
+		return errors.New("query does not scan")
+	}
+	if len(stmts) != 1 {
+		return fmt.Errorf("exactly one statement is required, got %d", len(stmts))
+	}
+	return nil
 }
 
 // explainTarget picks the SQL to explain. In redacting mode the LLM knows
