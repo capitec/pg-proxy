@@ -50,6 +50,11 @@ type memoryCacheEntry struct {
 	expiresAt   time.Time
 }
 
+// entryOf returns the cache entry held by an element of the LRU list.
+func entryOf(el *list.Element) *memoryCacheEntry {
+	return el.Value.(*memoryCacheEntry) //nolint:errcheck // only *memoryCacheEntry is ever pushed onto the LRU list
+}
+
 // NewMemoryRewriteCache creates a new in-memory rewrite cache holding at most
 // DefaultMemoryRewriteCacheMaxEntries entries.
 // The cache starts a background cleanup goroutine that can be stopped by calling Close().
@@ -83,7 +88,7 @@ func (c *MemoryRewriteCache) Get(ctx context.Context, fingerprint string) (*Cach
 		return nil, nil // Cache miss
 	}
 
-	entry := el.Value.(*memoryCacheEntry)
+	entry := entryOf(el)
 	if time.Now().After(entry.expiresAt) {
 		return nil, nil // Expired
 	}
@@ -97,7 +102,7 @@ func (c *MemoryRewriteCache) Set(ctx context.Context, fingerprint string, result
 	defer c.mu.Unlock()
 
 	if el, ok := c.entries[fingerprint]; ok {
-		entry := el.Value.(*memoryCacheEntry)
+		entry := entryOf(el)
 		entry.result = result
 		entry.expiresAt = time.Now().Add(ttl)
 		c.lru.MoveToFront(el)
@@ -112,7 +117,7 @@ func (c *MemoryRewriteCache) Set(ctx context.Context, fingerprint string, result
 	for c.lru.Len() > c.maxEntries {
 		oldest := c.lru.Back()
 		c.lru.Remove(oldest)
-		delete(c.entries, oldest.Value.(*memoryCacheEntry).fingerprint)
+		delete(c.entries, entryOf(oldest).fingerprint)
 	}
 	return nil
 }
@@ -172,7 +177,7 @@ func (c *MemoryRewriteCache) cleanup() {
 
 	now := time.Now()
 	for key, el := range c.entries {
-		if now.After(el.Value.(*memoryCacheEntry).expiresAt) {
+		if now.After(entryOf(el).expiresAt) {
 			c.lru.Remove(el)
 			delete(c.entries, key)
 		}

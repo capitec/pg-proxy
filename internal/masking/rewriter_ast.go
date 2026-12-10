@@ -711,7 +711,7 @@ func buildMaskNode(expr *pg_query.Node, mt MaskType, params map[string]any) (*pg
 	walkNode(val, func(n *pg_query.Node) bool {
 		if cr := n.GetColumnRef(); cr != nil && len(cr.Fields) == 1 {
 			if s := cr.Fields[0].GetString_(); s != nil && s.Sval == maskPlaceholder {
-				n.Node = proto.Clone(expr).(*pg_query.Node).Node
+				n.Node = proto.Clone(expr).(*pg_query.Node).Node //nolint:errcheck // proto.Clone returns the dynamic type of its argument, *pg_query.Node
 				return false
 			}
 		}
