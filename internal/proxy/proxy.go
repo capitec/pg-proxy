@@ -950,6 +950,9 @@ func (p *Proxy) forwardStartupPhase(clientConn, serverConn net.Conn, lenBuf, sta
 
 	// Now proxy raw messages until ReadyForQuery
 	header := make([]byte, 5)
+	// filteredPLUS: SCRAM-SHA-256-PLUS was removed from the backend's offer,
+	// so the client's channel-binding flag is rewritten (see below).
+	filteredPLUS := false
 	for {
 		// Read server message
 		if _, err := io.ReadFull(serverConn, header); err != nil {
@@ -982,6 +985,7 @@ func (p *Proxy) forwardStartupPhase(clientConn, serverConn net.Conn, lenBuf, sta
 				filtered := filterSCRAMPLUS(mechanisms)
 				if len(filtered) != len(mechanisms) {
 					slog.Debug("removed SCRAM-SHA-256-PLUS due to TLS termination", "filtered", filtered)
+					filteredPLUS = true
 
 					// Rebuild the AuthenticationSASL message with filtered mechanisms
 					body = rebuildAuthenticationSASL(filtered)
@@ -1047,7 +1051,10 @@ func (p *Proxy) forwardStartupPhase(clientConn, serverConn net.Conn, lenBuf, sta
 
 			// If this is a SASL message and we filtered SCRAM-SHA-256-PLUS,
 			// we need to rewrite channel binding attributes to prevent errors.
-			if clientMsgType == 'p' && p.tlsConfig != nil {
+			// Only then: a backend that never offered PLUS expects the
+			// client's "y" flag, and the client's proof covers c=eSws, so a
+			// rewrite there breaks every login with channel_binding=prefer.
+			if clientMsgType == 'p' && filteredPLUS {
 				// Detect message type by checking if it has a mechanism (initial response)
 				// SASLInitialResponse: mechanism\0 + data_len(4) + data
 				// SASLResponse: just data (no mechanism, no prefix)
