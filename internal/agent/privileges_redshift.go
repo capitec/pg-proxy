@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5"
+	pg_query "github.com/pganalyze/pg_query_go/v6"
 
 	"pgproxy/internal/metadata"
 )
@@ -142,7 +143,7 @@ func (a *redshiftAccess) tableVisible(ctx context.Context, tbl *metadata.Redshif
 // column). A name that may be a CTE counts only if it is a relation:
 // has_table_privilege fails for a name that does not exist.
 func (a *redshiftAccess) queryVisible(ctx context.Context, query string, cache *metadata.RedshiftCache) error {
-	refs, err := queryRelationRefs(query)
+	refs, err := queryRelationRefs(withoutTop(query))
 	if err != nil {
 		return err
 	}
@@ -170,4 +171,35 @@ func (a *redshiftAccess) queryVisible(ctx context.Context, query string, cache *
 		return errNotVisible(rel)
 	}
 	return nil
+}
+
+// withoutTop removes Redshift's SELECT TOP n, which PostgreSQL's parser
+// rejects, so that the relations a query reads can still be found. The
+// result is only parsed for its relations, never run. Other syntax
+// PostgreSQL cannot parse still fails, and the check denies.
+func withoutTop(query string) string {
+	scan, err := pg_query.Scan(query)
+	if err != nil {
+		return query
+	}
+	toks := scan.GetTokens()
+	var cuts [][2]int32
+	for i := 0; i+2 < len(toks); i++ {
+		if toks[i].GetToken() != pg_query.Token_SELECT {
+			continue
+		}
+		j := i + 1
+		if t := toks[j].GetToken(); (t == pg_query.Token_DISTINCT || t == pg_query.Token_ALL) && j+2 < len(toks) {
+			j++
+		}
+		top, n := toks[j], toks[j+1]
+		if top.GetToken() == pg_query.Token_IDENT && strings.EqualFold(query[top.GetStart():top.GetEnd()], "top") &&
+			n.GetToken() == pg_query.Token_ICONST {
+			cuts = append(cuts, [2]int32{top.GetStart(), n.GetEnd()})
+		}
+	}
+	for k := len(cuts) - 1; k >= 0; k-- {
+		query = query[:cuts[k][0]] + query[cuts[k][1]:]
+	}
+	return query
 }
