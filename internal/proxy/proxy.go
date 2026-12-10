@@ -786,7 +786,7 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	if p.authenticator != nil {
 		// Use pre-parsed startup data for authenticated connections
 		// Inject JWT user email into application_name for audit visibility
-		db, err := p.proxyStartupPhaseWithAuth(clientConn, serverConn, startupBody, lenBuf, authSession)
+		db, err := p.proxyStartupPhaseWithAuth(clientConn, serverConn, startupBody, authSession)
 		if err != nil {
 			slog.Error("startup phase failed", "client", clientAddr, "error", err)
 			return
@@ -1195,7 +1195,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 // The client's username is replaced with the backend service account credentials,
 // and the JWT user's email is injected into application_name for audit visibility.
 // Returns the actual database that will be used (backend database if specified, otherwise client's database).
-func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, startupBody, lenBuf []byte, authSession AuthSession) (string, error) {
+func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, startupBody []byte, authSession AuthSession) (string, error) {
 	// Parse original client params to get their requested database
 	originalParams := parseStartupParams(startupBody)
 	if originalParams.ProtocolVersion == 0 {

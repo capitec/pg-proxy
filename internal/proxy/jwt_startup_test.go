@@ -331,7 +331,7 @@ func TestJWTStartupBackendAuthBranches(t *testing.T) {
 			defer func() { _ = peerClient.Close(); _ = peerServer.Close(); _ = proxyServer.Close() }()
 			sent := startupBackend(t, peerServer, tt.backend...)
 			startup := testStartupMessage("alice", "app")
-			_, err := tt.p.proxyStartupPhaseWithAuth(proxyClient, proxyServer, startup[4:], startup[:4], tt.session)
+			_, err := tt.p.proxyStartupPhaseWithAuth(proxyClient, proxyServer, startup[4:], tt.session)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
 			}

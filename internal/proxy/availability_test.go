@@ -230,7 +230,7 @@ func TestJWTStartupBackendErrorIsGeneric(t *testing.T) {
 	startup := testStartupMessage("alice", "secret_db")
 	errc := make(chan error, 1)
 	go func() {
-		_, err := p.proxyStartupPhaseWithAuth(proxyClient, proxyServer, startup[4:], startup[:4], stubSession{})
+		_, err := p.proxyStartupPhaseWithAuth(proxyClient, proxyServer, startup[4:], stubSession{})
 		errc <- err
 	}()
 	assertGenericError(t, readErrorResponse(t, peerClient), "svc_pgproxy", "secret_db", "not permitted")

@@ -36,7 +36,7 @@ func proxyV2Header(cmd byte, fam byte, payload []byte) []byte {
 	return append(h, payload...)
 }
 
-func v2TCP4(src, dst string, sport, dport uint16) []byte {
+func v2TCP4(src, dst string, sport, dport uint16) []byte { //nolint:unparam // src is spelled out at each call so it sits beside the address the test expects
 	p := make([]byte, 12)
 	s, d := netip.MustParseAddr(src).As4(), netip.MustParseAddr(dst).As4()
 	copy(p[0:4], s[:])
