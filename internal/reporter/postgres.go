@@ -96,7 +96,8 @@ func (pr *PostgresReporter) checkTable(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return rows.Close()
+	defer func() { _ = rows.Close() }()
+	return rows.Err()
 }
 
 func (pr *PostgresReporter) ensureTable(ctx context.Context) error {

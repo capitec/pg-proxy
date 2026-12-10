@@ -637,7 +637,7 @@ func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int)
 	if _, err = tx.ExecContext(ctx, "SAVEPOINT pgproxy_explain", simple); err != nil {
 		return "", false, err
 	}
-	err = tx.QueryRowContext(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+query, simple).Scan(&planJSON)
+	err = tx.QueryRowContext(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+query, simple).Scan(&planJSON) //nolint:gosec // G701: the client's own query, checked to be one statement, explained in a read-only transaction that is rolled back
 	if err == nil {
 		return planJSON, false, nil
 	}
@@ -651,7 +651,7 @@ func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int)
 	if _, err := tx.ExecContext(ctx, "SET LOCAL plan_cache_mode = force_generic_plan", simple); err != nil {
 		return "", false, err
 	}
-	if _, err := tx.ExecContext(ctx, "PREPARE "+name+" AS "+query, simple); err != nil {
+	if _, err := tx.ExecContext(ctx, "PREPARE "+name+" AS "+query, simple); err != nil { //nolint:gosec // G701: the client's own query, checked to be one statement, explained in a read-only transaction that is rolled back
 		// A PREPARE that failed (or whose outcome is unknown, e.g. on a
 		// timeout) may still have left the statement behind.
 		return "", true, err
@@ -673,7 +673,7 @@ func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int)
 		}
 	}()
 	args := strings.TrimSuffix(strings.Repeat("NULL,", maxParam), ",")
-	if err := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) EXECUTE "+name+"("+args+")", simple).Scan(&planJSON); err != nil {
+	if err := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) EXECUTE "+name+"("+args+")", simple).Scan(&planJSON); err != nil { //nolint:gosec // G701: the client's own query, checked to be one statement, explained in a read-only transaction that is rolled back
 		return "", false, err
 	}
 	return planJSON, false, nil

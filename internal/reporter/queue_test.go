@@ -107,8 +107,8 @@ func reporterTestDB(t *testing.T) *sql.DB {
 	}
 	ctx := context.Background()
 	for _, s := range []string{`DROP SCHEMA IF EXISTS pp_reporter CASCADE`, `CREATE SCHEMA pp_reporter`} {
-		if _, err := admin.ExecContext(ctx, s); err != nil {
-			t.Fatal(err)
+		if _, execErr := admin.ExecContext(ctx, s); execErr != nil {
+			t.Fatal(execErr)
 		}
 	}
 	t.Cleanup(func() {
