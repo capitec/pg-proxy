@@ -19,7 +19,7 @@ import (
 // without ever answering, like a stalled backend.
 func countingListener(t *testing.T) (addr string, accepted *atomic.Int32) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestJWTStartupBackendErrorIsGeneric(t *testing.T) {
 	startup := testStartupMessage("alice", "secret_db")
 	errc := make(chan error, 1)
 	go func() {
-		_, err := p.proxyStartupPhaseWithAuth(proxyClient, proxyServer, startup[4:], startup[:4], stubSession{})
+		_, err := p.proxyStartupPhaseWithAuth(proxyClient, proxyServer, startup[4:], stubSession{})
 		errc <- err
 	}()
 	assertGenericError(t, readErrorResponse(t, peerClient), "svc_pgproxy", "secret_db", "not permitted")
@@ -250,7 +250,7 @@ func (shuntAllAgent) Close() error                                 { return nil 
 // "shunt node unavailable" used to carry err.Error(), i.e. the shunt node's
 // address and the reason its connection or authentication failed.
 func TestShuntUnavailableErrorIsGeneric(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

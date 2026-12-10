@@ -120,12 +120,13 @@ func privilegeDB(t *testing.T) *sql.DB {
 		`ANALYZE public.pp_visible, public.pp_hidden, public.pp_partial`,
 	}
 	for _, s := range setup {
-		if _, err := db.Exec(s); err != nil {
+		if _, err := db.ExecContext(t.Context(), s); err != nil {
 			t.Fatalf("%s: %v", s, err)
 		}
 	}
 	t.Cleanup(func() {
-		_, _ = db.Exec(`DROP TABLE IF EXISTS public.pp_visible, public.pp_hidden, public.pp_partial`)
+		// t.Context() is already cancelled when cleanups run.
+		_, _ = db.ExecContext(context.Background(), `DROP TABLE IF EXISTS public.pp_visible, public.pp_hidden, public.pp_partial`)
 	})
 	return db
 }

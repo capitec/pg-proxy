@@ -63,7 +63,7 @@ func (b *jwtBackend) snapshot() (map[string]string, string, []string) {
 
 func startJWTBackend(t *testing.T) (string, *jwtBackend) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestJWTSessionEndToEnd(t *testing.T) {
 		t.Fatalf("SSL response %q, %v", resp, err)
 	}
 	tc := tls.Client(clientSide, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}) //nolint:gosec // test peer
-	if err := tc.Handshake(); err != nil {
+	if err := tc.HandshakeContext(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = tc.Write(testStartupMessage("alice", "app"))
@@ -331,7 +331,7 @@ func TestJWTStartupBackendAuthBranches(t *testing.T) {
 			defer func() { _ = peerClient.Close(); _ = peerServer.Close(); _ = proxyServer.Close() }()
 			sent := startupBackend(t, peerServer, tt.backend...)
 			startup := testStartupMessage("alice", "app")
-			_, err := tt.p.proxyStartupPhaseWithAuth(proxyClient, proxyServer, startup[4:], startup[:4], tt.session)
+			_, err := tt.p.proxyStartupPhaseWithAuth(proxyClient, proxyServer, startup[4:], tt.session)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
 			}
@@ -354,7 +354,7 @@ func TestJWTStartupBackendAuthBranches(t *testing.T) {
 // A failed backend dial gives the client a generic error with a reference,
 // never the backend address or the dial error.
 func TestHandleConnection_BackendDialFailureIsGeneric(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

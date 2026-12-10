@@ -140,8 +140,11 @@ func (vc *ValkeyInferenceCache) Get(ctx context.Context, dbName, schema, table s
 			"cached_hash", cached.MetadataHash[:8],
 			"current_hash", metadataHash[:8],
 		)
-		// Delete stale cache entry
-		_ = vc.Delete(ctx, dbName, schema, table)
+		// Delete stale cache entry; if that fails, the next Get finds the
+		// same mismatch and tries again.
+		if err := vc.Delete(ctx, dbName, schema, table); err != nil {
+			slog.Warn("failed to delete stale inference cache entry", "table", schema+"."+table, "error", err)
+		}
 		return nil, nil
 	}
 

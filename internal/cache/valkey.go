@@ -550,25 +550,33 @@ func (vc *ValkeyApprovalCache) Stats(ctx context.Context) (*ApprovalCacheStats, 
 	stats := &ApprovalCacheStats{}
 
 	if v, ok := data["total"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.TotalQueries)
+		scanStat(v, "total", &stats.TotalQueries)
 	}
 	if v, ok := data["approved"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.ApprovedQueries)
+		scanStat(v, "approved", &stats.ApprovedQueries)
 	}
 	if v, ok := data["rejected"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.RejectedQueries)
+		scanStat(v, "rejected", &stats.RejectedQueries)
 	}
 	if v, ok := data["hits"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.HitCount)
+		scanStat(v, "hits", &stats.HitCount)
 	}
 	if v, ok := data["misses"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.MissCount)
+		scanStat(v, "misses", &stats.MissCount)
 	}
 	if v, ok := data["shunted"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.ShuntedQueries)
+		scanStat(v, "shunted", &stats.ShuntedQueries)
 	}
 
 	return stats, nil
+}
+
+// scanStat parses the stats hash field name into dst. A malformed value
+// leaves dst at zero, as before, and is logged.
+func scanStat(v, name string, dst *int64) {
+	if _, err := fmt.Sscanf(v, "%d", dst); err != nil {
+		slog.Warn("valkey approval stats: malformed counter", "field", name, "value", v, "error", err)
+	}
 }
 
 // FlushAll clears the entire cache (only pgproxy keys)

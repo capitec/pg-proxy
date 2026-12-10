@@ -4,7 +4,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -26,8 +28,12 @@ import (
 type awsConfig = aws.Config
 
 func main() {
-	// Load .env file if it exists
-	_ = godotenv.Load()
+	// Load .env file if it exists. A missing file is normal; any other
+	// failure is reported on stderr (stdout carries only the token) and the
+	// process environment is used as is.
+	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "Warning: .env not loaded: %v\n", err)
+	}
 
 	// Load configuration
 	cfg, err := config.LoadFromEnv()
@@ -82,7 +88,7 @@ func main() {
 	}
 
 	// Generate IAM auth token
-	token, err := generateIAMToken(ctx, awsCfg, parsedURL.Host, parsedURL.Port, cfg.ValkeyIAMUsername, cfg.ValkeyCacheName)
+	token, err := generateIAMToken(ctx, awsCfg, cfg.ValkeyIAMUsername, cfg.ValkeyCacheName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to generate IAM token: %v\n", err)
 		os.Exit(1)
@@ -228,7 +234,7 @@ func loadAWSConfig(ctx context.Context, cfg *config.Config) (awsConfig, error) {
 }
 
 // generateIAMToken generates an IAM authentication token for ElastiCache/Valkey
-func generateIAMToken(ctx context.Context, awsCfg awsConfig, host, port, username, cacheName string) (string, error) {
+func generateIAMToken(ctx context.Context, awsCfg awsConfig, username, cacheName string) (string, error) {
 	// Get AWS credentials
 	creds, err := awsCfg.Credentials.Retrieve(ctx)
 	if err != nil {

@@ -739,8 +739,8 @@ func LoadFromEnv() (*Config, error) {
 
 			// Generate default session name if not provided
 			if cfg.ValkeyAssumeRoleSessionName == "" {
-				hostname, _ := os.Hostname()
-				if hostname == "" {
+				hostname, err := os.Hostname()
+				if err != nil || hostname == "" {
 					hostname = "unknown"
 				}
 				cfg.ValkeyAssumeRoleSessionName = fmt.Sprintf("pgproxy-valkey-%s-%d", hostname, os.Getpid())
@@ -779,8 +779,8 @@ func LoadFromEnv() (*Config, error) {
 				return nil, fmt.Errorf("REDSHIFT_ASSUME_ROLE_DURATION (%d) must be >= REDSHIFT_CREDENTIALS_DURATION (%d)", cfg.RedshiftAssumeRoleDuration, cfg.RedshiftCredentialsDuration)
 			}
 			if cfg.RedshiftAssumeRoleSessionName == "" {
-				hostname, _ := os.Hostname()
-				if hostname == "" {
+				hostname, err := os.Hostname()
+				if err != nil || hostname == "" {
 					hostname = "unknown"
 				}
 				cfg.RedshiftAssumeRoleSessionName = fmt.Sprintf("pgproxy-redshift-%s-%d", hostname, os.Getpid())

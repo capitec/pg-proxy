@@ -162,7 +162,7 @@ func (g *Generator) getTables(ctx context.Context) ([]TableInfo, error) {
 			placeholders[i] = fmt.Sprintf("$%d", i+1)
 			args = append(args, s)
 		}
-		query += fmt.Sprintf(" AND table_schema IN (%s)", strings.Join(placeholders, ", "))
+		query += fmt.Sprintf(" AND table_schema IN (%s)", strings.Join(placeholders, ", ")) //nolint:gosec // G202: only $n placeholders are concatenated; schema names are bound as args
 	}
 
 	query += " ORDER BY table_schema, table_name"

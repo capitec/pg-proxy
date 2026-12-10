@@ -174,22 +174,17 @@ func (t *RedshiftTools) GetToolDefinitions() []ToolDefinition {
 func (t *RedshiftTools) CallTool(ctx context.Context, name string, args map[string]any) (string, error) {
 	switch name {
 	case "get_schema":
-		table, _ := args["table"].(string)
-		return t.getSchema(ctx, table)
+		return t.getSchema(ctx, stringArg(args, "table"))
 	case "get_distribution_keys":
-		table, _ := args["table"].(string)
-		return t.getDistributionKeys(ctx, table)
+		return t.getDistributionKeys(ctx, stringArg(args, "table"))
 	case "get_sort_keys":
-		table, _ := args["table"].(string)
-		return t.getSortKeys(ctx, table)
+		return t.getSortKeys(ctx, stringArg(args, "table"))
 	case "get_table_skew":
-		table, _ := args["table"].(string)
-		return t.getTableSkew(ctx, table)
+		return t.getTableSkew(ctx, stringArg(args, "table"))
 	case "get_table_stats":
-		table, _ := args["table"].(string)
-		return t.getTableStats(ctx, table)
+		return t.getTableStats(ctx, stringArg(args, "table"))
 	case "explain_query":
-		query, _ := args["query"].(string)
+		query := stringArg(args, "query")
 		return t.explainQuery(ctx, query)
 	default:
 		return "", fmt.Errorf("unknown tool: %s", name)
@@ -490,7 +485,7 @@ func (t *RedshiftTools) explainTarget(query string) string {
 func (t *RedshiftTools) runExplain(ctx context.Context, query string) (string, error) {
 	// Redshift EXPLAIN never executes the query — no read-only transaction wrapper needed.
 	// Redshift does not support BEGIN READ ONLY.
-	explainSQL := "EXPLAIN " + query
+	explainSQL := "EXPLAIN " + query //nolint:gosec // G202: explaining the query under review is the purpose; EXPLAIN does not execute it on Redshift
 
 	rows, err := t.db.QueryContext(ctx, explainSQL)
 	if err != nil {

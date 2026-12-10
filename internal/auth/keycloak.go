@@ -414,7 +414,10 @@ func (k *KeycloakAuth) fetchOIDCConfig(ctx context.Context) error {
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if readErr != nil {
+			return fmt.Errorf("OIDC config request failed with status %d (reading body: %w)", resp.StatusCode, readErr)
+		}
 		return fmt.Errorf("OIDC config request failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -483,7 +486,10 @@ func (k *KeycloakAuth) doFetchJWKS(ctx context.Context) error {
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if readErr != nil {
+			return fmt.Errorf("JWKS request failed with status %d (reading body: %w)", resp.StatusCode, readErr)
+		}
 		return fmt.Errorf("JWKS request failed with status %d: %s", resp.StatusCode, string(body))
 	}
 

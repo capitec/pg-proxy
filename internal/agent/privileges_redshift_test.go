@@ -32,7 +32,7 @@ func tablePrivSQL(role, rel string) string {
 	return "SELECT has_table_privilege('" + role + "', '" + rel + "', 'SELECT')"
 }
 
-func colPrivSQL(role, rel, col string) string {
+func colPrivSQL(role, rel, col string) string { //nolint:unparam // role is written at each call beside the grant it describes
 	return "SELECT has_column_privilege('" + role + "', '" + rel + "', '" + col + "', 'SELECT')"
 }
 
