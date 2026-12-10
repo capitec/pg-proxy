@@ -445,3 +445,30 @@ func TestLLMSafetyHelpers(t *testing.T) {
 		t.Errorf("non-JSON plan not redacted: %s", got)
 	}
 }
+
+// A prepared statement survives the transaction's rollback. When
+// explainGeneric cannot remove it, the connection is closed instead of going
+// back to the pool with it; when it can, the connection is reused.
+func TestExplainGeneric_DropsConnectionItCannotClean(t *testing.T) {
+	query := "SELECT * FROM t WHERE id = $1"
+	generic := errors.New(`unrecognized EXPLAIN option "generic_plan"`)
+	run := func(fail map[string]error) *scriptDB {
+		d := &scriptDB{fail: fail, rows: map[string][]string{"EXPLAIN (FORMAT JSON) EXECUTE": {`[{"Plan": {}}]`}}}
+		tools, _ := NewPostgreSQLTools(newScriptDB(t, d), nil)
+		tools.redact = true
+		for i := 0; i < 2; i++ {
+			if _, err := tools.explainQuery(context.Background(), query); err != nil {
+				t.Fatalf("explain %d: %v", i, err)
+			}
+		}
+		return d
+	}
+	d := run(map[string]error{"GENERIC_PLAN": generic})
+	if d.opened != 1 || d.closed != 0 || strings.Count(d.all(), "DEALLOCATE pgproxy_explain_") != 2 {
+		t.Errorf("clean: opened=%d closed=%d, want one pooled connection\n%s", d.opened, d.closed, d.all())
+	}
+	d = run(map[string]error{"GENERIC_PLAN": generic, "DEALLOCATE": errors.New("canceling statement")})
+	if d.opened != 2 || d.closed != 2 {
+		t.Errorf("deallocate failed: opened=%d closed=%d, want each connection dropped", d.opened, d.closed)
+	}
+}
