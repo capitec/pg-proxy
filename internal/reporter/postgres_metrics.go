@@ -15,6 +15,7 @@ import (
 type PostgresMetricsReporter struct {
 	db        *sql.DB
 	tableName string
+	queue     *writeQueue[*QueryMetrics]
 }
 
 // PostgresMetricsConfig holds configuration for PostgreSQL metrics reporter
@@ -22,6 +23,10 @@ type PostgresMetricsConfig struct {
 	DB          *sql.DB
 	TableName   string // defaults to "query_metrics"
 	AutoMigrate bool   // if true, runs migrations automatically
+	// Queue sizes the write queue (zero values: defaults).
+	Queue QueueOptions
+	// MaxOpenConns caps DB's pool (0: DefaultMaxOpenConns).
+	MaxOpenConns int
 }
 
 // NewPostgresMetricsReporter creates a new PostgreSQL-backed metrics reporter
@@ -48,6 +53,8 @@ func NewPostgresMetricsReporter(ctx context.Context, cfg PostgresMetricsConfig) 
 		}
 	}
 
+	limitPool(cfg.DB, cfg.MaxOpenConns)
+	pm.queue = newWriteQueue("query_metrics", cfg.Queue, pm.insertBatch)
 	return pm, nil
 }
 
@@ -84,36 +91,52 @@ func (pm *PostgresMetricsReporter) ensureTable(ctx context.Context) error {
 	return err
 }
 
-// ReportMetrics logs query performance metrics to PostgreSQL
-func (pm *PostgresMetricsReporter) ReportMetrics(ctx context.Context, metrics *QueryMetrics) error {
+// metricsColumns are the columns ReportMetrics writes.
+const metricsColumns = "id, timestamp, fingerprint, query_text, database_name, client_ip, username, llm_latency_ms, backend_latency_ms, total_latency_ms, rows_returned, query_status, error_message"
+
+// metricsColumnCount is the number of columns in metricsColumns.
+const metricsColumnCount = 13
+
+// ReportMetrics queues query performance metrics to be written and returns
+// at once; see PostgresReporter.Report.
+func (pm *PostgresMetricsReporter) ReportMetrics(_ context.Context, metrics *QueryMetrics) error {
 	if metrics.ID == "" {
 		metrics.ID = uuid.New().String()
 	}
 	if metrics.Timestamp.IsZero() {
 		metrics.Timestamp = time.Now()
 	}
+	pm.queue.add(metrics)
+	return nil
+}
 
-	//nolint:gosec // G201: only the configured table name is formatted in, through quoteIdentifier; values are bound
-	query := fmt.Sprintf(`
-		INSERT INTO %s (id, timestamp, fingerprint, query_text, database_name, client_ip, username, llm_latency_ms, backend_latency_ms, total_latency_ms, rows_returned, query_status, error_message)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-	`, quoteIdentifier(pm.tableName))
+// Dropped returns how many metrics were dropped because the write queue was
+// full.
+func (pm *PostgresMetricsReporter) Dropped() uint64 { return pm.queue.Dropped() }
 
-	_, err := pm.db.ExecContext(ctx, query,
-		metrics.ID,
-		metrics.Timestamp,
-		metrics.Fingerprint,
-		metrics.QueryText,
-		metrics.Database,
-		metrics.ClientIP,
-		metrics.Username,
-		metrics.LLMLatencyMs,
-		metrics.BackendLatency,
-		metrics.TotalLatencyMs,
-		metrics.RowsReturned,
-		metrics.QueryStatus,
-		metrics.ErrorMessage,
-	)
+// insertBatch writes metrics with one multi-row INSERT.
+func (pm *PostgresMetricsReporter) insertBatch(ctx context.Context, batch []*QueryMetrics) error {
+	args := make([]any, 0, len(batch)*metricsColumnCount)
+	for _, m := range batch {
+		args = append(args,
+			m.ID,
+			m.Timestamp,
+			m.Fingerprint,
+			m.QueryText,
+			m.Database,
+			m.ClientIP,
+			m.Username,
+			m.LLMLatencyMs,
+			m.BackendLatency,
+			m.TotalLatencyMs,
+			m.RowsReturned,
+			m.QueryStatus,
+			m.ErrorMessage,
+		)
+	}
+	//nolint:gosec // G202: only the configured table name (through quoteIdentifier) and $n placeholders are formatted in; values are bound
+	q := "INSERT INTO " + quoteIdentifier(pm.tableName) + " (" + metricsColumns + ") VALUES " + valuesClause(len(batch), metricsColumnCount)
+	_, err := pm.db.ExecContext(ctx, q, args...)
 	return err
 }
 
@@ -252,7 +275,9 @@ func (pm *PostgresMetricsReporter) GetAverageLatency(ctx context.Context, since 
 	return stats, nil
 }
 
-// Close closes the metrics reporter (no-op for PostgreSQL as db is shared)
+// Close writes the metrics still queued (waiting up to closeTimeout) and
+// stops the writer. The database is not closed: it is the caller's.
 func (pm *PostgresMetricsReporter) Close() error {
+	pm.queue.close()
 	return nil
 }
