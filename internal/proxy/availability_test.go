@@ -19,7 +19,7 @@ import (
 // without ever answering, like a stalled backend.
 func countingListener(t *testing.T) (addr string, accepted *atomic.Int32) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +250,7 @@ func (shuntAllAgent) Close() error                                 { return nil 
 // "shunt node unavailable" used to carry err.Error(), i.e. the shunt node's
 // address and the reason its connection or authentication failed.
 func TestShuntUnavailableErrorIsGeneric(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

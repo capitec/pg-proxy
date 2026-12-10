@@ -115,7 +115,7 @@ func (tc *TestContext) FastDBExec(query string, args ...interface{}) error {
 	if tc.fastDB == nil {
 		return errors.New("fast database not connected")
 	}
-	_, err := tc.fastDB.Exec(query, args...)
+	_, err := tc.fastDB.ExecContext(context.Background(), query, args...)
 	return err
 }
 
@@ -125,6 +125,6 @@ func (tc *TestContext) FastDBTableExists(name string) (bool, error) {
 		return false, errors.New("fast database not connected")
 	}
 	var exists bool
-	err := tc.fastDB.QueryRow("SELECT to_regclass('public.' || quote_ident($1)) IS NOT NULL", name).Scan(&exists)
+	err := tc.fastDB.QueryRowContext(context.Background(), "SELECT to_regclass('public.' || quote_ident($1)) IS NOT NULL", name).Scan(&exists)
 	return exists, err
 }

@@ -328,7 +328,7 @@ func TestShuntQueryPhase_MaskingFailureAndFailClosed(t *testing.T) {
 // answers SET ROLE and queries, recording them.
 func startShuntNode(t *testing.T, auth []byte) (string, *recordingBackend) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
