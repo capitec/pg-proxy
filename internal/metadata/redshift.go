@@ -13,15 +13,17 @@ import (
 	"sync"
 	"time"
 
+	"pgproxy/internal/cache/vstore"
+
 	"github.com/redis/go-redis/v9"
 )
-
 
 // RedshiftCache holds Redshift-specific metadata
 type RedshiftCache struct {
 	mu           sync.RWMutex
 	db           *sql.DB
 	valkeyClient redis.UniversalClient
+	valkeyStore  *vstore.Store
 	dbName       string
 	cacheTTL     time.Duration
 
@@ -99,8 +101,10 @@ type TableSkewInfo struct {
 // RedshiftCacheOptions configures optional Valkey persistence for RedshiftCache.
 type RedshiftCacheOptions struct {
 	ValkeyClient redis.UniversalClient
-	DBName       string
-	CacheTTL     time.Duration
+	// ValkeyStore, when set, replaces ValkeyClient (see CacheOptions).
+	ValkeyStore *vstore.Store
+	DBName      string
+	CacheTTL    time.Duration
 }
 
 // NewRedshiftCache creates a new Redshift metadata cache and loads all metadata.
@@ -118,7 +122,7 @@ func NewRedshiftCache(ctx context.Context, db *sql.DB, opts *RedshiftCacheOption
 	}
 
 	if opts != nil {
-		c.valkeyClient = opts.ValkeyClient
+		c.valkeyClient, c.valkeyStore = valkeyStoreFor(opts.ValkeyClient, opts.ValkeyStore)
 		c.dbName = opts.DBName
 		c.cacheTTL = opts.CacheTTL
 	}
@@ -149,23 +153,15 @@ func (c *RedshiftCache) Reload(ctx context.Context) error {
 		return fmt.Errorf("failed to load tables: %w", err)
 	}
 
-	if err := c.loadDistributionKeys(ctx); err != nil {
-		return fmt.Errorf("failed to load distribution keys: %w", err)
-	}
-
-	if err := c.loadSortKeys(ctx); err != nil {
-		return fmt.Errorf("failed to load sort keys: %w", err)
-	}
+	c.loadDistributionKeys()
+	c.loadSortKeys()
 
 	if err := c.loadTableStats(ctx); err != nil {
 		slog.Warn("failed to load table stats", "error", err)
 		// Non-fatal - continue without stats
 	}
 
-	if err := c.loadTableSkew(ctx); err != nil {
-		slog.Warn("failed to load table skew", "error", err)
-		// Non-fatal - continue without skew
-	}
+	c.loadTableSkew()
 
 	slog.Info("metadata loaded", "tables", len(c.Tables), "with_stats", len(c.TableStats))
 
@@ -178,6 +174,9 @@ func (c *RedshiftCache) Reload(ctx context.Context) error {
 	return nil
 }
 
+// maxRedshiftMetadataBytes caps the decompressed metadata read from Valkey.
+var maxRedshiftMetadataBytes = 256 << 20 // var so tests can lower it
+
 // loadFromValkey restores metadata from Valkey. Returns an error (cache miss or
 // Valkey unavailable) so the caller can fall through to loading from Redshift.
 func (c *RedshiftCache) loadFromValkey(ctx context.Context) error {
@@ -185,16 +184,18 @@ func (c *RedshiftCache) loadFromValkey(ctx context.Context) error {
 		return fmt.Errorf("valkey not configured")
 	}
 
-	key := fmt.Sprintf("pgproxy:redshift-metadata:%s", c.dbName)
+	key := c.store().Key("redshift-metadata:" + c.dbName)
 
-	data, err := c.valkeyClient.Get(ctx, key).Bytes()
-	if err == redis.Nil {
-		slog.Debug("Redshift metadata cache miss", "key", key)
-		return fmt.Errorf("cache miss")
-	}
+	// The compressed value is bounded by VALKEY_MAX_VALUE_BYTES and, with
+	// VALKEY_HMAC_KEY, verified; the decompressed size is bounded below.
+	data, found, err := c.store().Get(ctx, key)
 	if err != nil {
 		slog.Warn("Valkey get failed for Redshift metadata", "key", key, "error", err)
 		return fmt.Errorf("valkey get failed: %w", err)
+	}
+	if !found {
+		slog.Debug("Redshift metadata cache miss", "key", key)
+		return fmt.Errorf("cache miss")
 	}
 
 	// Decompress gzip payload written by saveToValkey.
@@ -203,9 +204,15 @@ func (c *RedshiftCache) loadFromValkey(ctx context.Context) error {
 		return fmt.Errorf("failed to create gzip reader for Redshift metadata: %w", err)
 	}
 	defer func() { _ = gr.Close() }()
-	raw, err := io.ReadAll(gr)
+	// Bound the decompressed size: a small gzip value can expand to gigabytes,
+	// and anything that can write to Valkey could otherwise exhaust memory on
+	// every start. Past the limit, fall through to loading from Redshift.
+	raw, err := io.ReadAll(io.LimitReader(gr, int64(maxRedshiftMetadataBytes)+1))
 	if err != nil {
 		return fmt.Errorf("failed to decompress Redshift metadata: %w", err)
+	}
+	if len(raw) > maxRedshiftMetadataBytes {
+		return fmt.Errorf("cached Redshift metadata exceeds %d bytes; ignoring it", maxRedshiftMetadataBytes)
 	}
 
 	var cached redshiftCacheData
@@ -216,8 +223,8 @@ func (c *RedshiftCache) loadFromValkey(ctx context.Context) error {
 	c.Tables = cached.Tables
 
 	// Recompute derived maps from Tables — no DB queries required.
-	_ = c.loadDistributionKeys(ctx)
-	_ = c.loadSortKeys(ctx)
+	c.loadDistributionKeys()
+	c.loadSortKeys()
 
 	slog.Info("Redshift metadata loaded from Valkey cache",
 		"key", key,
@@ -256,9 +263,9 @@ func (c *RedshiftCache) saveToValkey(ctx context.Context) error {
 		return fmt.Errorf("failed to finalise gzip for Redshift metadata: %w", err)
 	}
 
-	key := fmt.Sprintf("pgproxy:redshift-metadata:%s", c.dbName)
+	key := c.store().Key("redshift-metadata:" + c.dbName)
 
-	if err := c.valkeyClient.Set(ctx, key, buf.Bytes(), c.cacheTTL).Err(); err != nil {
+	if err := c.store().Set(ctx, key, buf.Bytes(), c.cacheTTL); err != nil {
 		return fmt.Errorf("valkey set failed: %w", err)
 	}
 
@@ -351,7 +358,7 @@ func (c *RedshiftCache) loadTables(ctx context.Context) error {
 
 // loadDistributionKeys derives distribution information from the already-loaded
 // table structs. No additional database queries are issued.
-func (c *RedshiftCache) loadDistributionKeys(_ context.Context) error {
+func (c *RedshiftCache) loadDistributionKeys() {
 	for key, tbl := range c.Tables {
 		distInfo := &DistributionInfo{
 			Schema:         tbl.Schema,
@@ -380,15 +387,13 @@ func (c *RedshiftCache) loadDistributionKeys(_ context.Context) error {
 
 		c.DistributionKeys[key] = distInfo
 	}
-
-	return nil
 }
 
 // loadSortKeys derives sort-key information from the already-loaded table structs.
 // No additional database queries are issued. Sort style defaults to COMPOUND
 // (the Redshift default); detecting INTERLEAVED requires svv_table_info which
 // demands elevated privileges not available to the service account.
-func (c *RedshiftCache) loadSortKeys(_ context.Context) error {
+func (c *RedshiftCache) loadSortKeys() {
 	for key, tbl := range c.Tables {
 		sortInfo := &SortKeyInfo{
 			Schema:      tbl.Schema,
@@ -420,8 +425,6 @@ func (c *RedshiftCache) loadSortKeys(_ context.Context) error {
 
 		c.SortKeys[key] = sortInfo
 	}
-
-	return nil
 }
 
 // loadTableStats loads approximate table statistics from pg_catalog.
@@ -470,7 +473,7 @@ func (c *RedshiftCache) loadTableStats(ctx context.Context) error {
 }
 
 // loadTableSkew loads table skew information at startup
-func (c *RedshiftCache) loadTableSkew(ctx context.Context) error {
+func (c *RedshiftCache) loadTableSkew() {
 	// For each table with stats, calculate skew from the skew_rows metric
 	// This is faster than querying stv_blocklist for each table
 	for key, stats := range c.TableStats {
@@ -486,8 +489,6 @@ func (c *RedshiftCache) loadTableSkew(ctx context.Context) error {
 			SkewRatio: skewRatio,
 		}
 	}
-
-	return nil
 }
 
 // GetTable returns a table by key
@@ -523,4 +524,14 @@ func (c *RedshiftCache) GetTableSkew(key string) *TableSkewInfo {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.TableSkew[key]
+}
+
+// store returns the Valkey store. A cache built without options (as tests
+// do) gets one with the default prefix and no signing. It is not stored, so
+// concurrent callers never race on the field.
+func (c *RedshiftCache) store() *vstore.Store {
+	if c.valkeyStore == nil {
+		return vstore.New(c.valkeyClient, vstore.Options{})
+	}
+	return c.valkeyStore
 }

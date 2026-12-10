@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"pgproxy/internal/cache/vstore"
 	"pgproxy/internal/config"
 
 	"github.com/redis/go-redis/v9"
@@ -59,13 +60,11 @@ type TableStats struct {
 
 // ColumnStats represents column statistics
 type ColumnStats struct {
-	Schema          string
-	Table           string
-	Column          string
-	NullFraction    float64
-	DistinctValues  float64
-	MostCommonVals  []string
-	MostCommonFreqs []float64
+	Schema         string
+	Table          string
+	Column         string
+	NullFraction   float64
+	DistinctValues float64
 }
 
 // PGSetting represents a PostgreSQL configuration setting
@@ -81,6 +80,9 @@ type Cache struct {
 	mu sync.RWMutex
 	db *sql.DB
 
+	// The maps below are replaced as a whole under mu and never mutated after
+	// publication. Read them through Snapshot or the Get* accessors, never by
+	// field access, while the cache can be reloaded concurrently.
 	Tables      map[string]*Table       // key: "schema.table"
 	Indexes     map[string][]*Index     // key: "schema.table" -> indexes
 	TableStats  map[string]*TableStats  // key: "schema.table"
@@ -89,6 +91,7 @@ type Cache struct {
 
 	// Valkey caching support
 	valkeyClient redis.UniversalClient
+	valkeyStore  *vstore.Store
 	dbName       string
 	cacheTTL     time.Duration
 
@@ -100,8 +103,12 @@ type Cache struct {
 // CacheOptions holds optional configuration for metadata cache
 type CacheOptions struct {
 	ValkeyClient redis.UniversalClient // Optional Valkey client for persistence
-	DatabaseName string                // Database name for cache keys
-	CacheTTL     time.Duration         // TTL for cached data (default: 1 hour)
+	// ValkeyStore, when set, replaces ValkeyClient: keys take its prefix and
+	// values are signed and size-checked as it is configured. With only
+	// ValkeyClient, the default prefix and no signing are used.
+	ValkeyStore  *vstore.Store
+	DatabaseName string        // Database name for cache keys
+	CacheTTL     time.Duration // TTL for cached data (default: 1 hour)
 }
 
 // NewCache creates a new metadata cache and loads all metadata
@@ -123,7 +130,7 @@ func NewCacheWithOptions(ctx context.Context, db *sql.DB, opts *CacheOptions) (*
 
 	// Configure Valkey if provided
 	if opts != nil {
-		c.valkeyClient = opts.ValkeyClient
+		c.valkeyClient, c.valkeyStore = valkeyStoreFor(opts.ValkeyClient, opts.ValkeyStore)
 		c.dbName = opts.DatabaseName
 		// Always use opts.CacheTTL (including 0 to disable caching)
 		c.cacheTTL = opts.CacheTTL
@@ -146,7 +153,7 @@ func NewCacheWithOptions(ctx context.Context, db *sql.DB, opts *CacheOptions) (*
 			c.loadedAt = time.Now()
 			slog.Info("agent metadata loaded from Valkey cache",
 				"database", c.dbName,
-				"tables", len(c.Tables),
+				"tables", c.TableCount(),
 				"indexes", c.countIndexes(),
 			)
 			return c, nil
@@ -163,7 +170,7 @@ func NewCacheWithOptions(ctx context.Context, db *sql.DB, opts *CacheOptions) (*
 	if c.valkeyClient != nil && c.dbName != "" {
 		slog.Debug("attempting to save metadata to Valkey",
 			"database", c.dbName,
-			"tables", len(c.Tables),
+			"tables", c.TableCount(),
 		)
 		if err := c.saveToValkey(ctx); err != nil {
 			slog.Warn("failed to cache agent metadata to Valkey",
@@ -173,7 +180,7 @@ func NewCacheWithOptions(ctx context.Context, db *sql.DB, opts *CacheOptions) (*
 		} else {
 			slog.Info("successfully saved metadata to Valkey",
 				"database", c.dbName,
-				"tables", len(c.Tables),
+				"tables", c.TableCount(),
 			)
 		}
 	} else {
@@ -186,39 +193,95 @@ func NewCacheWithOptions(ctx context.Context, db *sql.DB, opts *CacheOptions) (*
 	return c, nil
 }
 
-// Reload refreshes all metadata from the database
-func (c *Cache) Reload(ctx context.Context) error {
+// Snapshot is a consistent, read-only view of the cache's maps. The maps are
+// never mutated after publication, so a Snapshot stays valid while the cache
+// is reloaded; callers must not modify them.
+type Snapshot struct {
+	Tables      map[string]*Table
+	Indexes     map[string][]*Index
+	TableStats  map[string]*TableStats
+	ColumnStats map[string]*ColumnStats
+	Settings    map[string]*PGSetting
+}
+
+// Snapshot returns the current maps under the read lock.
+func (c *Cache) Snapshot() Snapshot {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return Snapshot{
+		Tables:      c.Tables,
+		Indexes:     c.Indexes,
+		TableStats:  c.TableStats,
+		ColumnStats: c.ColumnStats,
+		Settings:    c.Settings,
+	}
+}
+
+// TableCount returns the number of cached tables.
+func (c *Cache) TableCount() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.Tables)
+}
+
+// publish atomically replaces all maps (and optionally the load time).
+func (c *Cache) publish(s Snapshot, loadedAt time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.Tables = s.Tables
+	c.Indexes = s.Indexes
+	c.TableStats = s.TableStats
+	c.ColumnStats = s.ColumnStats
+	c.Settings = s.Settings
+	if !loadedAt.IsZero() {
+		c.loadedAt = loadedAt
+	}
+}
 
+// Reload refreshes all metadata from the database.
+//
+// It loads into a private staging cache without holding c.mu, and publishes
+// the result only if every loader succeeds. Readers are never blocked for the
+// duration of the catalog queries, never see half-filled maps, and a failed
+// or timed-out reload leaves the previous metadata in place.
+func (c *Cache) Reload(ctx context.Context) error {
 	slog.Debug("loading metadata from PostgreSQL")
 
-	if err := c.loadTables(ctx); err != nil {
+	staging := &Cache{db: c.db}
+
+	if err := staging.loadTables(ctx); err != nil {
 		return fmt.Errorf("loading tables: %w", err)
 	}
 
-	if err := c.loadIndexes(ctx); err != nil {
+	if err := staging.loadIndexes(ctx); err != nil {
 		return fmt.Errorf("loading indexes: %w", err)
 	}
 
-	if err := c.loadTableStats(ctx); err != nil {
+	if err := staging.loadTableStats(ctx); err != nil {
 		return fmt.Errorf("loading table stats: %w", err)
 	}
 
-	if err := c.loadColumnStats(ctx); err != nil {
+	if err := staging.loadColumnStats(ctx); err != nil {
 		return fmt.Errorf("loading column stats: %w", err)
 	}
 
-	if err := c.loadSettings(ctx); err != nil {
+	if err := staging.loadSettings(ctx); err != nil {
 		return fmt.Errorf("loading settings: %w", err)
 	}
 
-	c.loadedAt = time.Now()
+	snap := Snapshot{
+		Tables:      staging.Tables,
+		Indexes:     staging.Indexes,
+		TableStats:  staging.TableStats,
+		ColumnStats: staging.ColumnStats,
+		Settings:    staging.Settings,
+	}
+	c.publish(snap, time.Now())
 
 	slog.Info("metadata loaded",
-		"tables", len(c.Tables),
-		"indexes", c.countIndexes(),
-		"settings", len(c.Settings))
+		"tables", len(snap.Tables),
+		"indexes", countIndexes(snap.Indexes),
+		"settings", len(snap.Settings))
 
 	return nil
 }
@@ -264,8 +327,12 @@ func (c *Cache) Refresh(ctx context.Context) error {
 }
 
 func (c *Cache) countIndexes() int {
+	return countIndexes(c.Snapshot().Indexes)
+}
+
+func countIndexes(indexes map[string][]*Index) int {
 	count := 0
-	for _, idxs := range c.Indexes {
+	for _, idxs := range indexes {
 		count += len(idxs)
 	}
 	return count
@@ -428,8 +495,8 @@ func (c *Cache) loadTableStats(ctx context.Context) error {
 		return err
 	}
 	defer func() {
-		if err := rows.Close(); err != nil {
-			slog.Warn("failed to close rows", "error", err)
+		if cerr := rows.Close(); cerr != nil {
+			slog.Warn("failed to close rows", "error", cerr)
 		}
 	}()
 
@@ -447,7 +514,7 @@ func (c *Cache) loadTableStats(ctx context.Context) error {
 		var liveTup, deadTup int64
 		var lastVacuum, lastAnalyze, lastAutoVacuum, lastAutoAnalyze *string
 
-		if err := rows.Scan(&schema, &tableName, &liveTup, &deadTup,
+		if err = rows.Scan(&schema, &tableName, &liveTup, &deadTup,
 			&lastVacuum, &lastAnalyze, &lastAutoVacuum, &lastAutoAnalyze); err != nil {
 			return err
 		}
@@ -513,21 +580,22 @@ func (c *Cache) loadTableStats(ctx context.Context) error {
 	return rows.Err()
 }
 
-func (c *Cache) loadColumnStats(ctx context.Context) error {
-	query := `
+// columnStatsQuery reads per-column planner statistics. It deliberately does
+// not select most_common_vals or histogram_bounds: those are samples of the
+// stored values themselves, and nothing here needs them.
+const columnStatsQuery = `
 		SELECT
 			schemaname,
 			tablename,
 			attname,
 			null_frac,
-			n_distinct,
-			most_common_vals::text,
-			most_common_freqs::text
+			n_distinct
 		FROM pg_stats
 		WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
 	`
 
-	rows, err := c.db.QueryContext(ctx, query)
+func (c *Cache) loadColumnStats(ctx context.Context) error {
+	rows, err := c.db.QueryContext(ctx, columnStatsQuery)
 	if err != nil {
 		return err
 	}
@@ -549,9 +617,8 @@ func (c *Cache) loadColumnStats(ctx context.Context) error {
 
 		var schema, tableName, colName string
 		var nullFrac, nDistinct float64
-		var commonVals, commonFreqs *string
 
-		if err := rows.Scan(&schema, &tableName, &colName, &nullFrac, &nDistinct, &commonVals, &commonFreqs); err != nil {
+		if err := rows.Scan(&schema, &tableName, &colName, &nullFrac, &nDistinct); err != nil {
 			return err
 		}
 
@@ -562,7 +629,6 @@ func (c *Cache) loadColumnStats(ctx context.Context) error {
 			Column:         colName,
 			NullFraction:   nullFrac,
 			DistinctValues: nDistinct,
-			// TODO: parse commonVals and commonFreqs arrays if needed
 		}
 	}
 
@@ -703,27 +769,47 @@ type cacheData struct {
 	CachedAt    time.Time               `json:"cached_at"`
 }
 
+// valkeyKey is the Valkey key for this database's metadata.
+func (c *Cache) valkeyKey() string {
+	return c.store().Key("agent-metadata:" + c.dbName)
+}
+
+// valkeyStoreFor returns the client and store to use given the optional
+// client and store options: the store wins; a bare client gets a store with
+// the default prefix and no signing.
+func valkeyStoreFor(client redis.UniversalClient, store *vstore.Store) (redis.UniversalClient, *vstore.Store) {
+	if store != nil {
+		return store.Client(), store
+	}
+	if client != nil {
+		return client, vstore.New(client, vstore.Options{})
+	}
+	return nil, nil
+}
+
 // loadFromValkey attempts to load metadata from Valkey cache
 func (c *Cache) loadFromValkey(ctx context.Context) error {
 	if c.valkeyClient == nil || c.dbName == "" {
 		return fmt.Errorf("valkey not configured")
 	}
 
-	key := fmt.Sprintf("pgproxy:agent-metadata:%s", c.dbName)
+	key := c.valkeyKey()
 
 	slog.Debug("attempting to load metadata from Valkey",
 		"database", c.dbName,
 		"key", key,
 	)
 
-	data, err := c.valkeyClient.Get(ctx, key).Bytes()
-	if err == redis.Nil {
-		slog.Debug("Valkey cache miss", "database", c.dbName, "key", key)
-		return fmt.Errorf("cache miss")
-	}
+	// Size-bounded and, with VALKEY_HMAC_KEY, verified: an over-size or
+	// unverifiable value is a miss and the metadata is loaded live.
+	data, found, err := c.store().Get(ctx, key)
 	if err != nil {
 		slog.Warn("Valkey get failed", "database", c.dbName, "key", key, "error", err)
 		return fmt.Errorf("valkey get failed: %w", err)
+	}
+	if !found {
+		slog.Debug("Valkey cache miss", "database", c.dbName, "key", key)
+		return fmt.Errorf("cache miss")
 	}
 
 	slog.Debug("Valkey data retrieved",
@@ -736,12 +822,14 @@ func (c *Cache) loadFromValkey(ctx context.Context) error {
 		return fmt.Errorf("failed to unmarshal cached data: %w", err)
 	}
 
-	// Restore to cache
-	c.Tables = cached.Tables
-	c.Indexes = cached.Indexes
-	c.TableStats = cached.TableStats
-	c.ColumnStats = cached.ColumnStats
-	c.Settings = cached.Settings
+	// Restore to cache. loadedAt is left to the caller.
+	c.publish(Snapshot{
+		Tables:      cached.Tables,
+		Indexes:     cached.Indexes,
+		TableStats:  cached.TableStats,
+		ColumnStats: cached.ColumnStats,
+		Settings:    cached.Settings,
+	}, time.Time{})
 
 	slog.Debug("agent metadata cache hit",
 		"database", c.dbName,
@@ -758,12 +846,13 @@ func (c *Cache) saveToValkey(ctx context.Context) error {
 		return fmt.Errorf("valkey not configured")
 	}
 
+	snap := c.Snapshot()
 	data := cacheData{
-		Tables:      c.Tables,
-		Indexes:     c.Indexes,
-		TableStats:  c.TableStats,
-		ColumnStats: c.ColumnStats,
-		Settings:    c.Settings,
+		Tables:      snap.Tables,
+		Indexes:     snap.Indexes,
+		TableStats:  snap.TableStats,
+		ColumnStats: snap.ColumnStats,
+		Settings:    snap.Settings,
 		CachedAt:    time.Now(),
 	}
 
@@ -772,7 +861,7 @@ func (c *Cache) saveToValkey(ctx context.Context) error {
 		return fmt.Errorf("failed to marshal cache data: %w", err)
 	}
 
-	key := fmt.Sprintf("pgproxy:agent-metadata:%s", c.dbName)
+	key := c.valkeyKey()
 
 	slog.Info("writing metadata to Valkey",
 		"database", c.dbName,
@@ -781,15 +870,15 @@ func (c *Cache) saveToValkey(ctx context.Context) error {
 		"ttl", c.cacheTTL,
 	)
 
-	if err := c.valkeyClient.Set(ctx, key, jsonData, c.cacheTTL).Err(); err != nil {
+	if err := c.store().Set(ctx, key, jsonData, c.cacheTTL); err != nil {
 		return fmt.Errorf("valkey set failed: %w", err)
 	}
 
 	slog.Info("agent metadata successfully written to Valkey",
 		"database", c.dbName,
 		"key", key,
-		"tables", len(c.Tables),
-		"indexes", c.countIndexes(),
+		"tables", len(snap.Tables),
+		"indexes", countIndexes(snap.Indexes),
 	)
 
 	return nil
@@ -802,7 +891,7 @@ func (c *Cache) InvalidateValkey(ctx context.Context) error {
 		return nil // Nothing to invalidate
 	}
 
-	key := fmt.Sprintf("pgproxy:agent-metadata:%s", c.dbName)
+	key := c.valkeyKey()
 	if err := c.valkeyClient.Del(ctx, key).Err(); err != nil {
 		return fmt.Errorf("valkey del failed: %w", err)
 	}
@@ -820,4 +909,14 @@ func queryCurrentDatabase(ctx context.Context, db *sql.DB) (string, error) {
 		return "", fmt.Errorf("failed to query current database: %w", err)
 	}
 	return dbName, nil
+}
+
+// store returns the Valkey store. A cache built without options (as tests
+// do) gets one with the default prefix and no signing. It is not stored, so
+// concurrent callers never race on the field.
+func (c *Cache) store() *vstore.Store {
+	if c.valkeyStore == nil {
+		return vstore.New(c.valkeyClient, vstore.Options{})
+	}
+	return c.valkeyStore
 }

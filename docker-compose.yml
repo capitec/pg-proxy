@@ -1,3 +1,8 @@
+# Local development only. Every published port is bound to 127.0.0.1.
+#
+# Valkey requires a password: VALKEY_PASSWORD, default "pgproxy-dev". Set your
+# own in the shell or in a .env next to this file; the proxy service and the
+# BDD tests (tests/support) use the same default.
 services:
   valkey:
     image: valkey/valkey:8-alpine
@@ -6,7 +11,7 @@ services:
       - "127.0.0.1:6379:6379"
     volumes:
       - valkey_data:/data
-    command: valkey-server --appendonly yes
+    command: valkey-server --appendonly yes --requirepass "${VALKEY_PASSWORD:-pgproxy-dev}"
     restart: unless-stopped
 
   # Fast node - primary database for approved queries
@@ -74,8 +79,8 @@ services:
     build: .
     container_name: pgproxy
     ports:
-      - "5432:5432"
-      - "8080:8080"
+      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:8080:8080"
     environment:
       # Connect to fast node by default
       PG_BACKEND_URL: ${PG_BACKEND_URL:-postgres://testuser:testpass@postgres-fast:5432/testdb?sslmode=disable}
@@ -83,8 +88,9 @@ services:
       SHUNT_NODE_URL: ${SHUNT_NODE_URL:-postgres://testuser:testpass@postgres-shunt:5432/testdb?sslmode=disable}
       # Reporter database URL (migrations run automatically)
       REPORTER_DB_URL: ${REPORTER_DB_URL:-postgres://testuser:testpass@postgres-reporter:5432/testdb?sslmode=disable}
-      # Valkey/Redis URL for approval cache
-      VALKEY_URL: ${VALKEY_URL:-redis://valkey:6379}
+      # Valkey/Redis URL for approval cache (standalone, password protected)
+      VALKEY_URL: ${VALKEY_URL:-redis://:${VALKEY_PASSWORD:-pgproxy-dev}@valkey:6379}
+      VALKEY_CLUSTER_MODE: ${VALKEY_CLUSTER_MODE:-false}
       # AWS credentials for Bedrock
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
@@ -105,7 +111,8 @@ services:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/ready || exit 1"]
+      # The image has no shell or curl; the binary probes its own /ready.
+      test: ["CMD", "/app/pgproxy", "healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 3

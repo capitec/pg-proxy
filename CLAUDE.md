@@ -205,6 +205,8 @@ Generate config automatically:
 ```bash
 export CONFIG_GENERATOR_MODE=true
 export CONFIG_GENERATOR_SCHEMAS=public
+# Schema only by default; CONFIG_GENERATOR_ALLOW_SAMPLE_DATA=true also sends
+# one row of real data per table to the LLM (logs a warning)
 ./pgproxy
 ```
 
@@ -445,20 +447,23 @@ METADATA_CACHE_TTL=1h
 
 1. **Masking Metadata Cache** (for data masking):
    - Caches table column information (names and data types) for tables in `masking_config.yaml`
-   - Cache keys format: `pgproxy:metadata:{dbname}:{schema}.{table}`
+   - Cache keys format: `{VALKEY_KEY_PREFIX}metadata:{dbname}:{schema}.{table}`
    - Only caches tables explicitly configured in masking config
    - Performance: Connection init reduced from seconds to milliseconds
 
 2. **Agent Metadata Cache** (for AI query analysis):
    - Caches complete PostgreSQL catalog: tables, indexes, statistics, settings
-   - Cache key format: `pgproxy:agent-metadata:{dbname}`
+   - Cache key format: `{VALKEY_KEY_PREFIX}agent-metadata:{dbname}`
    - Single comprehensive cache entry per database
    - Includes: all user tables/columns, indexes, `pg_stats`, `pg_settings`
    - Performance: Analyzer init from ~5 seconds to <100ms on cache hit
    - **Invalidation**: Call `InvalidateValkey()` after DDL operations
 
 **Both systems**:
-- Share the same Valkey connection as approval cache
+- Share the same Valkey connection as approval cache, and its key prefix
+  (`VALKEY_KEY_PREFIX`, default `pgproxy:<backend host>:<port>:`), value
+  signing (`VALKEY_HMAC_KEY`, rotated with `VALKEY_HMAC_PREVIOUS_KEYS`) and
+  read size cap (`VALKEY_MAX_VALUE_BYTES`)
 - Use the same TTL from `METADATA_CACHE_TTL`
 - First startup queries database, subsequent startups hit cache
 - Automatically enabled when `VALKEY_URL` is configured
@@ -471,7 +476,7 @@ The proxy now supports **full multi-database caching**. Each database gets its o
 1. Client connects and requests database "db1" in their startup message
 2. Proxy extracts the database name from the client's request
 3. Agent creates/retrieves a metadata cache specifically for "db1"
-4. Cache is stored in Valkey as `pgproxy:agent-metadata:db1`
+4. Cache is stored in Valkey as `{VALKEY_KEY_PREFIX}agent-metadata:db1` (for example `pgproxy:db.prod.internal:5432:agent-metadata:db1`)
 5. Next client connecting to "db1" hits the Valkey cache (fast!)
 6. Client connecting to "db2" gets its own separate cache
 
@@ -480,7 +485,7 @@ The proxy now supports **full multi-database caching**. Each database gets its o
 - Each database gets its own dedicated PostgreSQL connection for metadata queries
 - **Connection isolation**: When analyzing queries for "db1", tools use the connection to "db1"
 - **Critical fix**: Tools use `cache.GetDB()` to ensure EXPLAIN and metadata queries run against the correct database
-- Caches are stored separately in Valkey: `pgproxy:agent-metadata:{dbname}`
+- Caches are stored separately in Valkey: `{VALKEY_KEY_PREFIX}agent-metadata:{dbname}`
 - Connection pool maintains up to N database connections (configurable limits: 2 max open, 1 idle per DB)
 
 **Multi-database scenarios**:

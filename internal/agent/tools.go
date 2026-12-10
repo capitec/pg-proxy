@@ -3,17 +3,51 @@ package agent
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"sort"
 	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"pgproxy/internal/metadata"
+	"pgproxy/internal/redact"
 )
 
 // PostgreSQLTools provides PostgreSQL-specific analysis tools for the agent
 type PostgreSQLTools struct {
 	db    *sql.DB
 	cache *metadata.Cache
+
+	// redact removes constants from everything returned to the LLM: EXPLAIN
+	// output, column defaults, partial-index predicates and error text. It
+	// is set unless LLM_SEND_RAW_QUERY is enabled.
+	redact bool
+	// original is the client's query under review. The LLM only sees its
+	// normalized form; when it asks to explain a query of the same shape,
+	// the original is explained instead and the plan is redacted.
+	original string
+	// access, when set, limits every tool to relations and columns the
+	// client's database role may SELECT (see privileges.go).
+	access *relationAccess
+}
+
+// maxListedObjects caps tool results that list the whole catalog (a table
+// argument left empty), so one call cannot send every table to the LLM.
+const maxListedObjects = 50
+
+// listResult wraps a capped catalog listing.
+func listResult(items []map[string]any, total int) (string, error) {
+	out := map[string]any{"items": items, "total": total}
+	if total > len(items) {
+		out["truncated"] = true
+		out["note"] = fmt.Sprintf("only the first %d of %d are listed; call the tool again with a specific table", len(items), total)
+	}
+	return toJSON(out)
 }
 
 // NewPostgreSQLTools creates a new PostgreSQLTools instance.
@@ -111,22 +145,33 @@ func (t *PostgreSQLTools) GetToolDefinitions() []ToolDefinition {
 	}
 }
 
+// stringArg returns m[key] when it is a string, and "" otherwise: a tool
+// argument the model left out or gave the wrong type, or an absent field of
+// a parse tree.
+func stringArg(m map[string]any, key string) string {
+	s, ok := m[key].(string)
+	if !ok {
+		return ""
+	}
+	return s
+}
+
 // CallTool executes a tool and returns the result
 func (t *PostgreSQLTools) CallTool(ctx context.Context, name string, args map[string]any) (string, error) {
 	switch name {
 	case "get_schema":
-		table, _ := args["table"].(string)
-		return t.getSchema(table)
+		table := stringArg(args, "table")
+		return t.getSchema(ctx, table)
 	case "get_indexes":
-		table, _ := args["table"].(string)
-		return t.getIndexes(table)
+		table := stringArg(args, "table")
+		return t.getIndexes(ctx, table)
 	case "get_table_stats":
-		table, _ := args["table"].(string)
-		return t.getTableStats(table)
+		table := stringArg(args, "table")
+		return t.getTableStats(ctx, table)
 	case "get_column_stats":
-		table, _ := args["table"].(string)
-		column, _ := args["column"].(string)
-		return t.getColumnStats(table, column)
+		table := stringArg(args, "table")
+		column := stringArg(args, "column")
+		return t.getColumnStats(ctx, table, column)
 	case "get_pg_settings":
 		if t.db == nil {
 			return "", fmt.Errorf("no database connection available")
@@ -136,7 +181,7 @@ func (t *PostgreSQLTools) CallTool(ctx context.Context, name string, args map[st
 		if t.db == nil {
 			return "", fmt.Errorf("no database connection available")
 		}
-		query, _ := args["query"].(string)
+		query := stringArg(args, "query")
 		return t.explainQuery(ctx, query)
 	default:
 		return "", fmt.Errorf("unknown tool: %s", name)
@@ -153,69 +198,175 @@ func (t *PostgreSQLTools) normalizeTableKey(table string) string {
 	return table
 }
 
-func (t *PostgreSQLTools) getSchema(table string) (string, error) {
+// visibleKeys filters "schema.table" keys to those the client's role may read.
+// With no access check configured every key is visible.
+func (t *PostgreSQLTools) visibleKeys(ctx context.Context, keys []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(keys))
+	if t.access == nil {
+		for _, k := range keys {
+			out[k] = true
+		}
+		return out, nil
+	}
+	rels := make([]string, len(keys))
+	for i, k := range keys {
+		rels[i] = keyRelName(k)
+	}
+	vis, err := t.access.tablesVisible(ctx, rels)
+	if err != nil {
+		return nil, err
+	}
+	for i, k := range keys {
+		out[k] = vis[rels[i]]
+	}
+	return out, nil
+}
+
+// keyVisible reports whether one table key is visible to the client's role.
+func (t *PostgreSQLTools) keyVisible(ctx context.Context, key string) bool {
+	return t.access == nil || t.access.tableVisible(ctx, keyRelName(key))
+}
+
+func (t *PostgreSQLTools) getSchema(ctx context.Context, table string) (string, error) {
 	if t.cache == nil {
 		return "", fmt.Errorf("metadata cache not available")
 	}
 
 	if table == "" {
-		// Return all tables
+		// List table names only, capped: a full catalog dump is neither
+		// needed nor acceptable to send to the LLM.
 		tables := t.cache.GetAllTables()
-		result := make([]map[string]any, 0, len(tables))
-		for _, tbl := range tables {
-			result = append(result, t.tableToMap(tbl))
+		if t.access != nil {
+			keys := make([]string, len(tables))
+			for i, tbl := range tables {
+				keys[i] = tbl.Schema + "." + tbl.Name
+			}
+			vis, err := t.visibleKeys(ctx, keys)
+			if err != nil {
+				return "", err
+			}
+			kept := tables[:0:0]
+			for i, tbl := range tables {
+				if vis[keys[i]] {
+					kept = append(kept, tbl)
+				}
+			}
+			tables = kept
 		}
-		return toJSON(result)
+		sort.Slice(tables, func(i, j int) bool {
+			return tables[i].Schema+"."+tables[i].Name < tables[j].Schema+"."+tables[j].Name
+		})
+		result := make([]map[string]any, 0, min(len(tables), maxListedObjects))
+		for _, tbl := range tables[:min(len(tables), maxListedObjects)] {
+			result = append(result, map[string]any{
+				"schema":       catalogIdent(tbl.Schema),
+				"table":        catalogIdent(tbl.Name),
+				"column_count": len(tbl.Columns),
+			})
+		}
+		return listResult(result, len(tables))
 	}
 
 	key := t.normalizeTableKey(table)
 	tbl := t.cache.GetTable(key)
-	if tbl == nil {
+	if tbl == nil || !t.keyVisible(ctx, key) {
 		return "", fmt.Errorf("table not found: %s", table)
 	}
 
-	return toJSON(t.tableToMap(tbl))
+	m := t.tableToMap(tbl)
+	if t.access != nil {
+		// Drop columns the role may not read.
+		names := make([]string, len(tbl.Columns))
+		for i, c := range tbl.Columns {
+			names[i] = c.Name
+		}
+		vis, err := t.access.columnsVisible(ctx, keyRelName(key), names)
+		if err != nil {
+			return "", err
+		}
+		if cols, ok := m["columns"].([]map[string]any); ok {
+			kept := make([]map[string]any, 0, len(cols))
+			for i, c := range cols {
+				if i < len(names) && vis[names[i]] {
+					kept = append(kept, c)
+				}
+			}
+			m["columns"] = kept
+		}
+	}
+	return toJSON(m)
 }
 
 func (t *PostgreSQLTools) tableToMap(tbl *metadata.Table) map[string]any {
 	cols := make([]map[string]any, len(tbl.Columns))
 	for i, col := range tbl.Columns {
 		cols[i] = map[string]any{
-			"name":     col.Name,
-			"type":     col.DataType,
+			"name":     catalogIdent(col.Name),
+			"type":     cleanText(col.DataType),
 			"nullable": col.IsNullable,
 			"position": col.Position,
 		}
 		if col.Default != nil {
-			cols[i]["default"] = *col.Default
+			cols[i]["default"] = t.catalogExpr(*col.Default)
 		}
 	}
 	return map[string]any{
-		"schema":  tbl.Schema,
-		"table":   tbl.Name,
+		"schema":  catalogIdent(tbl.Schema),
+		"table":   catalogIdent(tbl.Name),
 		"columns": cols,
 	}
 }
 
-func (t *PostgreSQLTools) getIndexes(table string) (string, error) {
+// catalogExpr renders a catalog expression (column default, index
+// definition with its partial-index predicate). The model needs its shape
+// (nextval(...), a WHERE clause on status), not the constants in it.
+func (t *PostgreSQLTools) catalogExpr(expr string) string {
+	if t.redact {
+		expr = redact.Literals(expr)
+	}
+	return cleanText(expr)
+}
+
+func (t *PostgreSQLTools) getIndexes(ctx context.Context, table string) (string, error) {
 	if t.cache == nil {
 		return "", fmt.Errorf("metadata cache not available")
 	}
 
 	if table == "" {
-		// Return all indexes
-		result := make([]map[string]any, 0)
-		for _, idxs := range t.cache.Indexes {
-			for _, idx := range idxs {
-				result = append(result, t.indexToMap(idx))
-			}
+		var all []*metadata.Index
+		for _, idxs := range t.cache.Snapshot().Indexes {
+			all = append(all, idxs...)
 		}
-		return toJSON(result)
+		if t.access != nil {
+			keys := make([]string, len(all))
+			for i, idx := range all {
+				keys[i] = idx.Schema + "." + idx.Table
+			}
+			vis, err := t.visibleKeys(ctx, keys)
+			if err != nil {
+				return "", err
+			}
+			kept := all[:0:0]
+			for i, idx := range all {
+				if vis[keys[i]] {
+					kept = append(kept, idx)
+				}
+			}
+			all = kept
+		}
+		sort.Slice(all, func(i, j int) bool {
+			return all[i].Schema+"."+all[i].Table+"."+all[i].Name < all[j].Schema+"."+all[j].Table+"."+all[j].Name
+		})
+		result := make([]map[string]any, 0, min(len(all), maxListedObjects))
+		for _, idx := range all[:min(len(all), maxListedObjects)] {
+			result = append(result, t.indexToMap(idx))
+		}
+		return listResult(result, len(all))
 	}
 
 	key := t.normalizeTableKey(table)
 	indexes := t.cache.GetIndexes(key)
-	if indexes == nil {
+	if indexes == nil || !t.keyVisible(ctx, key) {
 		return "[]", nil
 	}
 
@@ -228,33 +379,55 @@ func (t *PostgreSQLTools) getIndexes(table string) (string, error) {
 
 func (t *PostgreSQLTools) indexToMap(idx *metadata.Index) map[string]any {
 	return map[string]any{
-		"schema":     idx.Schema,
-		"table":      idx.Table,
-		"name":       idx.Name,
-		"columns":    idx.Columns,
+		"schema":     catalogIdent(idx.Schema),
+		"table":      catalogIdent(idx.Table),
+		"name":       catalogIdent(idx.Name),
+		"columns":    catalogIdents(idx.Columns),
 		"is_unique":  idx.IsUnique,
 		"is_primary": idx.IsPrimary,
-		"definition": idx.Definition,
+		"definition": t.catalogExpr(idx.Definition),
 	}
 }
 
-func (t *PostgreSQLTools) getTableStats(table string) (string, error) {
+func (t *PostgreSQLTools) getTableStats(ctx context.Context, table string) (string, error) {
 	if t.cache == nil {
 		return "", fmt.Errorf("metadata cache not available")
 	}
 
 	if table == "" {
-		// Return all table stats
-		result := make([]map[string]any, 0)
-		for _, stats := range t.cache.TableStats {
+		// Largest tables first, capped.
+		var all []*metadata.TableStats
+		for _, stats := range t.cache.Snapshot().TableStats {
+			all = append(all, stats)
+		}
+		if t.access != nil {
+			keys := make([]string, len(all))
+			for i, st := range all {
+				keys[i] = st.Schema + "." + st.Table
+			}
+			vis, err := t.visibleKeys(ctx, keys)
+			if err != nil {
+				return "", err
+			}
+			kept := all[:0:0]
+			for i, st := range all {
+				if vis[keys[i]] {
+					kept = append(kept, st)
+				}
+			}
+			all = kept
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].RowEstimate > all[j].RowEstimate })
+		result := make([]map[string]any, 0, min(len(all), maxListedObjects))
+		for _, stats := range all[:min(len(all), maxListedObjects)] {
 			result = append(result, t.statsToMap(stats))
 		}
-		return toJSON(result)
+		return listResult(result, len(all))
 	}
 
 	key := t.normalizeTableKey(table)
 	stats := t.cache.GetTableStats(key)
-	if stats == nil {
+	if stats == nil || !t.keyVisible(ctx, key) {
 		return "", fmt.Errorf("table stats not found: %s", table)
 	}
 
@@ -263,8 +436,8 @@ func (t *PostgreSQLTools) getTableStats(table string) (string, error) {
 
 func (t *PostgreSQLTools) statsToMap(stats *metadata.TableStats) map[string]any {
 	result := map[string]any{
-		"schema":       stats.Schema,
-		"table":        stats.Table,
+		"schema":       catalogIdent(stats.Schema),
+		"table":        catalogIdent(stats.Table),
 		"row_estimate": stats.RowEstimate,
 		"total_bytes":  stats.TotalBytes,
 		"index_bytes":  stats.IndexBytes,
@@ -279,19 +452,25 @@ func (t *PostgreSQLTools) statsToMap(stats *metadata.TableStats) map[string]any 
 	return result
 }
 
-func (t *PostgreSQLTools) getColumnStats(table, column string) (string, error) {
+func (t *PostgreSQLTools) getColumnStats(ctx context.Context, table, column string) (string, error) {
 	if t.cache == nil {
 		return "", fmt.Errorf("metadata cache not available")
 	}
 
 	key := t.normalizeTableKey(table)
+	if !t.keyVisible(ctx, key) {
+		return "", fmt.Errorf("column stats not found: %s", table)
+	}
 
 	if column == "" {
 		// Return all columns for this table
 		result := make([]map[string]any, 0)
 		prefix := key + "."
-		for colKey, stats := range t.cache.ColumnStats {
+		for colKey, stats := range t.cache.Snapshot().ColumnStats {
 			if strings.HasPrefix(colKey, prefix) {
+				if t.access != nil && !t.columnVisible(ctx, key, stats.Column) {
+					continue
+				}
 				result = append(result, t.colStatsToMap(stats))
 			}
 		}
@@ -300,18 +479,24 @@ func (t *PostgreSQLTools) getColumnStats(table, column string) (string, error) {
 
 	colKey := key + "." + column
 	stats := t.cache.GetColumnStats(colKey)
-	if stats == nil {
+	if stats == nil || (t.access != nil && !t.columnVisible(ctx, key, column)) {
 		return "", fmt.Errorf("column stats not found: %s.%s", table, column)
 	}
 
 	return toJSON(t.colStatsToMap(stats))
 }
 
+// columnVisible reports whether the client's role may read one column.
+func (t *PostgreSQLTools) columnVisible(ctx context.Context, key, column string) bool {
+	vis, err := t.access.columnsVisible(ctx, keyRelName(key), []string{column})
+	return err == nil && vis[column]
+}
+
 func (t *PostgreSQLTools) colStatsToMap(stats *metadata.ColumnStats) map[string]any {
 	return map[string]any{
-		"schema":          stats.Schema,
-		"table":           stats.Table,
-		"column":          stats.Column,
+		"schema":          catalogIdent(stats.Schema),
+		"table":           catalogIdent(stats.Table),
+		"column":          catalogIdent(stats.Column),
 		"null_fraction":   stats.NullFraction,
 		"distinct_values": stats.DistinctValues,
 	}
@@ -343,25 +528,154 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		return "", fmt.Errorf("database connection not available")
 	}
 
+	// A connection of its own, so that one left with session state it should
+	// not keep (see explainGeneric) can be dropped instead of pooled.
+	conn, err := t.db.Conn(ctx)
+	if err != nil {
+		return "", fmt.Errorf("explain: get connection failed: %w", err)
+	}
+	dirty := false
+	defer func() {
+		if dirty {
+			discardConn(conn)
+		}
+		if cerr := conn.Close(); cerr != nil && !errors.Is(cerr, sql.ErrConnDone) {
+			slog.Warn("explain: release connection failed", "error", cerr)
+		}
+	}()
+
 	// Run inside an aborted read-only transaction so no side effects can persist,
 	// including volatile functions evaluated at plan time (IPT-001, IPT-017).
-	tx, err := t.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return "", fmt.Errorf("explain: begin transaction failed: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() {
+		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+			slog.Warn("explain: rollback failed", "error", rerr)
+		}
+	}()
 
-	if _, err := tx.ExecContext(ctx, "SET LOCAL statement_timeout = '5s'"); err != nil {
+	if t.access != nil {
+		// EXPLAIN only what the client's role could read itself. The
+		// original query is checked too, since it may be explained instead.
+		if err = t.access.queryVisible(ctx, query); err != nil {
+			return "", fmt.Errorf("explain: %w", err)
+		}
+		if t.original != "" && sameQueryShape(query, t.original) {
+			if err = t.access.queryVisible(ctx, t.original); err != nil {
+				return "", fmt.Errorf("explain: %w", err)
+			}
+		}
+	}
+
+	if _, err = tx.ExecContext(ctx, "SET LOCAL statement_timeout = '5s'"); err != nil {
 		return "", fmt.Errorf("explain: set timeout failed: %w", err)
 	}
 
+	if !t.redact {
+		var planJSON string
+		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query).Scan(&planJSON)
+		if err != nil {
+			return "", fmt.Errorf("explain failed: %w", err)
+		}
+		return planJSON, nil
+	}
+
+	// Redacting mode. The LLM only knows the normalized query, so the
+	// query it asks about is usually that one, with $n placeholders.
+	maxParam, err := parseSingleStatement(query)
+	if err != nil {
+		return "", fmt.Errorf("explain: %w", err)
+	}
 	var planJSON string
-	err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query).Scan(&planJSON)
+	switch {
+	case t.original != "" && sameQueryShape(query, t.original):
+		// Same query as the one under review: explain the real one, so the
+		// plan reflects the real constants, then redact them from the plan.
+		if _, err = parseSingleStatement(t.original); err != nil {
+			return "", fmt.Errorf("explain: %w", err)
+		}
+		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+t.original).Scan(&planJSON) //nolint:gosec // G701: explaining the client's own query is the purpose; parsed as one statement above, in a read-only transaction that is rolled back
+	case maxParam > 0:
+		planJSON, dirty, err = explainGeneric(ctx, tx, query, maxParam)
+	default:
+		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query).Scan(&planJSON)
+	}
 	if err != nil {
 		return "", fmt.Errorf("explain failed: %w", err)
 	}
+	return redactPlanJSON(planJSON), nil
+}
 
-	return planJSON, nil
+// explainGeneric explains a query with $n parameters as a generic plan. It
+// uses EXPLAIN (GENERIC_PLAN) on PostgreSQL 16 and later, and otherwise
+// PREPARE with plan_cache_mode = force_generic_plan and EXPLAIN EXECUTE with
+// NULL arguments (the generic plan does not depend on their values). The
+// simple protocol is used so the driver does not try to bind $n itself;
+// query was checked to be a single statement.
+//
+// A prepared statement belongs to the session and survives the transaction's
+// rollback. dirty reports that it could not be removed, so the caller must
+// not return the connection to the pool.
+func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int) (planJSON string, dirty bool, err error) {
+	simple := pgx.QueryExecModeSimpleProtocol
+
+	if _, err = tx.ExecContext(ctx, "SAVEPOINT pgproxy_explain", simple); err != nil {
+		return "", false, err
+	}
+	err = tx.QueryRowContext(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+query, simple).Scan(&planJSON)
+	if err == nil {
+		return planJSON, false, nil
+	}
+	// Before PostgreSQL 16 GENERIC_PLAN is unknown; the failure aborted the
+	// subtransaction only.
+	if _, rbErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pgproxy_explain", simple); rbErr != nil {
+		return "", false, err
+	}
+
+	name := fmt.Sprintf("pgproxy_explain_%d", time.Now().UnixNano())
+	if _, err := tx.ExecContext(ctx, "SET LOCAL plan_cache_mode = force_generic_plan", simple); err != nil {
+		return "", false, err
+	}
+	if _, err := tx.ExecContext(ctx, "PREPARE "+name+" AS "+query, simple); err != nil {
+		// A PREPARE that failed (or whose outcome is unknown, e.g. on a
+		// timeout) may still have left the statement behind.
+		return "", true, err
+	}
+	// Remove it before the connection goes back to the pool. The cleanup
+	// gets its own time budget: when ctx has expired, the statements would
+	// otherwise fail without reaching the server.
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), explainCleanupTimeout)
+		defer cancel()
+		if _, err := tx.ExecContext(cctx, "ROLLBACK TO SAVEPOINT pgproxy_explain", simple); err != nil {
+			slog.Warn("explain: rollback to savepoint failed; dropping the connection", "error", err)
+			dirty = true
+			return
+		}
+		if _, err := tx.ExecContext(cctx, "DEALLOCATE "+name, simple); err != nil {
+			slog.Warn("explain: deallocate failed; dropping the connection", "statement", name, "error", err)
+			dirty = true
+		}
+	}()
+	args := strings.TrimSuffix(strings.Repeat("NULL,", maxParam), ",")
+	if err := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) EXECUTE "+name+"("+args+")", simple).Scan(&planJSON); err != nil {
+		return "", false, err
+	}
+	return planJSON, false, nil
+}
+
+// explainCleanupTimeout bounds removing explainGeneric's prepared statement.
+const explainCleanupTimeout = 5 * time.Second
+
+// discardConn makes database/sql close conn instead of returning it to the
+// pool.
+func discardConn(conn *sql.Conn) {
+	err := conn.Raw(func(any) error { return driver.ErrBadConn })
+	if err != nil && !errors.Is(err, driver.ErrBadConn) {
+		slog.Warn("explain: could not discard connection", "error", err)
+	}
 }
 
 func toJSON(v any) (string, error) {

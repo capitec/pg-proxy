@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
 )
 
@@ -25,9 +27,9 @@ type TestContext struct {
 	proxyStderr *strings.Builder
 
 	// Feature flags for test configuration
-	useLiveLLM bool // Whether to use the live LLM (Portkey) instead of mock
-	useReporter    bool // Whether to enable postgres reporter
-	useCaching     bool // Whether to enable Valkey caching
+	useLiveLLM  bool // Whether to use the live LLM (Portkey) instead of mock
+	useReporter bool // Whether to enable postgres reporter
+	useCaching  bool // Whether to enable Valkey caching
 
 	// Database connections
 	fastDB     *sql.DB
@@ -35,6 +37,9 @@ type TestContext struct {
 	reporterDB *sql.DB
 	proxyDB    *sql.DB
 	valkeyConn string
+
+	// Protocol-level session through the proxy (see rawproto.go)
+	raw *rawSession
 
 	// Pre-configured query decisions (for mock mode)
 	// Maps query substring -> approval decision
@@ -62,8 +67,8 @@ func NewTestContext() *TestContext {
 		proxyStdout:    &strings.Builder{},
 		proxyStderr:    &strings.Builder{},
 		queryDecisions: make(map[string]*QueryDecision),
-		useLiveLLM: false,
-		valkeyConn:     "redis://localhost:6379",
+		useLiveLLM:     false,
+		valkeyConn:     testValkeyURL(),
 	}
 }
 
@@ -160,6 +165,63 @@ func (tc *TestContext) PrePopulateCache() error {
 
 // StartProxy starts the pgproxy binary with configured settings
 func (tc *TestContext) StartProxy() error {
+	if err := tc.prepareProxyCommand(); err != nil {
+		return err
+	}
+
+	if err := tc.proxyCmd.Start(); err != nil {
+		return fmt.Errorf("failed to start proxy: %w", err)
+	}
+
+	// Wait for proxy to be ready
+	if err := tc.waitForProxy(); err != nil {
+		_ = tc.StopProxy()
+		return err
+	}
+
+	return nil
+}
+
+// StartProxyExpectingFailure starts the proxy and waits up to timeout for it
+// to exit. It returns nil when the process exited with a non-zero status; the
+// output is then available from GetProxyOutput. It is an error for the proxy
+// to exit cleanly or still be running at the timeout.
+func (tc *TestContext) StartProxyExpectingFailure(timeout time.Duration) error {
+	if err := tc.prepareProxyCommand(); err != nil {
+		return err
+	}
+	if err := tc.proxyCmd.Start(); err != nil {
+		return fmt.Errorf("failed to start proxy: %w", err)
+	}
+
+	exited := make(chan error, 1)
+	go func() { exited <- tc.proxyCmd.Wait() }()
+
+	select {
+	case err := <-exited:
+		tc.proxyCmd = nil // already reaped; StopProxy must not wait on it again
+		if err == nil {
+			stdout, stderr := tc.GetProxyOutput()
+			return fmt.Errorf("proxy exited with status 0, expected a startup failure\nstdout: %s\nstderr: %s", stdout, stderr)
+		}
+		return nil
+	case <-time.After(timeout):
+		_ = tc.proxyCmd.Process.Kill()
+		<-exited //nolint:errcheck // the exit status after Kill is expected
+		tc.proxyCmd = nil
+		stdout, stderr := tc.GetProxyOutput()
+		return fmt.Errorf("proxy still running after %s, expected a startup failure\nstdout: %s\nstderr: %s", timeout, stdout, stderr)
+	}
+}
+
+// SetProxyEnv sets one environment variable for the next proxy start.
+func (tc *TestContext) SetProxyEnv(key, value string) {
+	tc.proxyEnv[key] = value
+}
+
+// prepareProxyCommand builds the proxy binary and sets tc.proxyCmd with the
+// scenario's environment, without starting it.
+func (tc *TestContext) prepareProxyCommand() error {
 	// Find the binary and project root (for .env.test)
 	binaryPath, projectRoot, err := tc.findProxyBinary()
 	if err != nil {
@@ -167,7 +229,7 @@ func (tc *TestContext) StartProxy() error {
 	}
 
 	// Find available port
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		return fmt.Errorf("failed to find available port: %w", err)
 	}
@@ -214,27 +276,18 @@ func (tc *TestContext) StartProxy() error {
 		tc.proxyEnv["ANALYSIS_ENABLED"] = "false"
 	}
 
-	// Add custom environment
+	// Add custom environment, then the base test configuration for any key
+	// that neither the scenario nor .env.test sets.
 	for k, v := range tc.proxyEnv {
 		env = append(env, fmt.Sprintf("%s=%s", k, v))
 	}
+	env = appendBaseTestConfig(env, tc.proxyEnv, projectRoot)
 
-	tc.proxyCmd = exec.Command(binaryPath)
+	tc.proxyCmd = exec.CommandContext(context.Background(), binaryPath)
 	tc.proxyCmd.Dir = projectRoot // Run from project root so .env.test can be found
 	tc.proxyCmd.Env = env
 	tc.proxyCmd.Stdout = tc.proxyStdout
 	tc.proxyCmd.Stderr = tc.proxyStderr
-
-	if err := tc.proxyCmd.Start(); err != nil {
-		return fmt.Errorf("failed to start proxy: %w", err)
-	}
-
-	// Wait for proxy to be ready
-	if err := tc.waitForProxy(); err != nil {
-		_ = tc.StopProxy()
-		return err
-	}
-
 	return nil
 }
 
@@ -251,7 +304,7 @@ func (tc *TestContext) findProxyBinary() (binaryPath string, projectRoot string,
 	if coverDir != "" {
 		// Build instrumented binary for coverage
 		buildPath := filepath.Join(os.TempDir(), "pgproxy-test-cover")
-		buildCmd := exec.Command("go", "build", "-cover", "-o", buildPath, "./cmd/pgproxy")
+		buildCmd := exec.CommandContext(context.Background(), "go", "build", "-cover", "-o", buildPath, "./cmd/pgproxy")
 		buildCmd.Dir = wd
 
 		if output, err := buildCmd.CombinedOutput(); err != nil {
@@ -263,7 +316,7 @@ func (tc *TestContext) findProxyBinary() (binaryPath string, projectRoot string,
 
 	// Build the binary (non-instrumented)
 	buildPath := filepath.Join(os.TempDir(), "pgproxy-test")
-	buildCmd := exec.Command("go", "build", "-o", buildPath, "./cmd/pgproxy")
+	buildCmd := exec.CommandContext(context.Background(), "go", "build", "-o", buildPath, "./cmd/pgproxy")
 	buildCmd.Dir = wd
 
 	if output, err := buildCmd.CombinedOutput(); err != nil {
@@ -271,6 +324,39 @@ func (tc *TestContext) findProxyBinary() (binaryPath string, projectRoot string,
 	}
 
 	return buildPath, projectRoot, nil
+}
+
+// baseTestConfig is the configuration every proxy started by the harness
+// needs, matching docker-compose.yml. It used to live only in .env.test,
+// which is not committed (a global gitignore excludes .env.*), so CI had no
+// base configuration at all.
+var baseTestConfig = []struct{ key, value string }{
+	{"PG_BACKEND_URL", "postgres://testuser:testpass@localhost:5433/testdb?sslmode=disable"},
+	{"SHUNT_NODE_URL", "postgres://testuser:testpass@localhost:5434/testdb?sslmode=disable"},
+	{"REPORTER_TYPE", "postgres"},
+	{"REPORTER_DB_URL", "postgres://testuser:testpass@localhost:5435/testdb?sslmode=disable"},
+	{"VALKEY_CLUSTER_MODE", "false"},
+}
+
+// appendBaseTestConfig adds baseTestConfig entries to env for keys the
+// scenario (overrides) does not set. A key set in <projectRoot>/.env.test is
+// left to that file: the process environment wins over the file, so a default
+// added here would silently replace a local .env.test value.
+func appendBaseTestConfig(env []string, overrides map[string]string, projectRoot string) []string {
+	fromFile := map[string]string{}
+	if f, err := godotenv.Read(filepath.Join(projectRoot, ".env.test")); err == nil {
+		fromFile = f
+	}
+	for _, d := range baseTestConfig {
+		if _, ok := overrides[d.key]; ok {
+			continue
+		}
+		if _, ok := fromFile[d.key]; ok {
+			continue
+		}
+		env = append(env, d.key+"="+d.value)
+	}
+	return env
 }
 
 func fileExists(path string) bool {
@@ -288,7 +374,7 @@ func (tc *TestContext) waitForProxy() error {
 			stdout, stderr := tc.GetProxyOutput()
 			return fmt.Errorf("timeout waiting for proxy to start\nstdout: %s\nstderr: %s", stdout, stderr)
 		default:
-			conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", tc.proxyPort))
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", tc.proxyPort))
 			if err == nil {
 				_ = conn.Close()
 				// Give it a moment to fully initialize
@@ -313,12 +399,12 @@ func (tc *TestContext) StopProxy() error {
 		}()
 
 		select {
-		case <-done:
-			// Process exited cleanly
+		case err := <-done:
+			_ = err // an exit status after Terminate is not a failure
 		case <-time.After(3 * time.Second):
 			// Force kill if graceful shutdown takes too long
 			_ = tc.proxyCmd.Process.Kill()
-			<-done
+			<-done //nolint:errcheck // the exit status after Kill is expected
 		}
 	}
 	return nil
@@ -333,7 +419,7 @@ func (tc *TestContext) ConnectDatabases() error {
 	if err != nil {
 		return fmt.Errorf("failed to connect to fast DB: %w", err)
 	}
-	if err := tc.fastDB.Ping(); err != nil {
+	if err = tc.fastDB.PingContext(context.Background()); err != nil {
 		return fmt.Errorf("failed to ping fast DB: %w", err)
 	}
 
@@ -342,7 +428,7 @@ func (tc *TestContext) ConnectDatabases() error {
 	if err != nil {
 		// Not fatal - shunt DB is optional for non-shunt tests
 		tc.shuntDB = nil
-	} else if err := tc.shuntDB.Ping(); err != nil {
+	} else if err = tc.shuntDB.PingContext(context.Background()); err != nil {
 		// Not fatal - shunt DB is optional for non-shunt tests
 		tc.shuntDB = nil
 	}
@@ -353,7 +439,7 @@ func (tc *TestContext) ConnectDatabases() error {
 	if err != nil {
 		// Not fatal - reporter DB is optional
 		tc.reporterDB = nil
-	} else if err := tc.reporterDB.Ping(); err != nil {
+	} else if err = tc.reporterDB.PingContext(context.Background()); err != nil {
 		// Not fatal - reporter DB is optional
 		tc.reporterDB = nil
 	}
@@ -369,6 +455,7 @@ func (tc *TestContext) ConnectDatabases() error {
 
 // DisconnectDatabases closes all database connections
 func (tc *TestContext) DisconnectDatabases() error {
+	tc.CloseRawSession()
 	if tc.fastDB != nil {
 		_ = tc.fastDB.Close()
 	}
@@ -393,7 +480,7 @@ func (tc *TestContext) ExecuteQueryThroughProxy(query string) error {
 	tc.queryResults = nil
 	tc.lastError = nil
 
-	rows, err := tc.proxyDB.Query(query)
+	rows, err := tc.proxyDB.QueryContext(context.Background(), query)
 	if err != nil {
 		tc.lastError = err
 		return nil // Don't return error - let step definitions check it
@@ -439,7 +526,7 @@ func (tc *TestContext) QueryReporterDB(query string, args ...interface{}) ([]map
 	if tc.reporterDB == nil {
 		return nil, fmt.Errorf("reporter database not available")
 	}
-	rows, err := tc.reporterDB.Query(query, args...)
+	rows, err := tc.reporterDB.QueryContext(context.Background(), query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -480,14 +567,22 @@ func (tc *TestContext) CleanupReporterDB() error {
 	if tc.reporterDB == nil {
 		return nil
 	}
-	_, err := tc.reporterDB.Exec("DELETE FROM query_issues")
+	_, err := tc.reporterDB.ExecContext(context.Background(), "DELETE FROM query_issues")
 	return err
 }
 
 // FlushValkeyCache clears the Valkey cache
 func (tc *TestContext) FlushValkeyCache() error {
-	// Use redis-cli to flush the cache via docker exec
-	cmd := exec.Command("docker", "exec", "valkey", "redis-cli", "FLUSHALL")
+	// Use redis-cli to flush the cache via docker exec. The password goes in
+	// REDISCLI_AUTH rather than -a, which would put it in the process list.
+	args := []string{"exec"}
+	if u, err := url.Parse(tc.valkeyConn); err == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok {
+			args = append(args, "-e", "REDISCLI_AUTH="+pw)
+		}
+	}
+	args = append(args, "valkey", "redis-cli", "FLUSHALL")
+	cmd := exec.CommandContext(context.Background(), "docker", args...)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	return cmd.Run()
@@ -500,8 +595,8 @@ func (tc *TestContext) CleanupSharedState() {
 	reporterDB, err := sql.Open("postgres", "postgres://testuser:testpass@localhost:5435/testdb?sslmode=disable")
 	if err == nil {
 		defer func() { _ = reporterDB.Close() }()
-		if reporterDB.Ping() == nil {
-			_, _ = reporterDB.Exec("DELETE FROM query_issues")
+		if reporterDB.PingContext(context.Background()) == nil {
+			_, _ = reporterDB.ExecContext(context.Background(), "DELETE FROM query_issues")
 		}
 	}
 
@@ -533,9 +628,10 @@ func (tc *TestContext) RunConfigGenerator() error {
 	for k, v := range tc.proxyEnv {
 		env = append(env, fmt.Sprintf("%s=%s", k, v))
 	}
+	env = appendBaseTestConfig(env, tc.proxyEnv, projectRoot)
 
 	// Run the generator (it exits after generating)
-	cmd := exec.Command(binaryPath)
+	cmd := exec.CommandContext(context.Background(), binaryPath)
 	cmd.Dir = projectRoot
 	cmd.Env = env
 
@@ -609,4 +705,20 @@ func (tc *TestContext) VerifyConfigMarksAsView(configPath, name string, expectVi
 	}
 
 	return fmt.Errorf("could not find %q in config file", name)
+}
+
+// defaultTestValkeyURL matches docker-compose.yml's Valkey, whose password
+// defaults to pgproxy-dev (VALKEY_PASSWORD).
+const defaultTestValkeyURL = "redis://:pgproxy-dev@localhost:6379"
+
+// testValkeyURL is the Valkey the BDD tests use: TEST_VALKEY_URL when set
+// (CI runs Valkey without a password), otherwise the docker-compose one.
+func testValkeyURL() string {
+	if v := os.Getenv("TEST_VALKEY_URL"); v != "" {
+		return v
+	}
+	if pw := os.Getenv("VALKEY_PASSWORD"); pw != "" {
+		return (&url.URL{Scheme: "redis", User: url.UserPassword("", pw), Host: "localhost:6379"}).String()
+	}
+	return defaultTestValkeyURL
 }

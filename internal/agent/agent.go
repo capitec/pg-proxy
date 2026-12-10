@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 
@@ -16,6 +15,15 @@ type PostgreSQLAgent struct {
 	llm       Converser
 	db        *sql.DB
 	cachePool *metadata.CachePool
+
+	// sendRawQuery sends query text and tool output to the LLM verbatim
+	// (LLM_SEND_RAW_QUERY=true). By default constants are stripped.
+	sendRawQuery bool
+
+	// clientPrivileges limits the analysis tools to what the client's own
+	// database role may read (ANALYSIS_CLIENT_PRIVILEGES, on by default).
+	// The role comes from WithClientRole on the analysis context.
+	clientPrivileges bool
 }
 
 // NewPostgreSQLAgent creates a new PostgreSQL query analysis agent
@@ -33,19 +41,36 @@ func NewPostgreSQLAgent(ctx context.Context, db *sql.DB, cachePool *metadata.Cac
 	}
 
 	return &PostgreSQLAgent{
-		llm:       llm,
-		db:        db,
-		cachePool: cachePool,
+		llm:              llm,
+		db:               db,
+		cachePool:        cachePool,
+		sendRawQuery:     cfg.LLMSendRawQuery,
+		clientPrivileges: cfg.AnalysisClientPrivileges,
 	}, nil
+}
+
+// WithRawQuery sets whether query text is sent to the LLM verbatim (true)
+// or normalized with its constants removed (false, the default).
+func (s *PostgreSQLAgent) WithRawQuery(sendRaw bool) *PostgreSQLAgent {
+	s.sendRawQuery = sendRaw
+	return s
+}
+
+// WithClientPrivileges sets whether the analysis tools are limited to the
+// relations and columns the client's role may read.
+func (s *PostgreSQLAgent) WithClientPrivileges(on bool) *PostgreSQLAgent {
+	s.clientPrivileges = on
+	return s
 }
 
 // NewPostgreSQLAgentWithDeps creates an agent with injected dependencies (for testing)
 // db and cachePool can be nil for simple unit tests that don't exercise metadata lookups
 func NewPostgreSQLAgentWithDeps(llm Converser, db *sql.DB, cachePool *metadata.CachePool) *PostgreSQLAgent {
 	return &PostgreSQLAgent{
-		llm:       llm,
-		db:        db,
-		cachePool: cachePool,
+		llm:              llm,
+		db:               db,
+		cachePool:        cachePool,
+		clientPrivileges: true,
 	}
 }
 
@@ -140,10 +165,16 @@ const MaxIterations = 10
 func (s *PostgreSQLAgent) AnalyzeQuery(ctx context.Context, database string, query string) (*QueryDecision, error) {
 	slog.Debug("analyzing query", "agent", "postgresql", "database", database, "query", query)
 
+	// What the LLM may see of the query. If it cannot be normalized, nothing
+	// is sent and the error is handled like an LLM failure (fail-open).
+	llmQuery, err := llmQueryText(query, s.sendRawQuery)
+	if err != nil {
+		return nil, err
+	}
+
 	// Get the metadata cache for this specific database
 	var cache *metadata.Cache
 	var dbConn *sql.DB
-	var err error
 
 	if s.cachePool != nil {
 		cache, err = s.cachePool.GetCacheForDatabase(ctx, database)
@@ -185,16 +216,21 @@ func (s *PostgreSQLAgent) AnalyzeQuery(ctx context.Context, database string, que
 	if err != nil {
 		return nil, fmt.Errorf("failed to create PostgreSQL tools: %w", err)
 	}
+	tools.redact = !s.sendRawQuery
+	tools.original = query
+	if role := ClientRole(ctx); role != "" && s.clientPrivileges {
+		tools.access = newRelationAccess(dbConn, role)
+	}
 	toolDefs := tools.GetToolDefinitions()
 
 	// Build initial message
 	messages := []ConversationMessage{
-		GetUserTextMessage(fmt.Sprintf("Analyze this SQL query for efficiency:\n\n```sql\n%s\n```\n\nUse the available tools to examine the schema, indexes, and query plan. Then provide your decision as JSON.", query)),
+		GetUserTextMessage(fmt.Sprintf("Analyze this SQL query for efficiency:\n\n```sql\n%s\n```\n\nUse the available tools to examine the schema, indexes, and query plan. Then provide your decision as JSON.", llmQuery)),
 	}
 
 	// Agentic loop - keep calling until we get a final answer
 	for i := 0; i < MaxIterations; i++ {
-		resp, err := s.llm.Converse(ctx, postgresSystemPrompt, messages, toolDefs)
+		resp, err := s.llm.Converse(ctx, postgresSystemPrompt+untrustedDataNotice, messages, toolDefs)
 		if err != nil {
 			return nil, fmt.Errorf("converse failed: %w", err)
 		}
@@ -213,7 +249,7 @@ func (s *PostgreSQLAgent) AnalyzeQuery(ctx context.Context, database string, que
 			slog.Debug("calling tool", "agent", "postgresql", "database", database, "tool", call.Name)
 			result, err := tools.CallTool(ctx, call.Name, call.Input)
 			if err != nil {
-				result = fmt.Sprintf("Error: %v", err)
+				result = toolErrorText(err, tools.redact)
 			}
 			toolResults[call.ID] = result
 		}
@@ -226,36 +262,8 @@ func (s *PostgreSQLAgent) AnalyzeQuery(ctx context.Context, database string, que
 	return nil, fmt.Errorf("agent exceeded maximum iterations (%d)", MaxIterations)
 }
 
+// parseDecision parses the LLM's final answer strictly; see parseVerdict.
+// An error is handled by the proxy as an LLM failure (fail-open).
 func parseDecision(text string) (*QueryDecision, error) {
-	// Try to find JSON in the response
-	start := -1
-	end := -1
-	braceCount := 0
-
-	for i, c := range text {
-		if c == '{' {
-			if start == -1 {
-				start = i
-			}
-			braceCount++
-		} else if c == '}' {
-			braceCount--
-			if braceCount == 0 && start != -1 {
-				end = i + 1
-				break
-			}
-		}
-	}
-
-	if start == -1 || end == -1 {
-		return nil, fmt.Errorf("could not find JSON decision in response: %s", text)
-	}
-
-	jsonStr := text[start:end]
-	var decision QueryDecision
-	if err := json.Unmarshal([]byte(jsonStr), &decision); err != nil {
-		return nil, fmt.Errorf("failed to parse decision JSON: %w", err)
-	}
-
-	return &decision, nil
+	return parseVerdict(text)
 }

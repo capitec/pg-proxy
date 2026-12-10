@@ -6,6 +6,44 @@ Docker image tags take the form `VERSION-BUILDNUMBER` (e.g. `1.3.0-42`).
 
 ---
 
+## [Unreleased]
+
+---
+
+## [1.6.0] - 2026-12-10
+
+### Security
+- AI analysis fails open by default (`ANALYSIS_FAILURE_MODE=open|closed`): an LLM or cache failure no longer fails a read.
+- JWT mode: a token over a non-TLS client connection is refused (`ALLOW_JWT_WITHOUT_TLS` to opt out); sessions close at token expiry or `MAX_SESSION_LIFETIME`; `SET application_name`, DO blocks and (with masking) `SET search_path` are refused; `pg_stat_activity`, `pg_stat_statements` and `pg_*_backend` are blocked unless per-user roles are configured.
+- Optional per-user roles in JWT mode (`OIDC_ROLE_CLAIM`, `OIDC_ROLE_MAP`, `OIDC_ALLOWED_PG_ROLES`).
+- Analysis tools (catalog lookups, EXPLAIN) only see what the client's role may `SELECT` (PostgreSQL and Redshift), and a cached verdict's text is shown only to the role it was analysed for (`ANALYSIS_CLIENT_PRIVILEGES`, default `true`).
+- The approval cache key separates queries that differ in select-list function arguments, and extended-protocol LIMIT/OFFSET parameters are analysed at Bind with their bound values (rounded up to a power of ten). Key version is now `v4`.
+- Shunt mode: an extended-protocol batch runs on one node. A shunted prepared statement's Bind/Execute used to go to the fast node, failing, or running the fast node's previous unnamed statement and returning its rows. Statements analysed at Bind pick the node per execution.
+- Valkey values are signed with `VALKEY_HMAC_KEY`; `VALKEY_HMAC_PREVIOUS_KEYS` allows key rotation. Values above `VALKEY_MAX_VALUE_BYTES` are ignored; keys carry `VALKEY_KEY_PREFIX`. A Valkey outage is reported as an error, not a cache miss.
+- Literals are stripped from what the LLM sees (`LLM_SEND_RAW_QUERY` to opt out). The config generator is schema-only unless `CONFIG_GENERATOR_ALLOW_SAMPLE_DATA=true`.
+- Backend: service-account password not sent in cleartext without TLS (`ALLOW_INSECURE_BACKEND_PASSWORD`); dial and startup timeouts (`BACKEND_DIAL_TIMEOUT`, `BACKEND_STARTUP_TIMEOUT`).
+- Masking that cannot prove a query safe is logged as `masking_unverified` (`MASKING_UNSAFE_MODE=allow|refuse`).
+- SQL `EXECUTE` is analysed as its prepared statement with the values substituted; in shunt mode SQL `PREPARE`d statements run on the node that holds them.
+- Arrays bound to function arguments (`unnest($1)`) are analysed and keyed by element count, rounded up to a power of ten.
+- Redshift with client privileges: `SELECT TOP` and syntax PostgreSQL cannot parse (e.g. `APPROXIMATE COUNT`) no longer deny EXPLAIN; unparsable queries are checked name by name. EXPLAIN is limited to a single statement.
+- The PostgreSQL EXPLAIN tool discards its connection when its prepared statement cannot be removed.
+
+### Added
+- `PROXY_PROTOCOL_TRUSTED_CIDRS` (PROXY protocol v1/v2 behind an NLB), `METADATA_MAX_DATABASES`, `REPORTER_RETENTION_DAYS`, `PORTKEY_ALLOW_HTTP`, `PGPROXY_ENV_FILE`.
+
+### Changed
+- Settings parse strictly; startup fails on an invalid value, a missing `OIDC_AUDIENCE`, a non-https OIDC discovery URL (unless `OIDC_ALLOW_HTTP_DISCOVERY`) or JWT without TLS.
+- `.env` is not loaded in production; `REDSHIFT_SSLMODE` defaults to `verify-full`.
+- The approval cache starts cold once after upgrading (new key version and prefix): roll out in batches.
+
+### Removed
+- Unused `RedisRewriteCache`.
+
+### CI
+- golangci-lint 2.16.0 with the repo config (v2 format), govet `shadow` on; govulncheck v1.10.0 (v1.1.4 crashed on Go 1.27).
+
+---
+
 ## [1.5.0] - 2026-06-10
 
 ### Security (Internal Pentest PGP-2026-06)

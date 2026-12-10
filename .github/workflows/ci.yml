@@ -8,24 +8,28 @@ on:
   workflow_dispatch:
 
 env:
-  GO_VERSION: "1.26"
-  LINT_VERSION: "2.11.4"
+  # Keep in step with the toolchain directive in go.mod.
+  GO_VERSION: "1.27.5"
+  LINT_VERSION: "2.16.0"
   DOCKER_IMAGE: ${{ github.repository_owner }}/pgproxy
+
+# Least privilege for the GITHUB_TOKEN; no job here needs to write.
+permissions:
+  contents: read
 
 jobs:
   # ============================================================================
   # LINT JOB
   # ============================================================================
   lint:
-    if: ${{ github.ref_name != 'main' && github.ref_name != 'develop' }}
     name: Lint
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up Go
-        uses: actions/setup-go@v6.4.0
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -40,19 +44,21 @@ jobs:
           wget https://github.com/golangci/golangci-lint/releases/download/v${{ env.LINT_VERSION }}/golangci-lint-${{ env.LINT_VERSION }}-linux-amd64.deb
           sudo apt install --assume-yes ./golangci-lint-${{ env.LINT_VERSION }}-linux-amd64.deb
 
+      # Runs with the repo's .golangci.yml (v2 format). Findings are fixed or
+      # suppressed at the line with //nolint:<linter> // reason, never by
+      # disabling a linter or adding a broad exclusion.
       - name: Run golangci-lint
-        run: golangci-lint run --no-config
+        run: golangci-lint run
 
   # ============================================================================
   # UNIT TESTS JOB
   # ============================================================================
   unit-tests:
-    if: ${{ github.ref_name != 'main' && github.ref_name != 'develop' }}
     name: Unit Tests
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Install GCC
         run: |
@@ -60,13 +66,16 @@ jobs:
           sudo apt install --assume-yes build-essential
 
       - name: Set up Go
-        uses: actions/setup-go@v6.4.0
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
 
       - name: Run unit tests
         run: CGO_ENABLED=1 go test -race -v -coverprofile=coverage-unit.out -covermode=atomic ./internal/... ./cmd/...
+
+      - name: Check for known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
   # ============================================================================
   # INTEGRATION TESTS JOB (BDD with Docker)
@@ -130,10 +139,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up Go
-        uses: actions/setup-go@v6.4.0
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -149,10 +158,17 @@ jobs:
           PGPASSWORD=testpass psql -h localhost -p 5434 -U testuser -d testdb -f init.sql
           PGPASSWORD=testpass psql -h localhost -p 5435 -U testuser -d testdb -f init.sql
 
+      - name: Run unit tests that need PostgreSQL
+        env:
+          PGPROXY_TEST_PG_URL: "postgres://testuser:testpass@localhost:5433/testdb?sslmode=disable"
+        run: go test -race -run 'TestRelationAccessAgainstPostgres|TestToolsLimitedToClientRole|TestAnalyzeQueryUsesClientRole' ./internal/agent/
+
       - name: Run BDD integration tests (excluding real Bedrock)
         env:
           INTEGRATION_TESTS: "true"
           GODOG_TAGS: "~@real-bedrock"
+          # The CI Valkey service has no password (docker-compose's does).
+          TEST_VALKEY_URL: "redis://localhost:6379"
         run: |
           mkdir -p .coverage/bdd
           GOCOVERDIR=$(pwd)/.coverage/bdd go test -v ./tests/...
@@ -162,7 +178,7 @@ jobs:
           go tool covdata textfmt -i=.coverage/bdd -o=.coverage/bdd.out
 
       - name: Upload integration test coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
         with:
           files: ./.coverage/bdd.out
           flags: integration
@@ -179,10 +195,10 @@ jobs:
     needs: [lint, unit-tests]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up Go
-        uses: actions/setup-go@v6.4.0
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -196,7 +212,7 @@ jobs:
         run: go build -o pgproxy-linux-arm64 ./cmd/pgproxy
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: binaries-linux-arm64
           path: |
@@ -209,10 +225,10 @@ jobs:
     needs: [lint, unit-tests]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up Go
-        uses: actions/setup-go@v6.4.0
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -226,7 +242,7 @@ jobs:
         run: go build -o pgproxy-linux-amd64 ./cmd/pgproxy
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: binaries-linux-amd64
           path: |

@@ -56,7 +56,7 @@ func main() {
 	db.SetMaxIdleConns(*workers)
 
 	// Test connection
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(context.Background()); err != nil {
 		log.Fatalf("Failed to ping database: %v", err)
 	}
 	log.Println("Connected to database")

@@ -36,6 +36,11 @@ type RewriteResult struct {
 	// True if all tables were known and fully masked
 	FullyMasked bool
 
+	// UnverifiedReasons lists stable reason codes for parts of the query the
+	// rewriter could not prove safe (set by ASTRewriter only). When non-empty,
+	// FullyMasked is false and the query must go through the unverified path.
+	UnverifiedReasons []string
+
 	// Error during rewriting (nil = success)
 	Error error
 }
@@ -136,7 +141,7 @@ func (r *Rewriter) Rewrite(sql string) *RewriteResult {
 		}
 
 		// Resolve table for this column
-		tableKey := r.resolveColumnTable(col, parsed.Tables, knownTables)
+		tableKey := r.resolveColumnTable(col, knownTables)
 		if tableKey == "" {
 			slog.Warn("unable to resolve table for column, skipping masking", "column", col.Column, "table_ref", col.Table)
 			continue
@@ -192,7 +197,7 @@ type columnMaskPlan struct {
 }
 
 // resolveColumnTable finds which table a column belongs to
-func (r *Rewriter) resolveColumnTable(col ColumnRef, tables []TableRef, knownTables map[string]*TableMaskingInfo) string {
+func (r *Rewriter) resolveColumnTable(col ColumnRef, knownTables map[string]*TableMaskingInfo) string {
 	// If column has explicit table reference
 	if col.Table != "" {
 		// Check if it's an alias

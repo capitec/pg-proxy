@@ -61,9 +61,10 @@ func TestValidateToken(t *testing.T) {
 
 	// Create auth provider
 	auth, err := NewKeycloakAuth(KeycloakConfig{
-		DiscoveryURL: mockServer.URL + "/.well-known/openid-configuration",
-		Audiences:    []string{"YODA", "test-audience"},
-		AllowedRoles: []string{"CECContHandOverServiceClient", "admin"},
+		DiscoveryURL:       mockServer.URL + "/.well-known/openid-configuration",
+		AllowHTTPDiscovery: true,
+		Audiences:          []string{"YODA", "test-audience"},
+		AllowedRoles:       []string{"CECContHandOverServiceClient", "admin"},
 	})
 	if err != nil {
 		t.Fatalf("failed to create auth: %v", err)
@@ -82,6 +83,7 @@ func TestValidateToken(t *testing.T) {
 			"aud":                "YODA",
 			"sub":                "user-123",
 			"email":              "test@email.com",
+			"email_verified":     true,
 			"preferred_username": "testuser",
 			"exp":                time.Now().Add(time.Hour).Unix(),
 			"iat":                time.Now().Unix(),
@@ -229,27 +231,29 @@ func TestValidateToken(t *testing.T) {
 	t.Run("issuer override for EntraID", func(t *testing.T) {
 		// Create auth provider with issuer override (simulating EntraID scenario)
 		authWithOverride, err := NewKeycloakAuth(KeycloakConfig{
-			DiscoveryURL:   mockServer.URL + "/.well-known/openid-configuration",
-			IssuerOverride: "https://sts.windows.net/a428b46f-c29b-4a6c-85f1-8e05c10b6671/",
-			Audiences:      []string{"YODA"},
-			AllowedRoles:   []string{"CECContHandOverServiceClient"},
+			DiscoveryURL:       mockServer.URL + "/.well-known/openid-configuration",
+			AllowHTTPDiscovery: true,
+			IssuerOverride:     "https://sts.windows.net/a428b46f-c29b-4a6c-85f1-8e05c10b6671/",
+			Audiences:          []string{"YODA"},
+			AllowedRoles:       []string{"CECContHandOverServiceClient"},
 		})
 		if err != nil {
 			t.Fatalf("failed to create auth with override: %v", err)
 		}
 
-		if err := authWithOverride.Initialize(ctx); err != nil {
+		if err = authWithOverride.Initialize(ctx); err != nil {
 			t.Fatalf("failed to initialize auth with override: %v", err)
 		}
 
 		// Create token with EntraID-style issuer (different from discovery issuer)
 		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
-			"iss":   "https://sts.windows.net/a428b46f-c29b-4a6c-85f1-8e05c10b6671/",
-			"aud":   "YODA",
-			"sub":   "user-123",
-			"email": "test@example.com",
-			"exp":   time.Now().Add(time.Hour).Unix(),
-			"iat":   time.Now().Unix(),
+			"iss":            "https://sts.windows.net/a428b46f-c29b-4a6c-85f1-8e05c10b6671/",
+			"aud":            "YODA",
+			"sub":            "user-123",
+			"email":          "test@example.com",
+			"email_verified": true,
+			"exp":            time.Now().Add(time.Hour).Unix(),
+			"iat":            time.Now().Unix(),
 			"realm_access": map[string]interface{}{
 				"roles": []interface{}{"CECContHandOverServiceClient"},
 			},
@@ -274,7 +278,7 @@ func TestValidateToken(t *testing.T) {
 }
 
 func TestExtractRoles(t *testing.T) {
-	auth := &KeycloakAuth{}
+	auth := &KeycloakAuth{config: KeycloakConfig{ClientID: "my-client"}, roleClientID: "my-client"}
 
 	tests := []struct {
 		name     string
@@ -296,6 +300,17 @@ func TestExtractRoles(t *testing.T) {
 				"roles": []interface{}{"role3", "role4"},
 			},
 			expected: []string{"role3", "role4"},
+		},
+		{
+			name: "other client's roles ignored",
+			claims: jwt.MapClaims{
+				"resource_access": map[string]interface{}{
+					"other-client": map[string]interface{}{
+						"roles": []interface{}{"admin"},
+					},
+				},
+			},
+			expected: nil,
 		},
 		{
 			name: "resource_access roles",
@@ -342,7 +357,8 @@ func TestExtractEmailClaim(t *testing.T) {
 		{
 			name: "email claim present",
 			claims: jwt.MapClaims{
-				"email": "user@example.com",
+				"email":          "user@example.com",
+				"email_verified": true,
 			},
 			expected: "user@example.com",
 		},
@@ -356,8 +372,9 @@ func TestExtractEmailClaim(t *testing.T) {
 		{
 			name: "email preferred over upn",
 			claims: jwt.MapClaims{
-				"email": "primary@example.com",
-				"upn":   "secondary@example.com",
+				"email":          "primary@example.com",
+				"email_verified": true,
+				"upn":            "secondary@example.com",
 			},
 			expected: "primary@example.com",
 		},
@@ -390,6 +407,7 @@ func TestExtractUserIdentifier(t *testing.T) {
 			name: "email preferred",
 			claims: jwt.MapClaims{
 				"email":              "email@example.com",
+				"email_verified":     true,
 				"upn":                "upn@example.com",
 				"preferred_username": "username",
 				"sub":                "sub-123",
@@ -500,9 +518,10 @@ func TestSessionCaching(t *testing.T) {
 	serverURL = mockServer.URL
 
 	auth, err := NewKeycloakAuth(KeycloakConfig{
-		DiscoveryURL: mockServer.URL + "/.well-known/openid-configuration",
-		Audiences:    []string{"YODA"},
-		AllowedRoles: []string{"admin"},
+		DiscoveryURL:       mockServer.URL + "/.well-known/openid-configuration",
+		AllowHTTPDiscovery: true,
+		Audiences:          []string{"YODA"},
+		AllowedRoles:       []string{"admin"},
 	})
 	if err != nil {
 		t.Fatalf("failed to create auth: %v", err)
@@ -515,12 +534,13 @@ func TestSessionCaching(t *testing.T) {
 
 	// Create a valid token
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
-		"iss":   serverURL,
-		"aud":   "YODA",
-		"sub":   "user-123",
-		"email": "test@example.com",
-		"exp":   time.Now().Add(time.Hour).Unix(),
-		"iat":   time.Now().Unix(),
+		"iss":            serverURL,
+		"aud":            "YODA",
+		"sub":            "user-123",
+		"email":          "test@example.com",
+		"email_verified": true,
+		"exp":            time.Now().Add(time.Hour).Unix(),
+		"iat":            time.Now().Unix(),
 		"realm_access": map[string]interface{}{
 			"roles": []interface{}{"admin"},
 		},

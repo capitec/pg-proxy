@@ -9,7 +9,10 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"pgproxy/internal/cache/vstore"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -39,12 +42,12 @@ type InferredMaskingCache interface {
 
 // InferredTableMasking represents LLM-inferred masking for a table
 type InferredTableMasking struct {
-	Schema         string                        `json:"schema"`
-	Table          string                        `json:"table"`
+	Schema         string                         `json:"schema"`
+	Table          string                         `json:"table"`
 	Columns        map[string]*InferredColumnMask `json:"columns"` // column name -> mask info
-	MetadataHash   string                        `json:"metadata_hash"`
-	InferredAt     time.Time                     `json:"inferred_at"`
-	InferenceModel string                        `json:"inference_model,omitempty"` // Which Claude model was used
+	MetadataHash   string                         `json:"metadata_hash"`
+	InferredAt     time.Time                      `json:"inferred_at"`
+	InferenceModel string                         `json:"inference_model,omitempty"` // Which Claude model was used
 }
 
 // InferredColumnMask represents masking decision for a column
@@ -54,29 +57,44 @@ type InferredColumnMask struct {
 	IsSensitive bool           `json:"is_sensitive"`
 	MaskType    MaskType       `json:"mask_type,omitempty"`
 	Params      map[string]any `json:"params,omitempty"`
-	Reason      string         `json:"reason"` // Why it's sensitive (or not)
+	Reason      string         `json:"reason"`               // Why it's sensitive (or not)
 	Confidence  string         `json:"confidence,omitempty"` // high, medium, low
 }
 
 // ValkeyInferenceCache implements InferredMaskingCache using Valkey/Redis
 type ValkeyInferenceCache struct {
 	client    redis.UniversalClient
+	store     *vstore.Store
 	keyPrefix string
 }
 
-// NewValkeyInferenceCache creates a new Valkey-backed inference cache
+// NewValkeyInferenceCache creates a new Valkey-backed inference cache with
+// unsigned values and the default read size cap. Production code uses
+// NewValkeyInferenceCacheWithStore.
 func NewValkeyInferenceCache(client redis.UniversalClient, keyPrefix string) *ValkeyInferenceCache {
 	if keyPrefix == "" {
 		keyPrefix = "pgproxy:masking-inference:"
 	}
 	return &ValkeyInferenceCache{
 		client:    client,
+		store:     vstore.New(client, vstore.Options{Prefix: keyPrefix}),
 		keyPrefix: keyPrefix,
 	}
 }
 
+// NewValkeyInferenceCacheWithStore creates a Valkey-backed inference cache
+// whose keys are store's prefix followed by "masking-inference:", and which
+// shares store's value signing and size cap.
+func NewValkeyInferenceCacheWithStore(store *vstore.Store) *ValkeyInferenceCache {
+	return &ValkeyInferenceCache{
+		client:    store.Client(),
+		store:     store,
+		keyPrefix: store.Key("masking-inference:"),
+	}
+}
+
 // tableKey generates the cache key for a table
-// Format: pgproxy:masking-inference:{dbname}:{schema}.{table}
+// Format: {VALKEY_KEY_PREFIX}masking-inference:{dbname}:{schema}.{table}
 func (vc *ValkeyInferenceCache) tableKey(dbName, schema, table string) string {
 	if schema == "" {
 		schema = "public"
@@ -95,13 +113,15 @@ func (vc *ValkeyInferenceCache) Get(ctx context.Context, dbName, schema, table s
 		"expected_hash", metadataHash[:16]+"...",
 	)
 
-	data, err := vc.client.Get(ctx, key).Bytes()
-	if err == redis.Nil {
-		slog.Debug("valkey key not found", "key", key)
-		return nil, nil // Cache miss
-	}
+	data, found, err := vc.store.Get(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("valkey get error: %w", err)
+	}
+	if !found {
+		// Missing, or over the size cap or failing verification (logged by
+		// the store).
+		slog.Debug("valkey inference cache miss", "key", key)
+		return nil, nil
 	}
 
 	var cached InferredTableMasking
@@ -120,8 +140,11 @@ func (vc *ValkeyInferenceCache) Get(ctx context.Context, dbName, schema, table s
 			"cached_hash", cached.MetadataHash[:8],
 			"current_hash", metadataHash[:8],
 		)
-		// Delete stale cache entry
-		_ = vc.Delete(ctx, dbName, schema, table)
+		// Delete stale cache entry; if that fails, the next Get finds the
+		// same mismatch and tries again.
+		if err := vc.Delete(ctx, dbName, schema, table); err != nil {
+			slog.Warn("failed to delete stale inference cache entry", "table", schema+"."+table, "error", err)
+		}
 		return nil, nil
 	}
 
@@ -139,7 +162,7 @@ func (vc *ValkeyInferenceCache) Set(ctx context.Context, dbName, schema, table s
 		return fmt.Errorf("json marshal error: %w", err)
 	}
 
-	if err := vc.client.Set(ctx, key, data, ttl).Err(); err != nil {
+	if err := vc.store.Set(ctx, key, data, ttl); err != nil {
 		return fmt.Errorf("valkey set error: %w", err)
 	}
 
@@ -227,7 +250,10 @@ func ComputeTableMetadataHash(schema, table string, columns map[string]string) s
 
 // MemoryInferenceCache implements InferredMaskingCache using in-memory storage
 // For development/testing only - production should use ValkeyInferenceCache
+// It is safe for concurrent use: it is the default when Valkey is not
+// configured, and every client connection uses it at once.
 type MemoryInferenceCache struct {
+	mu      sync.RWMutex
 	entries map[string]*InferredTableMasking
 }
 
@@ -247,7 +273,9 @@ func (mc *MemoryInferenceCache) tableKey(dbName, schema, table string) string {
 
 func (mc *MemoryInferenceCache) Get(ctx context.Context, dbName, schema, table string, metadataHash string) (*InferredTableMasking, error) {
 	key := mc.tableKey(dbName, schema, table)
+	mc.mu.RLock()
 	cached, ok := mc.entries[key]
+	mc.mu.RUnlock()
 	if !ok {
 		return nil, nil
 	}
@@ -257,7 +285,12 @@ func (mc *MemoryInferenceCache) Get(ctx context.Context, dbName, schema, table s
 		slog.Info("inference cache invalidated due to schema change (memory cache)",
 			"table", schema+"."+table,
 		)
-		delete(mc.entries, key)
+		mc.mu.Lock()
+		// Only delete the entry we inspected; a concurrent Set may have replaced it.
+		if mc.entries[key] == cached {
+			delete(mc.entries, key)
+		}
+		mc.mu.Unlock()
 		return nil, nil
 	}
 
@@ -266,19 +299,27 @@ func (mc *MemoryInferenceCache) Get(ctx context.Context, dbName, schema, table s
 
 func (mc *MemoryInferenceCache) Set(ctx context.Context, dbName, schema, table string, metadataHash string, masking *InferredTableMasking, ttl time.Duration) error {
 	key := mc.tableKey(dbName, schema, table)
-	masking.MetadataHash = metadataHash
-	mc.entries[key] = masking
+	// Store a copy so the caller's value is not mutated or shared.
+	entry := *masking
+	entry.MetadataHash = metadataHash
+	mc.mu.Lock()
+	mc.entries[key] = &entry
+	mc.mu.Unlock()
 	return nil
 }
 
 func (mc *MemoryInferenceCache) Delete(ctx context.Context, dbName, schema, table string) error {
 	key := mc.tableKey(dbName, schema, table)
+	mc.mu.Lock()
 	delete(mc.entries, key)
+	mc.mu.Unlock()
 	return nil
 }
 
 func (mc *MemoryInferenceCache) FlushDatabase(ctx context.Context, dbName string) error {
 	prefix := dbName + ":"
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
 	for key := range mc.entries {
 		if strings.HasPrefix(key, prefix) {
 			delete(mc.entries, key)

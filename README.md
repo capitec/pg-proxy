@@ -40,7 +40,11 @@ This starts:
 - PostgreSQL "fast" node on port 5433 (primary database)
 - PostgreSQL "shunt" node on port 5434 (for rejected queries in shunt mode)
 - PostgreSQL "reporter" node on port 5435 (stores `query_issues` + `query_metrics`)
-- Valkey on port 6379 (query decision cache)
+- Valkey on port 6379 (query decision cache), password `VALKEY_PASSWORD`
+  (default `pgproxy-dev`; connect with `redis://:pgproxy-dev@localhost:6379`)
+
+All ports are bound to 127.0.0.1. The BDD tests use the same password, or
+`TEST_VALKEY_URL` when set.
 
 ### 2. Configure environment
 
@@ -50,6 +54,12 @@ Copy and edit the environment file:
 cp .env.example .env
 # Edit .env with your settings
 ```
+
+`.env` in the working directory is a development convenience. It is **not**
+loaded when `APP_ENV` or `ENVIRONMENT` is `production` (or `prod`); production
+configuration comes from the process environment. To load a file explicitly in
+any environment, set `PGPROXY_ENV_FILE=/path/to/file` (a missing file is then a
+startup error). Variables already in the environment always win over the file.
 
 Key configuration options:
 
@@ -64,10 +74,11 @@ Key configuration options:
 | `MASKING_CONFIG_PATH` | Path to masking config | `./masking_config.yaml` |
 | `ANALYSIS_ENABLED` | Enable AI query analysis | `false` |
 | `CONFIG_GENERATOR_MODE` | Run config generator instead of proxy | `false` |
+| `CONFIG_GENERATOR_ALLOW_SAMPLE_DATA` | Config generator sends one row of real data per table to the LLM (otherwise schema only) | `false` |
 | `OIDC_AUTH` | Enable JWT/OIDC authentication | `false` |
 | `OIDC_DISCOVERY_URL` | OIDC discovery endpoint URL | - |
 | `OIDC_ISSUER_OVERRIDE` | Override expected issuer claim (for EntraID) | - |
-| `OIDC_AUDIENCE` | Expected JWT audience (comma-separated) | - |
+| `OIDC_AUDIENCE` | Expected JWT audience (comma-separated). Required when `OIDC_AUTH=true` | - |
 | `OIDC_ALLOWED_ROLES` | Required roles (comma-separated, empty = no role check) | - |
 | `OIDC_CERT_PATH` | Custom CA certificate for OIDC provider | - |
 | `TLS_ENABLED` | Enable TLS for client connections | `false` |
@@ -79,6 +90,11 @@ Key configuration options:
 | `PG_AWS_REGION` | AWS region for RDS IAM tokens | - |
 | `VALKEY_IAM_AUTH` | Enable ElastiCache/Valkey IAM authentication | `false` |
 | `VALKEY_URL` | Valkey/Redis URL for query cache | - |
+| `VALKEY_KEY_PREFIX` | Prefix of every Valkey key. Changing it empties the cache once (see [Valkey cache](#valkey-cache)) | `pgproxy:<backend host>:<port>:` |
+| `VALKEY_HMAC_KEY` / `VALKEY_HMAC_KEY_FILE` | Key (at least 32 bytes) used to sign and verify every cached value | - (values trusted, startup warning) |
+| `VALKEY_HMAC_PREVIOUS_KEYS` / `VALKEY_HMAC_PREVIOUS_KEYS_FILE` | Keys from before an HMAC key rotation (comma separated, or one per line in the file; each at least 32 bytes, at most 8). Values signed with them are still accepted; new values are signed with `VALKEY_HMAC_KEY` only. Requires `VALKEY_HMAC_KEY` | - |
+| `VALKEY_MAX_VALUE_BYTES` | Largest Valkey value read; larger values are a cache miss | `67108864` (64 MiB) |
+| `REDSHIFT_SSLMODE` | sslmode for Redshift IAM connections: `require`, `verify-ca` or `verify-full` | `verify-full` |
 | `METADATA_CACHE_TTL` | TTL for schema metadata cache | `1h` |
 | `PORTKEY_BASE_URL` | Portkey LLM gateway URL | - |
 | `PORTKEY_API_KEY` | Portkey API key | - |
@@ -91,6 +107,77 @@ Key configuration options:
 | `STORE_RAW_QUERY` | Store raw SQL text in the reporter (default: fingerprint only) | `false` |
 | `VALKEY_TLS_SKIP_VERIFY` | Disable Valkey TLS certificate verification (dev only) | `false` |
 | `OIDC_ALLOWED_DATABASES` | Comma-separated list of databases JWT users may access (empty = allow all — not recommended) | - |
+| `OIDC_CLIENT_ID` | This proxy's OIDC client ID. Client roles are read from `resource_access[OIDC_CLIENT_ID].roles`; a token's `azp`, when present, must match. When unset, client roles are read under the first `OIDC_AUDIENCE` and `azp` is not checked | first `OIDC_AUDIENCE` |
+| `OIDC_ALLOW_HTTP_DISCOVERY` | Accept an `http://` discovery URL (development only) | `false` |
+| `ALLOW_JWT_WITHOUT_TLS` | Accept a JWT over a client connection that is not TLS (only when TLS is terminated in front of the proxy) | `false` |
+| `OIDC_ROLE_CLAIM` | Token claim that selects a per-user Postgres role (string or array). Empty = all JWT users share the service role | - |
+| `OIDC_ROLE_MAP` | Optional `claimvalue=pgrole,...` mapping; unmapped values are used as the role name | - |
+| `OIDC_ALLOWED_PG_ROLES` | Roles the proxy may `SET ROLE` to. Required with `OIDC_ROLE_CLAIM` | - |
+| `MAX_SESSION_LIFETIME` | Close a JWT session after this long (e.g. `8h`), or at token expiry if sooner. `0` = at token expiry | `0` |
+| `MASKING_UNSAFE_MODE` | `allow`: forward a query masking cannot prove safe and log `masking_unverified`. `refuse`: reject it | `allow` |
+| `ANALYSIS_FAILURE_MODE` | `open`: allow a query when LLM analysis fails or times out. `closed`: refuse it | `open` |
+| `ANALYSIS_CLIENT_PRIVILEGES` | Limit the analysis tools (catalog lookups and EXPLAIN, run as the service account) to the tables and columns the client's own role may `SELECT` (PostgreSQL and Redshift). Applies in password mode and to JWT users mapped to roles. A cached verdict's text is shown only to the role it was analysed for | `true` |
+| `LLM_SEND_RAW_QUERY` | Send query text to the LLM verbatim. Otherwise the LLM gets the query with literals replaced by `$n`, and EXPLAIN output and catalog details with literals redacted | `false` |
+| `PORTKEY_ALLOW_HTTP` | Accept a plain `http://` `PORTKEY_BASE_URL` (development only: the API key and every prompt cross it) | `false` |
+| `REPORTER_RETENTION_DAYS` | Delete reporter rows (`query_issues`, `query_metrics`) older than this many days, checked hourly. `0` keeps everything | `0` |
+| `ALLOW_INSECURE_BACKEND_PASSWORD` | Send the backend or shunt service-account password in cleartext over a connection without TLS | `false` |
+| `BACKEND_DIAL_TIMEOUT` | TCP connect timeout to the backend or shunt node | `10s` |
+| `BACKEND_STARTUP_TIMEOUT` | Limit on the whole backend startup (TLS, authentication, up to ReadyForQuery) | `30s` |
+| `PROXY_PROTOCOL_TRUSTED_CIDRS` | Load balancers (comma-separated CIDRs or IPs) whose PROXY protocol v1/v2 header gives the real client address. They must send it; nobody else's is read. Needed behind an AWS NLB with `target_type=ip` | - |
+| `METADATA_MAX_DATABASES` | Most databases whose metadata (each with a small pool) is kept; least recently used is evicted | `1000` |
+
+### Valkey cache
+
+Query approvals, agent and Redshift metadata, masking metadata and masking
+inferences are cached in Valkey when `VALKEY_URL` is set. A Valkey problem never
+becomes a client error: when Valkey is unreachable, or a value is missing,
+too large or fails verification, the proxy uses its in-memory caches or loads
+the data live.
+
+- **Namespace.** Every key starts with `VALKEY_KEY_PREFIX`. By default it is
+  `pgproxy:` followed by the backend host and port from `PG_BACKEND_URL`
+  (for example `pgproxy:db.prod.internal:5432:`), so environments that share a
+  cluster and have databases with the same name never share entries.
+  **Changing the prefix empties the cache once**: entries under the old prefix
+  are no longer read and expire with their TTLs. Upgrading from a release that
+  used the fixed prefix `pgproxy:` has the same one-time effect.
+- **Integrity.** With `VALKEY_HMAC_KEY` (or `VALKEY_HMAC_KEY_FILE`), every value
+  is written with an HMAC-SHA256 tag over its key and contents and verified on
+  read. An unsigned, tampered or moved value is a cache miss, logged at Warn at
+  most once a minute. Without a key the proxy logs a startup warning that cache
+  contents are trusted. Adding or removing the key empties the cache once.
+  Proxies that share a prefix must share the key.
+- **Key rotation.** `VALKEY_HMAC_PREVIOUS_KEYS` (or
+  `VALKEY_HMAC_PREVIOUS_KEYS_FILE`) lists keys that are still accepted on read
+  but never used to sign. Values are always written with `VALKEY_HMAC_KEY`, and
+  a value signed with a key in neither setting is a cache miss. To change the
+  key without emptying the cache, on every proxy that shares the prefix:
+  1. Add the new key to `VALKEY_HMAC_PREVIOUS_KEYS` (the old key stays current).
+  2. Make the new key `VALKEY_HMAC_KEY` and move the old one to
+     `VALKEY_HMAC_PREVIOUS_KEYS`.
+  3. After at least the longest cache TTL, remove the old key.
+
+  Finishing each step everywhere before the next means every proxy accepts
+  what every other one writes during a rolling deploy. Skipping step 1 is
+  safe too; proxies not yet updated just miss on new values until they are.
+  Startup fails if a previous key is shorter than 32 bytes, empty, duplicated,
+  equal to the current key, more than 8 are given, or no current key is set.
+- **Size.** Values larger than `VALKEY_MAX_VALUE_BYTES` (default 64 MiB) are a
+  cache miss and are never transferred in full.
+
+### Container image
+
+The `Dockerfile` builds a distroless image (`gcr.io/distroless/cc-debian12`)
+from base images pinned by digest. It has no shell, package manager or curl.
+
+- The binary is `/app/pgproxy`, owned by root and read-only; the proxy runs as
+  uid/gid 1001 with `/app` as working directory and `HOME`, so relative paths
+  such as `masking_config.yaml` and mounted `~/.aws` files still resolve there.
+- `/app` is not writable. `CONFIG_GENERATOR_MODE` writes `MASKING_CONFIG_PATH`,
+  so point it at a mounted writable path when generating in a container.
+- `pgproxy healthcheck` exits 0 when `GET /ready` on `HEALTH_CHECK_ADDR`
+  succeeds. The image's `HEALTHCHECK` and docker-compose use it; Kubernetes
+  probes can keep calling `/health` and `/ready` over HTTP.
 
 ### 3. Build and run
 
@@ -201,7 +288,7 @@ PGPASSWORD="eyJhbGciOiJSUzI1NiIs..." psql -h localhost -p 5432 -U anyuser -d any
 psql "postgres://anyuser:eyJhbGciOiJSUzI1NiIs...@localhost:5432/anydb"
 ```
 
-**Important**: The username and database in the client connection are **ignored** when JWT auth is enabled. The proxy replaces them with the service account credentials from `PG_BACKEND_URL` (e.g., `postgres://pgproxy_service:secret@backend:5433/production`). The actual user identity comes from the JWT token's `email` or `upn` claim.
+**Important**: The username and database in the client connection are **ignored** when JWT auth is enabled. The proxy replaces them with the service account credentials from `PG_BACKEND_URL` (e.g., `postgres://pgproxy_service:secret@backend:5433/production`). The actual user identity comes from the JWT token's verified `email`, then `upn`, `preferred_username` and `sub`. A token with none of these is refused.
 
 ### Audit Trail (application_name)
 
@@ -228,6 +315,38 @@ WHERE application_name LIKE 'jwt:%';
 ```
 
 This works with both PostgreSQL and Redshift backends, enabling DBAs to see which JWT user is executing each query in real-time.
+
+### Security Rules in JWT Mode
+
+- **TLS is required.** The token is a bearer credential, so the proxy refuses a JWT login on a connection that is not TLS, before asking for the token. `OIDC_AUTH=true` needs `TLS_ENABLED=true`, or `ALLOW_JWT_WITHOUT_TLS=true` when TLS is terminated in front of the proxy (a warning is logged at startup).
+- **Tokens:** a `typ` claim, when present, must be `Bearer`. When `OIDC_CLIENT_ID` is set, an `azp` claim must equal it. Roles come from `realm_access.roles`, the top-level `roles` claim (EntraID app roles, issued only for the token's audience) and `resource_access[OIDC_CLIENT_ID].roles` (the first `OIDC_AUDIENCE` when `OIDC_CLIENT_ID` is unset); other clients' `resource_access` roles are ignored. The discovery URL must be `https` (`OIDC_ALLOW_HTTP_DISCOVERY=true` for development), and IdP redirects may not change host or drop to `http`.
+- **Session lifetime:** a session is closed with `FATAL 57P01` when its token's `exp` passes, or after `MAX_SESSION_LIFETIME` if that is sooner.
+- **Audit identity:** clients may not change `application_name` (`SET`, `RESET`, `set_config`). With masking on, they may not change `search_path` either, and a `search_path` startup parameter is dropped: masking resolves unqualified table names against the default path. `DO` blocks are refused because their bodies cannot be checked.
+- **Shared service role (default):** every JWT user runs as the `PG_BACKEND_URL` role, so queries that read `pg_stat_activity`, `pg_stat_statements`, `pg_stat_get_activity()` or `pg_stat_get_backend_*()`, or call `pg_terminate_backend`, `pg_cancel_backend` or `pg_signal_backend`, are refused. These rules are lifted when per-user roles are configured.
+- **FunctionCall** protocol messages are refused in JWT mode and whenever masking is on, because they skip analysis and masking.
+
+### Per-User Roles (opt-in)
+
+With `OIDC_ROLE_CLAIM` set, each session runs as a Postgres role chosen from the token:
+
+```bash
+OIDC_ROLE_CLAIM=groups                       # claim holding a string or an array of strings
+OIDC_ROLE_MAP=analysts=pg_analyst,ops=pg_ops # optional; unmapped values are used as role names
+OIDC_ALLOWED_PG_ROLES=pg_analyst,pg_ops      # required allowlist
+```
+
+The first claim value that maps to an allowed role is used. If none does, the login is refused. After logging in to the backend, and before the client gets its first `ReadyForQuery`, the proxy runs `SET ROLE "<role>"`. In shunt mode it does the same on the shunt connection. Clients may then not run `SET ROLE`, `RESET ROLE`, `SET SESSION AUTHORIZATION`, `set_config('role', ...)` or `DISCARD ALL`.
+
+Grants: the service role in `PG_BACKEND_URL`, and the `SHUNT_NODE_URL` role in shunt mode, must be a member of every mapped role. `NOINHERIT` is recommended, so the service role has no privileges of its own beyond what each session's `SET ROLE` grants:
+
+```sql
+CREATE ROLE pgproxy_service LOGIN NOINHERIT PASSWORD '...';
+CREATE ROLE pg_analyst NOLOGIN;
+GRANT pg_analyst TO pgproxy_service;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO pg_analyst;
+```
+
+On a read replica, run these on the primary.
 
 ### Supported Authentication Methods
 
@@ -292,9 +411,16 @@ export MASKING_CONFIG_PATH=./masking_config.yaml
 
 The generator:
 1. Scans all tables in specified schemas
-2. Queries a sample row from each table
+2. Reads their schema: column names, data types, nullability and key constraints
 3. Uses AI to identify sensitive columns
 4. Outputs YAML config with confidence comments for review
+
+By default no row data is read or sent to the LLM: the analysis uses the
+schema only, and each table in the output carries a `REVIEW` comment saying so.
+`CONFIG_GENERATOR_ALLOW_SAMPLE_DATA=true` additionally reads one row from every
+table and includes its values in the prompt, which can improve the
+classification but sends customer data (usually PII) to the LLM provider. Use
+it only where that is acceptable; the generator logs a warning when it is on.
 
 ## Load Testing
 

@@ -4,7 +4,8 @@ package proxy
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/md5"
+	"crypto/md5" //nolint:gosec // G501: MD5 password auth is a Postgres protocol requirement, gated by ALLOW_MD5_AUTH
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
@@ -15,14 +16,18 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pgproxy/internal/agent"
 	"pgproxy/internal/cache"
 	"pgproxy/internal/config"
+	"pgproxy/internal/masking"
 	"pgproxy/internal/reporter"
 
 	"golang.org/x/time/rate"
@@ -51,6 +56,11 @@ const approvalCacheTTL = 24 * time.Hour
 // but a 4 MiB default matches typical OLTP workloads and limits DoS amplification (IPT-013).
 const defaultMaxMessageSize = 4 * 1024 * 1024 // 4MB
 
+// minStartupMessageLen is the smallest valid startup message: a 4-byte length
+// followed by a 4-byte protocol version. Anything shorter would make the
+// protocol-version read index past the end of the body and panic.
+const minStartupMessageLen = 8
+
 // Connection limit constants to prevent DoS attacks
 const (
 	// maxConcurrentConnections limits the total number of concurrent connections
@@ -58,6 +68,13 @@ const (
 
 	// authTimeout is the maximum time allowed for the authentication phase
 	authTimeout = 30 * time.Second
+
+	// defaultBackendDialTimeout bounds the TCP connect to a backend.
+	defaultBackendDialTimeout = 10 * time.Second
+
+	// defaultBackendStartupTimeout bounds a backend's TLS handshake, startup
+	// and authentication, up to its first ReadyForQuery.
+	defaultBackendStartupTimeout = 30 * time.Second
 )
 
 // Pre-compiled regexes for query fingerprinting
@@ -92,6 +109,12 @@ type connContext struct {
 	database string
 	username string
 	clientIP string
+	pgRole   string // per-user Postgres role (JWT mode with OIDC_ROLE_CLAIM)
+	// analysisRole is the database role the client's queries run as when it
+	// is not the service account: the client's own user in password mode, or
+	// pgRole in JWT mode. Analysis tools only describe what it may read.
+	analysisRole string
+	expiresAt    time.Time // when a JWT session must close (zero: never)
 }
 
 // extractIPFromAddr extracts the IP address from a net.Addr string (removes port)
@@ -161,7 +184,14 @@ type Proxy struct {
 	storeRawQuery bool
 
 	// Whether to allow MD5 password auth from clients (deprecated, IPT-018)
-	allowMD5Auth bool
+	allowMD5Auth                 bool
+	allowInsecureBackendPassword bool
+
+	// Backend connect and startup bounds (0 = default)
+	backendDialTimeout    time.Duration
+	backendStartupTimeout time.Duration
+	session               SessionPolicy // JWT session settings
+	analysisFailClosed    bool          // refuse queries when LLM analysis fails
 
 	// Connection limiting
 	connMu      sync.Mutex
@@ -172,6 +202,9 @@ type Proxy struct {
 	ipLimiterMu     sync.Mutex
 	ipLimiters      map[string]*ipLimiterEntry
 	maxConnsPerIPpm int // max new connections per IP per minute (0 = disabled)
+
+	// Peers whose PROXY protocol header is read (empty = PROXY protocol off)
+	proxyProtoCIDRs []netip.Prefix
 
 	// Connection contexts for audit trail
 	connContexts sync.Map // map[net.Conn]*connContext
@@ -184,70 +217,97 @@ type ipLimiterEntry struct {
 
 // Config holds the configuration for creating a new Proxy.
 type Config struct {
-	ListenAddr       string
-	BackendAddr      string
-	BackendSSLMode   string // SSL mode for backend connections
-	BackendUser      string // Username for backend authentication (used with JWT auth)
-	BackendPassword  string // Password for backend authentication (used with JWT auth)
-	BackendDatabase  string // Database for proxy's metadata connection (NOT enforced on JWT clients)
-	ShuntAddr        string // Address of shunt node for rejected queries (shunt mode only)
-	ShuntSSLMode     string // SSL mode for shunt node connections
-	ShuntUser        string // Username for shunt node authentication
-	ShuntPassword    string // Password for shunt node authentication
-	ShuntDatabase    string // Database name for shunt node
-	Mode             config.ProxyMode
-	Analyzer         agent.Agent
-	Cache            cache.ApprovalCache
-	Reporter         reporter.Reporter
-	MetricsReporter  reporter.MetricsReporter // Optional metrics reporter for performance tracking
-	Masker           QueryMasker
-	Authenticator    Authenticator // Optional JWT authenticator for client connections
-	AllowedDatabases []string      // Optional list of databases JWT users can access (empty = allow all)
-	QueryFilter      *QueryFilter  // Optional filter to bypass analysis for certain patterns
-	TLSConfig           *tls.Config // TLS configuration for client connections (optional)
-	RequireClientTLS    bool        // Require all clients to use TLS
-	BackendTLSConfig    *tls.Config // TLS configuration for backend connections (optional)
-	ShuntTLSConfig      *tls.Config // TLS configuration for shunt connections (optional)
-	MaxConnsPerIPPerMin int         // Max new connections per source IP per minute (0 = disabled)
-	MaxMessageSize      uint32      // Max PostgreSQL message size in bytes (0 = use defaultMaxMessageSize)
-	StoreRawQuery       bool        // Store raw SQL in reporter/cache (default: fingerprint only)
-	AllowMD5Auth        bool        // Allow MD5 password authentication (deprecated, default: false)
+	ListenAddr                   string
+	BackendAddr                  string
+	BackendSSLMode               string // SSL mode for backend connections
+	BackendUser                  string // Username for backend authentication (used with JWT auth)
+	BackendPassword              string // Password for backend authentication (used with JWT auth)
+	BackendDatabase              string // Database for proxy's metadata connection (NOT enforced on JWT clients)
+	ShuntAddr                    string // Address of shunt node for rejected queries (shunt mode only)
+	ShuntSSLMode                 string // SSL mode for shunt node connections
+	ShuntUser                    string // Username for shunt node authentication
+	ShuntPassword                string // Password for shunt node authentication
+	ShuntDatabase                string // Database name for shunt node
+	Mode                         config.ProxyMode
+	Analyzer                     agent.Agent
+	Cache                        cache.ApprovalCache
+	Reporter                     reporter.Reporter
+	MetricsReporter              reporter.MetricsReporter // Optional metrics reporter for performance tracking
+	Masker                       QueryMasker
+	Authenticator                Authenticator // Optional JWT authenticator for client connections
+	AllowedDatabases             []string      // Optional list of databases JWT users can access (empty = allow all)
+	QueryFilter                  *QueryFilter  // Optional filter to bypass analysis for certain patterns
+	TLSConfig                    *tls.Config   // TLS configuration for client connections (optional)
+	RequireClientTLS             bool          // Require all clients to use TLS
+	BackendTLSConfig             *tls.Config   // TLS configuration for backend connections (optional)
+	ShuntTLSConfig               *tls.Config   // TLS configuration for shunt connections (optional)
+	MaxConnsPerIPPerMin          int           // Max new connections per source IP per minute (0 = disabled)
+	MaxMessageSize               uint32        // Max PostgreSQL message size in bytes (0 = use defaultMaxMessageSize)
+	StoreRawQuery                bool          // Store raw SQL in reporter/cache (default: fingerprint only)
+	AllowMD5Auth                 bool          // Allow MD5 password authentication (deprecated, default: false)
+	AllowInsecureBackendPassword bool          // Allow sending the backend/shunt password in cleartext without TLS
+	BackendDialTimeout           time.Duration // TCP connect timeout for backend/shunt (0 = 10s)
+	BackendStartupTimeout        time.Duration // Deadline for backend TLS, startup and auth (0 = 30s)
+	// Peers that must send a PROXY protocol header (empty = PROXY protocol off)
+	ProxyProtocolTrustedCIDRs []netip.Prefix
+	Session                   SessionPolicy // JWT session settings (TLS, lifetime, per-user roles)
+	AnalysisFailClosed        bool          // Refuse a query when LLM analysis fails (ANALYSIS_FAILURE_MODE=closed)
 }
 
 // New creates a new Proxy with the given configuration.
 func New(cfg Config) *Proxy {
 	return &Proxy{
-		listenAddr:       cfg.ListenAddr,
-		backendAddr:      cfg.BackendAddr,
-		backendSSLMode:   cfg.BackendSSLMode,
-		backendUser:      cfg.BackendUser,
-		backendPassword:  cfg.BackendPassword,
-		backendDatabase:  cfg.BackendDatabase,
-		shuntAddr:        cfg.ShuntAddr,
-		shuntSSLMode:     cfg.ShuntSSLMode,
-		shuntUser:        cfg.ShuntUser,
-		shuntPassword:    cfg.ShuntPassword,
-		shuntDatabase:    cfg.ShuntDatabase,
-		mode:             cfg.Mode,
-		analyzer:         cfg.Analyzer,
-		cache:            cfg.Cache,
-		reporter:         cfg.Reporter,
-		metricsReporter:  cfg.MetricsReporter,
-		masker:           cfg.Masker,
-		authenticator:    cfg.Authenticator,
-		allowedDatabases: cfg.AllowedDatabases,
-		queryFilter:      cfg.QueryFilter,
-		tlsConfig:           cfg.TLSConfig,
-		requireClientTLS:    cfg.RequireClientTLS,
-		backendTLSConfig:    cfg.BackendTLSConfig,
-		shuntTLSConfig:      cfg.ShuntTLSConfig,
-		maxConns:            maxConcurrentConnections,
-		ipLimiters:          make(map[string]*ipLimiterEntry),
-		maxConnsPerIPpm:     cfg.MaxConnsPerIPPerMin,
-		maxMessageSize:      cfg.MaxMessageSize,
-		storeRawQuery:       cfg.StoreRawQuery,
-		allowMD5Auth:        cfg.AllowMD5Auth,
+		listenAddr:                   cfg.ListenAddr,
+		backendAddr:                  cfg.BackendAddr,
+		backendSSLMode:               cfg.BackendSSLMode,
+		backendUser:                  cfg.BackendUser,
+		backendPassword:              cfg.BackendPassword,
+		backendDatabase:              cfg.BackendDatabase,
+		shuntAddr:                    cfg.ShuntAddr,
+		shuntSSLMode:                 cfg.ShuntSSLMode,
+		shuntUser:                    cfg.ShuntUser,
+		shuntPassword:                cfg.ShuntPassword,
+		shuntDatabase:                cfg.ShuntDatabase,
+		mode:                         cfg.Mode,
+		analyzer:                     cfg.Analyzer,
+		cache:                        cfg.Cache,
+		reporter:                     cfg.Reporter,
+		metricsReporter:              cfg.MetricsReporter,
+		masker:                       cfg.Masker,
+		authenticator:                cfg.Authenticator,
+		allowedDatabases:             cfg.AllowedDatabases,
+		queryFilter:                  cfg.QueryFilter,
+		tlsConfig:                    cfg.TLSConfig,
+		requireClientTLS:             cfg.RequireClientTLS,
+		backendTLSConfig:             cfg.BackendTLSConfig,
+		shuntTLSConfig:               cfg.ShuntTLSConfig,
+		maxConns:                     maxConcurrentConnections,
+		ipLimiters:                   make(map[string]*ipLimiterEntry),
+		maxConnsPerIPpm:              cfg.MaxConnsPerIPPerMin,
+		maxMessageSize:               cfg.MaxMessageSize,
+		storeRawQuery:                cfg.StoreRawQuery,
+		allowMD5Auth:                 cfg.AllowMD5Auth,
+		allowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
+		backendDialTimeout:           cfg.BackendDialTimeout,
+		backendStartupTimeout:        cfg.BackendStartupTimeout,
+		proxyProtoCIDRs:              cfg.ProxyProtocolTrustedCIDRs,
+		session:                      cfg.Session,
+		analysisFailClosed:           cfg.AnalysisFailClosed,
 	}
+}
+
+func (p *Proxy) dialTimeout() time.Duration {
+	if p.backendDialTimeout <= 0 {
+		return defaultBackendDialTimeout
+	}
+	return p.backendDialTimeout
+}
+
+func (p *Proxy) startupTimeout() time.Duration {
+	if p.backendStartupTimeout <= 0 {
+		return defaultBackendStartupTimeout
+	}
+	return p.backendStartupTimeout
 }
 
 // ListenAndServe starts the proxy server and blocks until it's stopped.
@@ -269,14 +329,34 @@ func (p *Proxy) ListenAndServe() error {
 		}()
 	}
 
+	var backoff time.Duration
 	for {
 		clientConn, err := listener.Accept()
 		if err != nil {
-			slog.Error("failed to accept connection", "error", err)
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			// Without a pause, errors such as EMFILE (out of file descriptors)
+			// made this loop spin at 100% CPU and flood the log.
+			backoff = nextAcceptBackoff(backoff)
+			slog.Error("failed to accept connection", "error", err, "retry_in", backoff)
+			time.Sleep(backoff)
 			continue
 		}
+		backoff = 0
 		go p.handleConnection(clientConn)
 	}
+}
+
+// nextAcceptBackoff doubles the accept-retry delay from 5ms up to 1s.
+func nextAcceptBackoff(d time.Duration) time.Duration {
+	if d == 0 {
+		return 5 * time.Millisecond
+	}
+	if d *= 2; d > time.Second {
+		return time.Second
+	}
+	return d
 }
 
 // Close stops the proxy server.
@@ -295,6 +375,11 @@ func (p *Proxy) msgSizeLimit() uint32 {
 	return p.maxMessageSize
 }
 
+// maxIPLimiters bounds the per-IP limiter map. Stale entries are otherwise
+// only evicted every 5 minutes, so a client cycling through source
+// addresses could grow it without limit in between.
+const maxIPLimiters = 100_000
+
 // getIPLimiter returns the rate.Limiter for the given IP, creating one if needed.
 // Limiters allow maxConnsPerIPpm new connections per minute with a burst of 5.
 func (p *Proxy) getIPLimiter(ip string) *rate.Limiter {
@@ -303,12 +388,33 @@ func (p *Proxy) getIPLimiter(ip string) *rate.Limiter {
 
 	entry, ok := p.ipLimiters[ip]
 	if !ok {
+		if len(p.ipLimiters) >= maxIPLimiters {
+			p.shrinkIPLimitersLocked()
+		}
 		r := rate.Limit(float64(p.maxConnsPerIPpm) / 60.0)
 		entry = &ipLimiterEntry{limiter: rate.NewLimiter(r, 5)}
 		p.ipLimiters[ip] = entry
 	}
 	entry.lastSeen = time.Now()
 	return entry.limiter
+}
+
+// shrinkIPLimitersLocked makes room in a full limiter map: entries idle for a
+// minute go first, then arbitrary ones down to three quarters of the cap, so
+// the cost is amortised over many inserts. Called with ipLimiterMu held.
+func (p *Proxy) shrinkIPLimitersLocked() {
+	cutoff := time.Now().Add(-time.Minute)
+	for ip, entry := range p.ipLimiters {
+		if entry.lastSeen.Before(cutoff) {
+			delete(p.ipLimiters, ip)
+		}
+	}
+	for ip := range p.ipLimiters {
+		if len(p.ipLimiters) <= maxIPLimiters*3/4 {
+			break
+		}
+		delete(p.ipLimiters, ip)
+	}
 }
 
 // evictStaleLimiters removes IP limiter entries that have been idle for >5 minutes.
@@ -334,6 +440,13 @@ func (p *Proxy) acquireConnection() bool {
 	}
 	p.activeConns++
 	return true
+}
+
+// activeConnCount returns the current number of active connections.
+func (p *Proxy) activeConnCount() int {
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	return p.activeConns
 }
 
 // releaseConnection releases a connection slot.
@@ -415,8 +528,10 @@ func (p *Proxy) handleSSLNegotiation(clientConn net.Conn) (net.Conn, error) {
 		}
 
 		// Upgrade the connection to TLS
+		// No request context exists yet: the handshake is bounded by the
+		// authentication deadline handleConnection set on clientConn.
 		tlsConn := tls.Server(clientConn, p.tlsConfig)
-		if err := tlsConn.Handshake(); err != nil {
+		if err := tlsConn.HandshakeContext(context.Background()); err != nil {
 			return nil, fmt.Errorf("TLS handshake failed: %w", err)
 		}
 
@@ -455,13 +570,19 @@ func (c *prefixedConn) Read(b []byte) (int, error) {
 }
 
 // connectBackend establishes a connection to a backend PostgreSQL server with optional SSL/TLS.
+// The returned connection carries a deadline covering the TLS handshake and the
+// startup/authentication exchange that follows; the caller clears it once the
+// backend has sent ReadyForQuery.
 func (p *Proxy) connectBackend(addr, sslMode string, tlsConfig *tls.Config) (net.Conn, error) {
-	// Establish TCP connection with keepalives enabled
-	d := &net.Dialer{KeepAliveConfig: tcpKeepaliveCfg}
+	// Establish TCP connection with keepalives enabled. Without a timeout a
+	// blackholed backend pinned the client's slot for the OS connect timeout.
+	d := &net.Dialer{KeepAliveConfig: tcpKeepaliveCfg, Timeout: p.dialTimeout()}
+	deadline := time.Now().Add(p.startupTimeout())
 	conn, err := d.Dial("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to %s: %w", addr, err)
 	}
+	noteDeadlineErr(conn.SetDeadline(deadline))
 
 	// If SSL is disabled, return plain connection
 	if sslMode == "disable" || sslMode == "" {
@@ -495,7 +616,12 @@ func (p *Proxy) connectBackend(addr, sslMode string, tlsConfig *tls.Config) (net
 		}
 		// For other modes, fall back to non-SSL
 		slog.Warn("backend does not support SSL, using plain connection", "addr", addr)
-		return d.Dial("tcp", addr)
+		plain, err := d.Dial("tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		noteDeadlineErr(plain.SetDeadline(deadline))
+		return plain, nil
 	}
 
 	// Backend accepts SSL, upgrade connection
@@ -509,8 +635,10 @@ func (p *Proxy) connectBackend(addr, sslMode string, tlsConfig *tls.Config) (net
 		}
 	}
 
+	// Bounded by the startup deadline set on conn above; there is no
+	// request context to thread here.
 	tlsConn := tls.Client(conn, tlsConfig)
-	if err := tlsConn.Handshake(); err != nil {
+	if err := tlsConn.HandshakeContext(context.Background()); err != nil {
 		_ = conn.Close() // Best effort close in error path
 		return nil, fmt.Errorf("TLS handshake with backend failed: %w", err)
 	}
@@ -519,7 +647,18 @@ func (p *Proxy) connectBackend(addr, sslMode string, tlsConfig *tls.Config) (net
 	return tlsConn, nil
 }
 
-func (p *Proxy) handleConnection(clientConn net.Conn) {
+func (p *Proxy) handleConnection(rawConn net.Conn) {
+	clientAddr := rawConn.RemoteAddr().String()
+
+	// A panic in one connection must never take down the whole proxy. This defer
+	// is registered first so it runs last, after the cleanup defers below.
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("panic in connection handler", "client", clientAddr, "panic", r, "stack", string(debug.Stack()))
+		}
+	}()
+
+	clientConn := rawConn
 	defer func() {
 		if clientConn != nil {
 			// Clean up connection context to prevent memory leaks
@@ -529,19 +668,35 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 				slog.Debug("failed to close client connection", "error", err)
 			}
 		}
+		// handleSSLNegotiation returns a nil or wrapping conn; always close the
+		// original socket too, or it leaks until the garbage collector finds it.
+		if clientConn != rawConn {
+			_ = rawConn.Close()
+		}
 	}()
-	clientAddr := clientConn.RemoteAddr().String()
+
+	// Behind a trusted load balancer the client address comes from its PROXY
+	// header; clientConn then reports it, for rate limiting and the audit trail.
+	if p.proxyProtoTrusted(rawConn.RemoteAddr()) {
+		conn, err := acceptProxyHeader(rawConn)
+		if err != nil {
+			slog.Warn("rejecting connection from trusted proxy peer", "peer", clientAddr, "error", err)
+			return
+		}
+		clientConn = conn
+		clientAddr = conn.RemoteAddr().String()
+	}
 
 	// Per-IP rate limit — checked before TLS handshake or backend dial (IPT-012).
 	if p.maxConnsPerIPpm > 0 {
-		ip, _, _ := net.SplitHostPort(clientAddr)
-		if ip == "" {
+		ip, _, err := net.SplitHostPort(clientAddr)
+		if err != nil || ip == "" {
 			ip = clientAddr
 		}
-		if !p.getIPLimiter(ip).Allow() {
+		if !p.getIPLimiter(rateLimitKey(ip)).Allow() {
 			slog.Warn("connection rejected: per-IP rate limit exceeded", "client", clientAddr)
 			errMsg := createAuthErrorResponse("rate limit exceeded", "Too many connection attempts from your IP, please slow down")
-			_, _ = clientConn.Write(errMsg)
+			writeBestEffort(clientConn, errMsg)
 			return
 		}
 	}
@@ -550,20 +705,20 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 	if !p.acquireConnection() {
 		slog.Warn("connection rejected: max connections reached",
 			"client", clientAddr,
-			"active", p.activeConns,
+			"active", p.activeConnCount(),
 			"max", p.maxConns,
 		)
 		// Send error to client before closing
 		errMsg := createAuthErrorResponse("connection limit exceeded", "Too many active connections, please try again later")
-		_, _ = clientConn.Write(errMsg) // Best effort write in error path
+		writeBestEffort(clientConn, errMsg) // Best effort write in error path
 		return
 	}
 	defer p.releaseConnection()
 
-	slog.Debug("new connection", "client", clientAddr, "mode", p.mode, "active_conns", p.activeConns)
+	slog.Debug("new connection", "client", clientAddr, "mode", p.mode, "active_conns", p.activeConnCount())
 
 	// Set authentication timeout to prevent slowloris attacks
-	_ = clientConn.SetDeadline(time.Now().Add(authTimeout))
+	noteDeadlineErr(clientConn.SetDeadline(time.Now().Add(authTimeout)))
 
 	// Handle SSL negotiation
 	var err error
@@ -584,7 +739,6 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 	var startupBody []byte
 	var lenBuf []byte
 	if p.authenticator != nil {
-		var err error
 		authSession, startupBody, lenBuf, err = p.authenticateClient(clientConn)
 		if err != nil {
 			slog.Warn("client authentication failed", "client", clientAddr, "error", err)
@@ -596,11 +750,22 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 			"roles", authSession.GetRoles(),
 		)
 	}
+	if p.authenticator == nil {
+		// Read the startup before dialling: a client that connects and stays
+		// silent must not hold a backend connection for the auth timeout.
+		lenBuf, startupBody, err = readClientStartup(clientConn)
+		if err != nil {
+			slog.Warn("reading client startup failed", "client", clientAddr, "error", err)
+			return
+		}
+	}
 
 	// Connect to primary (fast) backend with SSL support
 	serverConn, err := p.connectBackend(p.backendAddr, p.backendSSLMode, p.backendTLSConfig)
 	if err != nil {
-		slog.Error("failed to connect to backend", "backend", p.backendAddr, "error", err)
+		errID := newErrorID()
+		slog.Error("failed to connect to backend", "backend", p.backendAddr, "error", err, "error_id", errID)
+		writeBestEffort(clientConn, createStartupFailedResponse(errID))
 		return
 	}
 	// closeReason and clientDatabase are declared here so the defer below captures
@@ -623,14 +788,14 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 	if p.authenticator != nil {
 		// Use pre-parsed startup data for authenticated connections
 		// Inject JWT user email into application_name for audit visibility
-		db, err := p.proxyStartupPhaseWithAuth(clientConn, serverConn, startupBody, lenBuf, authSession)
+		db, err := p.proxyStartupPhaseWithAuth(clientConn, serverConn, startupBody, authSession)
 		if err != nil {
 			slog.Error("startup phase failed", "client", clientAddr, "error", err)
 			return
 		}
 		clientDatabase = db
 	} else {
-		db, err := p.proxyStartupPhase(clientConn, serverConn)
+		db, err := p.forwardStartupPhase(clientConn, serverConn, lenBuf, startupBody)
 		if err != nil {
 			slog.Error("startup phase failed", "client", clientAddr, "error", err)
 			return
@@ -641,8 +806,8 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 	slog.Debug("authentication complete", "client", clientAddr, "database", clientDatabase)
 
 	// Clear the authentication timeout - connection is now authenticated
-	_ = clientConn.SetDeadline(time.Time{})
-	_ = serverConn.SetDeadline(time.Time{})
+	noteDeadlineErr(clientConn.SetDeadline(time.Time{}))
+	noteDeadlineErr(serverConn.SetDeadline(time.Time{}))
 
 	// Eagerly load and cache metadata for this database in the background
 	// This ensures metadata is saved to Valkey soon after connection,
@@ -672,23 +837,34 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 // Returns the client's requested database and any error.
 // TODO: Return username as well for better audit trail
 func (p *Proxy) proxyStartupPhase(clientConn, serverConn net.Conn) (string, error) {
+	lenBuf, startupBody, err := readClientStartup(clientConn)
+	if err != nil {
+		return "", err
+	}
+	return p.forwardStartupPhase(clientConn, serverConn, lenBuf, startupBody)
+}
+
+// readClientStartup reads and validates the client's startup message,
+// declining a (second) SSLRequest first. Nothing is sent to any backend, so a
+// client that never completes its startup costs no backend connection.
+func readClientStartup(clientConn net.Conn) (lenBuf, startupBody []byte, err error) {
 	// First, handle the startup message which has a different format (no type byte)
 	// Startup message: [int32 length][int32 protocol version][params...]
 
 	// Read startup message length
-	lenBuf := make([]byte, 4)
+	lenBuf = make([]byte, 4)
 	if _, err := io.ReadFull(clientConn, lenBuf); err != nil {
-		return "", err
+		return nil, nil, err
 	}
 	startupLen := binary.BigEndian.Uint32(lenBuf)
-	if startupLen < 4 || startupLen > p.msgSizeLimit() {
-		return "", fmt.Errorf("invalid startup message size: %d", startupLen)
+	if startupLen < minStartupMessageLen || startupLen > maxStartupPacketLen {
+		return nil, nil, fmt.Errorf("invalid startup message size: %d", startupLen)
 	}
 
 	// Read rest of startup message
-	startupBody := make([]byte, startupLen-4)
+	startupBody = make([]byte, startupLen-4)
 	if _, err := io.ReadFull(clientConn, startupBody); err != nil {
-		return "", err
+		return nil, nil, err
 	}
 
 	// Check if this is an SSL request (protocol version 80877103)
@@ -696,22 +872,32 @@ func (p *Proxy) proxyStartupPhase(clientConn, serverConn net.Conn) (string, erro
 	if protocolVersion == sslRequestCode {
 		// SSL request - deny it
 		slog.Debug("SSL request received, denying")
-		_, _ = clientConn.Write([]byte{'N'})
+		writeBestEffort(clientConn, []byte{'N'})
 
 		// Now read the real startup message
 		if _, err := io.ReadFull(clientConn, lenBuf); err != nil {
-			return "", err
+			return nil, nil, err
 		}
 		startupLen = binary.BigEndian.Uint32(lenBuf)
-		if startupLen < 4 || startupLen > p.msgSizeLimit() {
-			return "", fmt.Errorf("invalid startup message size: %d", startupLen)
+		if startupLen < minStartupMessageLen || startupLen > maxStartupPacketLen {
+			return nil, nil, fmt.Errorf("invalid startup message size: %d", startupLen)
 		}
 		startupBody = make([]byte, startupLen-4)
 		if _, err := io.ReadFull(clientConn, startupBody); err != nil {
-			return "", err
+			return nil, nil, err
 		}
 	}
 
+	if parseStartupParams(startupBody).ProtocolVersion == 0 {
+		return nil, nil, fmt.Errorf("failed to parse startup parameters: invalid or malformed message")
+	}
+	return lenBuf, startupBody, nil
+}
+
+// forwardStartupPhase sends a startup message already read by
+// readClientStartup to the backend and relays authentication until
+// ReadyForQuery. Returns the client's requested database.
+func (p *Proxy) forwardStartupPhase(clientConn, serverConn net.Conn, lenBuf, startupBody []byte) (string, error) {
 	// Parse startup params to extract database and username
 	params := parseStartupParams(startupBody)
 	if params.ProtocolVersion == 0 {
@@ -728,6 +914,8 @@ func (p *Proxy) proxyStartupPhase(clientConn, serverConn net.Conn) (string, erro
 		database: clientDatabase,
 		username: params.User,
 		clientIP: clientIP,
+		// The client authenticates to the backend as this user.
+		analysisRole: params.User,
 	})
 
 	// Log startup params
@@ -786,7 +974,7 @@ func (p *Proxy) proxyStartupPhase(clientConn, serverConn net.Conn) (string, erro
 
 					// Rebuild the AuthenticationSASL message with filtered mechanisms
 					body = rebuildAuthenticationSASL(filtered)
-					msgLen = uint32(len(body) + 4)
+					msgLen = uint32(len(body) + 4) //nolint:gosec // G115: the filtered list is shorter than the server message, whose length was a uint32
 
 					// Update header with new length
 					header[0] = 'R'
@@ -802,7 +990,7 @@ func (p *Proxy) proxyStartupPhase(clientConn, serverConn net.Conn) (string, erro
 			if authType == 5 { // AuthenticationMD5Password
 				slog.Warn("rejecting MD5 authentication request from backend — set ALLOW_MD5_AUTH=true to permit it")
 				errResp := createAuthErrorResponse("MD5 authentication not permitted", "Upgrade the database connection to SCRAM-SHA-256 or enable ALLOW_MD5_AUTH=true")
-				_, _ = clientConn.Write(errResp)
+				writeBestEffort(clientConn, errResp)
 				return "", fmt.Errorf("MD5 authentication rejected (ALLOW_MD5_AUTH not set)")
 			}
 		}
@@ -898,7 +1086,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 		return nil, nil, nil, fmt.Errorf("failed to read startup length: %w", err)
 	}
 	startupLen := binary.BigEndian.Uint32(lenBuf)
-	if startupLen < 4 || startupLen > p.msgSizeLimit() {
+	if startupLen < minStartupMessageLen || startupLen > maxStartupPacketLen {
 		return nil, nil, nil, fmt.Errorf("invalid startup message size: %d", startupLen)
 	}
 
@@ -913,14 +1101,14 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 	if protocolVersion == sslRequestCode {
 		// SSL request - deny it
 		slog.Debug("SSL request received during auth, denying")
-		_, _ = clientConn.Write([]byte{'N'})
+		writeBestEffort(clientConn, []byte{'N'})
 
 		// Now read the real startup message
 		if _, err := io.ReadFull(clientConn, lenBuf); err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to read startup length after SSL: %w", err)
 		}
 		startupLen = binary.BigEndian.Uint32(lenBuf)
-		if startupLen < 4 || startupLen > p.msgSizeLimit() {
+		if startupLen < minStartupMessageLen || startupLen > maxStartupPacketLen {
 			return nil, nil, nil, fmt.Errorf("invalid startup message size: %d", startupLen)
 		}
 		startupBody = make([]byte, startupLen-4)
@@ -936,6 +1124,13 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 		"database", params.Database,
 		"application", params.Application,
 	)
+
+	// The token is a bearer credential: never ask for it over plaintext.
+	if !p.jwtTransportAllowed(clientConn) {
+		writeBestEffort(clientConn, createAuthErrorResponse("TLS is required for JWT authentication",
+			"Connect with sslmode=require (or stronger); the proxy will not accept a token over an unencrypted connection."))
+		return nil, nil, nil, fmt.Errorf("refused JWT login over a non-TLS connection")
+	}
 
 	// Send AuthenticationCleartextPassword request
 	// Type 'R' (Authentication), Length 8, Auth type 3 (cleartext password)
@@ -955,12 +1150,12 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 
 	msgType := header[0]
 	if msgType != 'p' { // PasswordMessage
-		_, _ = clientConn.Write(createAuthErrorResponse("Authentication failed", "Expected password message"))
+		writeBestEffort(clientConn, createAuthErrorResponse("Authentication failed", "Expected password message"))
 		return nil, nil, nil, fmt.Errorf("expected password message, got %c", msgType)
 	}
 
 	msgLen := binary.BigEndian.Uint32(header[1:5])
-	if msgLen < 4 || msgLen > p.msgSizeLimit() {
+	if msgLen < 4 || msgLen > maxPreAuthPasswordLen {
 		return nil, nil, nil, fmt.Errorf("invalid password message size: %d", msgLen)
 	}
 
@@ -976,8 +1171,12 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 	session, err := p.authenticator.ValidateToken(ctx, token)
 	if err != nil {
 		slog.Warn("JWT validation failed", "user", params.User, "error", err)
-		_, _ = clientConn.Write(createAuthErrorResponse("Authentication failed", "Invalid or expired token"))
+		writeBestEffort(clientConn, createAuthErrorResponse("Authentication failed", "Invalid or expired token"))
 		return nil, nil, nil, fmt.Errorf("token validation failed: %w", err)
+	}
+	if _, err := p.resolvePGRole(session); err != nil {
+		writeBestEffort(clientConn, createAuthErrorResponse("Authentication failed", "Your token does not grant an allowed database role"))
+		return nil, nil, nil, err
 	}
 
 	// Send AuthenticationOk to client
@@ -998,7 +1197,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 // The client's username is replaced with the backend service account credentials,
 // and the JWT user's email is injected into application_name for audit visibility.
 // Returns the actual database that will be used (backend database if specified, otherwise client's database).
-func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, startupBody, lenBuf []byte, authSession AuthSession) (string, error) {
+func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, startupBody []byte, authSession AuthSession) (string, error) {
 	// Parse original client params to get their requested database
 	originalParams := parseStartupParams(startupBody)
 	if originalParams.ProtocolVersion == 0 {
@@ -1007,6 +1206,14 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 	clientDatabase := originalParams.Database
 	if clientDatabase == "" {
 		clientDatabase = "postgres"
+	}
+	pgRole, err := p.resolvePGRole(authSession)
+	if err != nil {
+		return "", err
+	}
+	auditUser := authSession.GetEmail()
+	if auditUser == "" {
+		auditUser = authSession.GetUser()
 	}
 
 	// Validate database name to prevent injection attacks
@@ -1049,15 +1256,17 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 		"backend_url_database", p.backendDatabase,
 	)
 
-	// Replace only credentials, NOT database (pass empty string to preserve client's choice)
-	modifiedStartup := replaceStartupCredentials(startupBody, p.backendUser, "", authSession.GetEmail())
+	// Replace credentials and forward the database that was checked above.
+	// It must be explicit: an omitted database would make Postgres connect
+	// to the database named after the service account instead.
+	modifiedStartup := replaceStartupCredentials(startupBody, p.backendUser, actualDatabase, auditUser, p.maskingEnabled())
 
 	// Log startup params
 	logStartupParams(modifiedStartup)
 
 	// Build new length prefix for modified startup message
 	newLen := make([]byte, 4)
-	binary.BigEndian.PutUint32(newLen, uint32(len(modifiedStartup)+4))
+	binary.BigEndian.PutUint32(newLen, uint32(len(modifiedStartup)+4)) //nolint:gosec // G115: a client startup packet (capped at maxStartupPacketLen) plus configured credentials
 
 	// Forward modified startup to server
 	if _, err := serverConn.Write(newLen); err != nil {
@@ -1092,6 +1301,9 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 
 		// Handle auth messages differently - don't forward to client
 		if msgType == 'R' {
+			if len(body) < 4 {
+				return "", fmt.Errorf("malformed authentication message from backend")
+			}
 			authType := binary.BigEndian.Uint32(body[:4])
 			if authType == 0 {
 				// AuthenticationOk from backend - skip, we already sent this to client
@@ -1103,6 +1315,11 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 			switch authType {
 			case 3: // Cleartext password
 				slog.Debug("backend requesting cleartext password")
+				// The service-account password must not cross an unencrypted link:
+				// anyone on the path (or impersonating the backend) could read it.
+				if !p.cleartextPasswordAllowed(serverConn) {
+					return "", fmt.Errorf("backend requested a cleartext password over a non-TLS connection; refusing (enable backend TLS, or set ALLOW_INSECURE_BACKEND_PASSWORD=true)")
+				}
 				if err := p.sendPasswordMessage(serverConn, p.backendPassword); err != nil {
 					return "", fmt.Errorf("failed to send cleartext password to backend: %w", err)
 				}
@@ -1146,6 +1363,23 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 			continue
 		}
 
+		// The backend's startup error names the service account and whether
+		// the database exists: the client gets a generic error and a reference.
+		if msgType == 'E' {
+			errID := newErrorID()
+			slog.Error("backend error during startup with JWT auth", "error", parseErrorFields(body), "error_id", errID)
+			writeBestEffort(clientConn, createStartupFailedResponse(errID))
+			return "", fmt.Errorf("backend error during startup (error_id %s)", errID)
+		}
+
+		// Assume the per-user role before the client gets its first ReadyForQuery.
+		if msgType == 'Z' && pgRole != "" {
+			if err := p.applySessionRole(serverConn, pgRole, clientConn); err != nil {
+				writeBestEffort(clientConn, createAuthErrorResponse("Authentication failed", "Could not assume the database role for your identity"))
+				return "", err
+			}
+		}
+
 		// Forward non-auth messages to client
 		if _, err := clientConn.Write(header); err != nil {
 			return "", fmt.Errorf("failed to forward header to client: %w", err)
@@ -1164,9 +1398,12 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 			// Store connection context for audit trail (use JWT email as username)
 			clientIP := extractIPFromAddr(clientConn.RemoteAddr().String())
 			p.connContexts.Store(clientConn, &connContext{
-				database: actualDatabase,
-				username: authSession.GetEmail(), // JWT user email for audit
-				clientIP: clientIP,
+				database:     actualDatabase,
+				username:     auditUser, // JWT user email for audit
+				clientIP:     clientIP,
+				pgRole:       pgRole,
+				analysisRole: pgRole,
+				expiresAt:    p.sessionDeadline(authSession),
 			})
 
 			return actualDatabase, nil
@@ -1328,9 +1565,8 @@ func (p *Proxy) performSCRAMAuth(serverConn net.Conn, user, password string) err
 
 	// Check if backend sent an error response
 	if header[0] == 'E' {
-		msgLen := binary.BigEndian.Uint32(header[1:5])
-		errBody := make([]byte, msgLen-4)
-		if _, err := io.ReadFull(serverConn, errBody); err != nil {
+		errBody, err := p.readBackendBody(serverConn, header)
+		if err != nil {
 			return fmt.Errorf("backend auth failed (error reading details): %w", err)
 		}
 
@@ -1343,10 +1579,12 @@ func (p *Proxy) performSCRAMAuth(serverConn net.Conn, user, password string) err
 		return fmt.Errorf("expected Authentication message, got %c", header[0])
 	}
 
-	msgLen := binary.BigEndian.Uint32(header[1:5])
-	body := make([]byte, msgLen-4)
-	if _, err := io.ReadFull(serverConn, body); err != nil {
+	body, err := p.readBackendBody(serverConn, header)
+	if err != nil {
 		return fmt.Errorf("failed to read SASL continue body: %w", err)
+	}
+	if len(body) < 4 {
+		return fmt.Errorf("malformed SASL continue message")
 	}
 
 	authType := binary.BigEndian.Uint32(body[:4])
@@ -1388,21 +1626,20 @@ func (p *Proxy) performSCRAMAuth(serverConn net.Conn, user, password string) err
 	clientFinalMessage := clientFinalMessageWithoutProof + ",p=" + base64.StdEncoding.EncodeToString(clientProof)
 
 	// Send SASLResponse
-	if err := p.sendSASLResponse(serverConn, []byte(clientFinalMessage)); err != nil {
+	if err = p.sendSASLResponse(serverConn, []byte(clientFinalMessage)); err != nil {
 		return fmt.Errorf("failed to send SASL response: %w", err)
 	}
 
 	// Read AuthenticationSASLFinal (auth type 12) or ErrorResponse
-	if _, err := io.ReadFull(serverConn, header); err != nil {
+	if _, err = io.ReadFull(serverConn, header); err != nil {
 		return fmt.Errorf("failed to read SASL final: %w", err)
 	}
 
 	// Check if backend sent an error response
 	if header[0] == 'E' {
-		msgLen := binary.BigEndian.Uint32(header[1:5])
-		errBody := make([]byte, msgLen-4)
-		if _, err := io.ReadFull(serverConn, errBody); err != nil {
-			return fmt.Errorf("SCRAM authentication failed (error reading details): %w", err)
+		errBody, rerr := p.readBackendBody(serverConn, header)
+		if rerr != nil {
+			return fmt.Errorf("SCRAM authentication failed (error reading details): %w", rerr)
 		}
 
 		// Parse error fields from ErrorResponse
@@ -1414,19 +1651,19 @@ func (p *Proxy) performSCRAMAuth(serverConn net.Conn, user, password string) err
 		return fmt.Errorf("expected Authentication message, got %c", header[0])
 	}
 
-	msgLen = binary.BigEndian.Uint32(header[1:5])
-	body = make([]byte, msgLen-4)
-	if _, err := io.ReadFull(serverConn, body); err != nil {
+	body, err = p.readBackendBody(serverConn, header)
+	if err != nil {
 		return fmt.Errorf("failed to read SASL final body: %w", err)
+	}
+	if len(body) < 4 {
+		return fmt.Errorf("malformed SASL final message")
 	}
 
 	authType = binary.BigEndian.Uint32(body[:4])
 	if authType != 12 { // AuthenticationSASLFinal
-		if authType == 0 {
-			// AuthenticationOk - some servers skip SASL final
-			slog.Debug("backend sent AuthenticationOk directly after SASL response")
-			return nil
-		}
+		// AuthenticationOk without SASLFinal skips the server signature, i.e.
+		// mutual authentication: a server that does this has not proved it
+		// knows the password, so it is not accepted.
 		return fmt.Errorf("expected AuthenticationSASLFinal (12), got %d", authType)
 	}
 
@@ -1444,7 +1681,7 @@ func (p *Proxy) performSCRAMAuth(serverConn net.Conn, user, password string) err
 	expectedServerSignature := hmacSHA256(serverKey, []byte(authMessage))
 	expectedServerSignatureB64 := base64.StdEncoding.EncodeToString(expectedServerSignature)
 
-	if serverSignatureB64 != expectedServerSignatureB64 {
+	if !hmac.Equal([]byte(serverSignatureB64), []byte(expectedServerSignatureB64)) {
 		return fmt.Errorf("server signature mismatch")
 	}
 
@@ -1458,10 +1695,10 @@ func (p *Proxy) sendSASLInitialResponse(conn net.Conn, mechanism string, data []
 	msgLen := 4 + len(mechanism) + 1 + 4 + len(data)
 	buf := make([]byte, 1+4+len(mechanism)+1+4+len(data))
 	buf[0] = 'p'
-	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen))
+	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen)) //nolint:gosec // G115: SCRAM messages and configured passwords are far below 4 GiB
 	copy(buf[5:], mechanism)
 	buf[5+len(mechanism)] = 0
-	binary.BigEndian.PutUint32(buf[6+len(mechanism):], uint32(len(data)))
+	binary.BigEndian.PutUint32(buf[6+len(mechanism):], uint32(len(data))) //nolint:gosec // G115: a SCRAM client-first message, far below 4 GiB
 	copy(buf[10+len(mechanism):], data)
 
 	_, err := conn.Write(buf)
@@ -1474,7 +1711,7 @@ func (p *Proxy) sendSASLResponse(conn net.Conn, data []byte) error {
 	msgLen := 4 + len(data)
 	buf := make([]byte, 1+4+len(data))
 	buf[0] = 'p'
-	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen))
+	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen)) //nolint:gosec // G115: SCRAM messages and configured passwords are far below 4 GiB
 	copy(buf[5:], data)
 
 	_, err := conn.Write(buf)
@@ -1507,6 +1744,9 @@ func parseServerFirstMessage(msg string) (nonce string, salt []byte, iterCount i
 	if nonce == "" || salt == nil || iterCount == 0 {
 		return "", nil, 0, fmt.Errorf("incomplete server-first-message")
 	}
+	if iterCount < 1 || iterCount > maxSCRAMIterations {
+		return "", nil, 0, fmt.Errorf("SCRAM iteration count %d out of range", iterCount)
+	}
 	return nonce, salt, iterCount, nil
 }
 
@@ -1524,8 +1764,48 @@ func parseServerFinalMessage(msg string) (string, error) {
 
 // generateNonce generates a random nonce for SCRAM.
 func generateNonce() string {
-	// Use timestamp + random-ish data for nonce
-	return fmt.Sprintf("%d", time.Now().UnixNano())
+	// RFC 5802 requires an unpredictable nonce. Standard base64 never contains ','.
+	b := make([]byte, 18)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand failed: " + err.Error()) // never happens on supported platforms
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+// Limits on what an unauthenticated client can make the proxy allocate.
+// 10000 is PostgreSQL's own MAX_STARTUP_PACKET_LENGTH; the password message
+// carries a JWT, which is a few KiB.
+const (
+	maxStartupPacketLen   = 10000
+	maxPreAuthPasswordLen = 64 * 1024
+)
+
+// maxSCRAMIterations bounds the PBKDF2 work a backend can make the proxy do.
+// Postgres uses 4096 by default (scram_iterations).
+const maxSCRAMIterations = 1 << 20
+
+// readBackendBody reads the body of a backend message whose 5-byte header has
+// already been read, rejecting lengths a well-behaved server never sends.
+func (p *Proxy) readBackendBody(conn net.Conn, header []byte) ([]byte, error) {
+	msgLen := binary.BigEndian.Uint32(header[1:5])
+	if msgLen < 4 || msgLen > p.msgSizeLimit() {
+		return nil, fmt.Errorf("invalid backend message size: %d", msgLen)
+	}
+	body := make([]byte, msgLen-4)
+	if _, err := io.ReadFull(conn, body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+// cleartextPasswordAllowed reports whether a stored password may be sent in
+// cleartext on conn: only over TLS, unless explicitly allowed.
+func (p *Proxy) cleartextPasswordAllowed(conn net.Conn) bool {
+	if p.allowInsecureBackendPassword {
+		return true
+	}
+	_, isTLS := conn.(*tls.Conn)
+	return isTLS
 }
 
 // saslPrepUsername performs minimal SASLprep on username.
@@ -1564,14 +1844,17 @@ func xorBytes(a, b []byte) []byte {
 // database is the client's connected database for proper metadata lookup.
 func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string) string {
 	client := pgproto3.NewBackend(clientConn, clientConn)
+	// Without a limit pgproto3 allocates whatever length the client declares,
+	// before any body bytes arrive (a 5-byte header could force a 2 GiB allocation).
+	client.SetMaxBodyLen(int(p.msgSizeLimit()))
 	server := pgproto3.NewFrontend(serverConn, serverConn)
 
 	// Retrieve connection context for audit trail
-	var clientIP, username string
-	if ctx, ok := p.connContexts.Load(clientConn); ok {
-		connCtx := ctx.(*connContext)
+	var clientIP, username, analysisRole string
+	if connCtx, ok := p.loadConnContext(clientConn); ok {
 		clientIP = connCtx.clientIP
 		username = connCtx.username
+		analysisRole = connCtx.analysisRole
 		// Use database from context if different (shouldn't be, but be defensive)
 		if connCtx.database != database {
 			slog.Warn("database mismatch between startup and query phase",
@@ -1615,21 +1898,23 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for data := range clientWrites {
-			if _, err := clientConn.Write(data); err != nil {
-				if err != io.EOF {
-					slog.Error("error writing to client", "error", err)
-				}
-				closeDone("client write error: " + err.Error())
-				return
-			}
-		}
+		defer recoverSession("client writer", closeDone)
+		runClientWriter(clientConn, clientWrites, done, closeDone)
 	}()
+	p.startSessionExpiry(clientConn, clientWrites, done, closeDone, &wg)
+
+	// Backend transaction status from its last ReadyForQuery. Replies the proxy
+	// synthesises (for a blocked query) must report the real status, not 'I'.
+	var txStatus atomic.Uint32
+	txStatus.Store('I')
+	// Keeps refusals in order with the backend's replies to pipelined messages.
+	var order replyOrder
 
 	// Server -> Client (forwarding via channel and metrics tracking)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer recoverSession("server reader", closeDone)
 		for {
 			msg, err := server.Receive()
 			if err != nil {
@@ -1656,6 +1941,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 					// Report metrics asynchronously
 					if p.metricsReporter != nil {
 						go func(qe *queryExecution, backend, total int) {
+							defer recoverSession("metrics report", nil)
 							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 							defer cancel()
 
@@ -1689,7 +1975,15 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			}
 			currentQueryMu.Unlock()
 
+			if rfq, ok := msg.(*pgproto3.ReadyForQuery); ok {
+				txStatus.Store(uint32(rfq.TxStatus))
+			}
 			logServerMessage(msg)
+			if refusal := order.beforeBackendMessage(msg); refusal != nil {
+				if !sendToClient(clientWrites, done, refusal) {
+					return
+				}
+			}
 			if encoded, err := msg.Encode(nil); err == nil {
 				select {
 				case clientWrites <- encoded:
@@ -1704,6 +1998,41 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer recoverSession("client reader", closeDone)
+		// After a refused Parse, the client's following Bind/Describe/Execute
+		// belong to the refused statement. They are discarded until Sync, as
+		// Postgres itself does after an error; forwarding them would run a
+		// previously prepared unnamed statement with the new parameters.
+		// A refused Bind (see boundStatement) is handled the same way.
+		skipUntilSync := false
+		var syncRefusal []byte // refusal to deliver with the client's next Sync
+		// Statements on the backend that are analysed at Bind, by name ("" is
+		// the unnamed statement). Updated only when a Parse or Close reaches
+		// the backend, so it mirrors what a Bind will run.
+		bindAnalysed := map[string]*boundStatement{}
+		// Statements an SQL EXECUTE can name, so it is analysed as the
+		// statement's query with its values (see preparedSet).
+		prepared := newPreparedSet()
+		// refuse answers msg with errResp, in its place among the backend's
+		// replies (see replyOrder).
+		refuse := func(msg pgproto3.FrontendMessage, errResp []byte) bool {
+			switch msg.(type) {
+			case *pgproto3.Parse, *pgproto3.Bind:
+				// The client's Sync ends the cycle; the backend's
+				// ReadyForQuery for it carries the refusal.
+				if syncRefusal == nil {
+					syncRefusal = errResp
+				}
+				skipUntilSync = true
+				return true
+			}
+			order.expect(errResp)
+			if _, err := serverConn.Write(syncMessage); err != nil {
+				closeDone("server write error: " + err.Error())
+				return false
+			}
+			return true
+		}
 		for {
 			msg, err := client.Receive()
 			if err != nil {
@@ -1718,18 +2047,42 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				return
 			}
 
+			if skipUntilSync {
+				switch msg.(type) {
+				case *pgproto3.Sync:
+					skipUntilSync = false // forward it: the backend answers with ReadyForQuery
+				case *pgproto3.Terminate:
+					// handled below
+				default:
+					continue
+				}
+			}
+
+			if errResp := p.sessionPolicyRefusal(msg); errResp != nil {
+				slog.Warn("refusing client message by session policy", "type", fmt.Sprintf("%T", msg))
+				if !refuse(msg, errResp) {
+					return
+				}
+				continue
+			}
+
 			// Check if this is a query that needs analysis
 			blocked := false
 			var query string
 			var reason, details, hint string
 			var llmLatency *int
+			var parsed *boundStatement // a Parse to analyse at Bind instead
 			queryStart := time.Now()
 
 			switch m := msg.(type) {
 			case *pgproto3.Query:
 				slog.Debug("client query", "database", database, "query", m.String)
 				query = m.String
-				approved, r, d, h, llm := p.analyzeQuery(database, query, clientIP, username)
+				analysed := query
+				if text, expanded, _ := prepared.expand(query); expanded {
+					analysed = text
+				}
+				approved, r, d, h, llm := p.analyzeQuery(database, analysed, clientIP, username, analysisRole)
 				llmLatency = llm
 				if !approved {
 					blocked = true
@@ -1740,7 +2093,14 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			case *pgproto3.Parse:
 				slog.Debug("client parse", "database", database, "name", m.Name, "query", m.Query)
 				query = m.Query
-				approved, r, d, h, llm := p.analyzeQuery(database, query, clientIP, username)
+				if p.analyzer != nil {
+					if params := approvalKeyParams(query); len(params) > 0 {
+						// Analysed at each Bind, with the bound values.
+						parsed = &boundStatement{query: query, paramOIDs: m.ParameterOIDs, params: params}
+						break
+					}
+				}
+				approved, r, d, h, llm := p.analyzeQuery(database, query, clientIP, username, analysisRole)
 				llmLatency = llm
 				if !approved {
 					blocked = true
@@ -1748,10 +2108,29 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 					details = d
 					hint = h
 				}
+			case *pgproto3.Bind:
+				st := bindAnalysed[m.PreparedStatement]
+				if st == nil {
+					break
+				}
+				text, cacheable := boundAnalysisText(st, m)
+				approvals := p.cache
+				if !cacheable {
+					approvals = nil
+				}
+				approved, r, d, h, llm := p.analyzeQueryUsing(approvals, database, text, clientIP, username, analysisRole)
+				llmLatency = llm
+				if !approved {
+					blocked = true
+					query = st.query // for the log and metrics; not forwarded
+					reason = r
+					details = d
+					hint = h
+				}
 			case *pgproto3.Terminate:
 				// Forward to server for a clean backend close, then exit
 				if encoded, err := msg.Encode(nil); err == nil {
-					_, _ = serverConn.Write(encoded)
+					writeBestEffort(serverConn, encoded)
 				}
 				closeDone("client sent Terminate")
 				return
@@ -1761,11 +2140,14 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			}
 
 			if blocked {
-				slog.Warn("blocking query", "query", query, "reason", reason, "details", details, "hint", hint)
+				logDetails, logHint := reporter.StorableLLMText(details, hint, p.storeRawQuery)
+				slog.Warn("blocking query", "fingerprint", fingerprintQuery(query), "reason", reason, "details", logDetails, "hint", logHint)
+				slog.Debug("blocked query text", "query", query)
 
 				// Report blocked query metrics
 				if p.metricsReporter != nil && query != "" {
 					go func(q string, llm *int, start time.Time) {
+						defer recoverSession("blocked metrics report", nil)
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 						defer cancel()
 
@@ -1773,9 +2155,10 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 						metrics := &reporter.QueryMetrics{
 							Timestamp:      start,
 							Fingerprint:    fingerprintQuery(q),
-							QueryText:      q,
+							QueryText:      p.storableQuery(q, fingerprintQuery(q)),
 							Database:       database,
 							ClientIP:       clientIP,
+							Username:       username,
 							LLMLatencyMs:   llm,
 							TotalLatencyMs: totalMs,
 							QueryStatus:    reporter.QueryStatusBlocked,
@@ -1787,63 +2170,30 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 					}(query, llmLatency, queryStart)
 				}
 
-				// Send error response to client via channel (thread-safe)
-				select {
-				case clientWrites <- createErrorResponse(reason, details, hint):
-				case <-done:
+				// Send error response to client via channel (thread-safe).
+				// Don't forward to server - query is blocked.
+				if !refuse(msg, createErrorResponse(reason, details, hint)) {
 					return
 				}
-				select {
-				case clientWrites <- createReadyForQuery():
-				case <-done:
-					return
-				}
-				// Don't forward to server - query is blocked
 				continue
 			}
 
 			// Apply masking if enabled and this is a query message
-			msgToForward := msg
-			if query != "" && p.masker != nil && p.masker.IsEnabled() {
-				slog.Debug("attempting to mask query", "query", query)
-				ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
-				rewrittenQuery, err := p.masker.RewriteQuery(ctx, query)
-				cancel()
-				if err != nil {
-					// Masking is a privacy control — fail closed so a parser edge-case
-					// cannot be exploited to bypass masking (IPT-019).
-					slog.Error("masking failed, blocking query to protect sensitive data", "error", err)
-					errResp := createErrorResponse("query blocked: masking failed", "Masking encountered a parse error on this query.", "Check query syntax or contact your DBA")
-					if writeErr := clientConn.SetWriteDeadline(time.Now().Add(5 * time.Second)); writeErr == nil {
-						_, _ = clientConn.Write(errResp)
-					}
-					continue
-				} else if rewrittenQuery != query {
-					slog.Debug("query masked", "original", query, "rewritten", rewrittenQuery)
-					// Create new message with rewritten query
-					switch m := msg.(type) {
-					case *pgproto3.Query:
-						msgToForward = &pgproto3.Query{String: rewrittenQuery}
-					case *pgproto3.Parse:
-						msgToForward = &pgproto3.Parse{
-							Name:          m.Name,
-							Query:         rewrittenQuery,
-							ParameterOIDs: m.ParameterOIDs,
-						}
-					}
-				} else {
-					slog.Debug("query returned unchanged from masker", "query", query)
+			msgToForward, maskErr := p.maskMessage(msg, query)
+			if maskErr != nil {
+				if !refuse(msg, maskingErrorResponse(maskErr)) {
+					return
 				}
-			} else {
-				slog.Debug("masking skipped", "query_empty", query == "", "masker_nil", p.masker == nil, "masker_enabled", p.masker != nil && p.masker.IsEnabled())
+				continue
 			}
 
 			// Track query execution for metrics (only for actual queries, not other messages)
 			if query != "" {
 				currentQueryMu.Lock()
+				fp := fingerprintQuery(query)
 				currentQuery = &queryExecution{
-					fingerprint:  fingerprintQuery(query),
-					queryText:    query,
+					fingerprint:  fp,
+					queryText:    p.storableQuery(query, fp),
 					clientStart:  queryStart,
 					backendSent:  time.Now(),
 					llmLatencyMs: llmLatency,
@@ -1852,7 +2202,28 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				currentQueryMu.Unlock()
 			}
 
+			switch m := msg.(type) {
+			case *pgproto3.Query:
+				prepared.applyQuery(m.String)
+			case *pgproto3.Parse:
+				if parsed != nil {
+					bindAnalysed[m.Name] = parsed
+				} else {
+					delete(bindAnalysed, m.Name)
+				}
+				prepared.recordParse(m.Name, m.Query)
+			case *pgproto3.Close:
+				if m.ObjectType == 'S' {
+					delete(bindAnalysed, m.Name)
+					prepared.forget(m.Name)
+				}
+			}
+
 			// Forward approved message to server
+			if producesReadyForQuery(msgToForward) {
+				order.expect(syncRefusal)
+				syncRefusal = nil
+			}
 			if encoded, err := msgToForward.Encode(nil); err == nil {
 				if _, err := serverConn.Write(encoded); err != nil {
 					if err != io.EOF {
@@ -1866,28 +2237,133 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	}()
 
 	<-done
-	// Unblock any goroutines stuck in Receive() by setting immediate deadline
-	_ = clientConn.SetReadDeadline(time.Now())
-	_ = serverConn.SetReadDeadline(time.Now())
-	close(clientWrites) // Signal writer goroutine to exit
-	wg.Wait()           // Wait for all goroutines to finish
+	// Unblock any goroutines stuck in Receive() by setting immediate deadline.
+	// clientWrites is deliberately never closed: other goroutines may still be
+	// selecting on a send to it, and a send on a closed channel panics. Every
+	// sender also selects on done, and the writer exits on done.
+	noteDeadlineErr(clientConn.SetReadDeadline(time.Now()))
+	noteDeadlineErr(serverConn.SetReadDeadline(time.Now()))
+	wg.Wait() // Wait for all goroutines to finish
 	return closeReason
+}
+
+// clientWriteDrainTimeout bounds how long the writer spends flushing queued
+// messages to the client after the session has ended.
+const clientWriteDrainTimeout = 2 * time.Second
+
+// runClientWriter is the sole writer to clientConn. It exits when done is closed,
+// after a bounded best-effort flush of anything already queued (for example the
+// backend's final ErrorResponse before it closed).
+func runClientWriter(clientConn net.Conn, clientWrites <-chan []byte, done <-chan struct{}, closeDone func(string)) {
+	write := func(data []byte) bool {
+		if _, err := clientConn.Write(data); err != nil {
+			if err != io.EOF {
+				slog.Error("error writing to client", "error", err)
+			}
+			closeDone("client write error: " + err.Error())
+			return false
+		}
+		return true
+	}
+	for {
+		select {
+		case data := <-clientWrites:
+			if !write(data) {
+				return
+			}
+		case <-done:
+			noteDeadlineErr(clientConn.SetWriteDeadline(time.Now().Add(clientWriteDrainTimeout)))
+			for {
+				select {
+				case data := <-clientWrites:
+					if !write(data) {
+						return
+					}
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+// recoverSession is deferred at the top of every per-session goroutine. A
+// panic there would otherwise kill the whole process and every other
+// session with it; instead it is logged with its stack and, when closeDone is
+// given, only this session is ended.
+func recoverSession(goroutine string, closeDone func(string)) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	slog.Error("panic in session goroutine", "goroutine", goroutine, "panic", r, "stack", string(debug.Stack()))
+	if closeDone != nil {
+		closeDone("internal error: panic in " + goroutine)
+	}
+}
+
+// sendToClient queues data for the client writer. It returns false if the
+// session has ended. It never panics: clientWrites is never closed.
+func sendToClient(clientWrites chan<- []byte, done <-chan struct{}, data []byte) bool {
+	select {
+	case clientWrites <- data:
+		return true
+	case <-done:
+		return false
+	}
 }
 
 // proxyQueryPhaseShunt handles the query phase in shunt mode with dual backend connections.
 // Approved queries go to the fast (primary) node, rejected queries go to the shunt node.
 // Write queries and transactions are blocked entirely.
 // database is the client's connected database for proper metadata lookup.
+// maskMessage applies masking to a Query or Parse message. It returns the
+// message to forward (the original when masking is off or changes nothing).
+// An error means masking failed and the query must not be forwarded:
+// masking is a privacy control, so a parser edge case must not bypass it.
+func (p *Proxy) maskMessage(msg pgproto3.FrontendMessage, query string) (pgproto3.FrontendMessage, error) {
+	if query == "" || p.masker == nil || !p.masker.IsEnabled() {
+		return msg, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
+	rewrittenQuery, err := p.masker.RewriteQuery(ctx, query)
+	cancel()
+	if err != nil {
+		if errors.Is(err, masking.ErrUnverifiedQuery) {
+			slog.Warn("masking could not verify query, refusing (MASKING_UNSAFE_MODE=refuse)", "fingerprint", fingerprintQuery(query), "error", err)
+		} else {
+			slog.Error("masking failed, blocking query to protect sensitive data", "fingerprint", fingerprintQuery(query), "error", err)
+		}
+		return nil, err
+	}
+	if rewrittenQuery == query {
+		return msg, nil
+	}
+	slog.Debug("query masked", "original", query, "rewritten", rewrittenQuery)
+	switch m := msg.(type) {
+	case *pgproto3.Query:
+		return &pgproto3.Query{String: rewrittenQuery}, nil
+	case *pgproto3.Parse:
+		return &pgproto3.Parse{Name: m.Name, Query: rewrittenQuery, ParameterOIDs: m.ParameterOIDs}, nil
+	}
+	return msg, nil
+}
+
+func maskingFailedResponse() []byte {
+	return createErrorResponse("query blocked: masking failed", "Masking encountered a parse error on this query.", "Check query syntax or contact your DBA")
+}
+
 func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database string) string {
 	client := pgproto3.NewBackend(clientConn, clientConn)
+	client.SetMaxBodyLen(int(p.msgSizeLimit()))
 	fastServer := pgproto3.NewFrontend(fastConn, fastConn)
 
 	// Retrieve connection context for audit trail
-	var clientIP, username string
-	if ctx, ok := p.connContexts.Load(clientConn); ok {
-		connCtx := ctx.(*connContext)
+	var clientIP, username, analysisRole string
+	if connCtx, ok := p.loadConnContext(clientConn); ok {
 		clientIP = connCtx.clientIP
 		username = connCtx.username
+		analysisRole = connCtx.analysisRole
 		// Use database from context if different
 		if connCtx.database != database {
 			slog.Warn("database mismatch between startup and query phase (shunt)",
@@ -1913,6 +2389,8 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 		})
 	}
 	var wg sync.WaitGroup
+	// What each node owes the client; see shuntRouter.
+	replies := [2]*nodeReplies{newNodeReplies(), newNodeReplies()}
 
 	// Shunt connection (lazy initialized)
 	var shuntConn net.Conn
@@ -1923,6 +2401,15 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	getShuntConn := func() (net.Conn, *pgproto3.Frontend, error) {
 		shuntMu.Lock()
 		defer shuntMu.Unlock()
+
+		// Never open a shunt connection once the session is tearing down: the
+		// teardown would not see it, so it and its reader goroutine would leak
+		// (and the reader could block wg.Wait forever).
+		select {
+		case <-done:
+			return nil, nil, errors.New("session closed")
+		default:
+		}
 
 		if shuntConn != nil {
 			return shuntConn, shuntServer, nil
@@ -1940,38 +2427,54 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 			_ = conn.Close()
 			return nil, nil, fmt.Errorf("shunt node auth failed: %w", err)
 		}
+		// connectBackend's deadline covered the startup; queries run unbounded.
+		noteDeadlineErr(conn.SetDeadline(time.Time{}))
+
+		// The startup above can take a while; re-check under the same lock.
+		select {
+		case <-done:
+			_ = conn.Close()
+			return nil, nil, errors.New("session closed")
+		default:
+		}
 
 		shuntConn = conn
 		shuntServer = pgproto3.NewFrontend(conn, conn)
+		reader := shuntServer
 
 		// Start shunt server -> client forwarding goroutine
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer recoverSession("shunt reader", closeDone)
 			for {
-				msg, err := shuntServer.Receive()
+				msg, err := reader.Receive()
 				if err != nil {
 					if err != io.EOF {
 						slog.Debug("error receiving from shunt server", "error", err)
 					}
+					// Forget the dead connection so the next shunted query reconnects
+					// instead of writing into a closed socket for the rest of the session.
+					shuntMu.Lock()
+					if shuntConn == conn {
+						shuntConn = nil
+						shuntServer = nil
+					}
+					shuntMu.Unlock()
+					_ = conn.Close()
+					// Replies the client is waiting for will not come.
+					if replies[slowNode].busy() {
+						closeDone("shunt server read error")
+					}
 					return
 				}
 				slog.Debug("shunt server message", "type", fmt.Sprintf("%T", msg))
-
-				// Check if this is an error response - enhance it
-				if errResp, ok := msg.(*pgproto3.ErrorResponse); ok {
-					select {
-					case clientWrites <- createShuntedQueryError(errResp):
-					case <-done:
-						return
-					}
-					continue
+				out, err := shuntReaderMessage(replies[slowNode], msg, createShuntedQueryError)
+				if err != nil {
+					slog.Debug("dropping shunt server message", "error", err)
 				}
-
-				if encoded, err := msg.Encode(nil); err == nil {
-					select {
-					case clientWrites <- encoded:
-					case <-done:
+				for _, b := range out {
+					if !sendToClient(clientWrites, done, b) {
 						return
 					}
 				}
@@ -1985,21 +2488,16 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for data := range clientWrites {
-			if _, err := clientConn.Write(data); err != nil {
-				if err != io.EOF {
-					slog.Error("error writing to client", "error", err)
-				}
-				closeDone("client write error: " + err.Error())
-				return
-			}
-		}
+		defer recoverSession("client writer", closeDone)
+		runClientWriter(clientConn, clientWrites, done, closeDone)
 	}()
+	p.startSessionExpiry(clientConn, clientWrites, done, closeDone, &wg)
 
 	// Fast server -> Client forwarding
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer recoverSession("fast server reader", closeDone)
 		for {
 			msg, err := fastServer.Receive()
 			if err != nil {
@@ -2014,10 +2512,12 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				return
 			}
 			logServerMessage(msg)
-			if encoded, err := msg.Encode(nil); err == nil {
-				select {
-				case clientWrites <- encoded:
-				case <-done:
+			out, err := shuntReaderMessage(replies[fastNode], msg, nil)
+			if err != nil {
+				slog.Debug("dropping fast server message", "error", err)
+			}
+			for _, b := range out {
+				if !sendToClient(clientWrites, done, b) {
 					return
 				}
 			}
@@ -2028,6 +2528,21 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer recoverSession("client reader", closeDone)
+		r := &shuntRouter{
+			p: p, database: database, clientIP: clientIP, username: username, analysisRole: analysisRole,
+			fastConn: fastConn,
+			getShunt: func() (net.Conn, error) {
+				c, _, err := getShuntConn()
+				return c, err
+			},
+			replies:   replies,
+			done:      done,
+			closeDone: closeDone,
+			stmts:     map[string]*shuntStatement{},
+			sqlStmts:  map[string]shuntNode{},
+			prepared:  newPreparedSet(),
+		}
 		for {
 			msg, err := client.Receive()
 			if err != nil {
@@ -2042,148 +2557,47 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				return
 			}
 
-			var query string
-			switch m := msg.(type) {
-			case *pgproto3.Query:
-				slog.Debug("client query (shunt mode)", "query", m.String)
-				query = m.String
-			case *pgproto3.Parse:
-				slog.Debug("client parse (shunt mode)", "name", m.Name, "query", m.Query)
-				query = m.Query
-			case *pgproto3.Terminate:
+			if _, ok := msg.(*pgproto3.Terminate); ok {
 				if encoded, err := msg.Encode(nil); err == nil {
-					_, _ = fastConn.Write(encoded)
+					writeBestEffort(fastConn, encoded)
 				}
 				closeDone("client sent Terminate")
 				return
-			default:
-				logClientMessageType(msg)
 			}
 
-			// If we have a query, check for blocked operations and analyze
-			if query != "" {
-				// Block write queries in shunt mode
-				if isWriteQuery(query) {
-					slog.Warn("blocking write query in shunt mode", "query", query)
-					select {
-					case clientWrites <- createShuntBlockedError("write operations not allowed"):
-					case <-done:
-						return
-					}
-					select {
-					case clientWrites <- createReadyForQuery():
-					case <-done:
-						return
-					}
+			// See proxyQueryPhase: after a refusal, discard until Sync.
+			if r.skipUntilSync {
+				if _, ok := msg.(*pgproto3.Sync); !ok {
 					continue
 				}
-
-				// Block transactions in shunt mode
-				if isTransactionQuery(query) {
-					slog.Warn("blocking transaction in shunt mode", "query", query)
-					select {
-					case clientWrites <- createShuntBlockedError("transactions not allowed"):
-					case <-done:
-						return
-					}
-					select {
-					case clientWrites <- createReadyForQuery():
-					case <-done:
-						return
-					}
-					continue
-				}
-
-				// Analyze the query to determine routing
-				approved, shunted, reason := p.analyzeQueryShunt(database, query, clientIP, username)
-
-				if shunted {
-					// Route to shunt node
-					slog.Info("routing query to shunt node", "query", query, "reason", reason)
-					sc, ss, err := getShuntConn()
-					if err != nil {
-						slog.Error("failed to get shunt connection, blocking query", "error", err)
-						select {
-						case clientWrites <- createErrorResponse("shunt node unavailable", err.Error(), ""):
-						case <-done:
-							return
-						}
-						select {
-						case clientWrites <- createReadyForQuery():
-						case <-done:
-							return
-						}
-						continue
-					}
-
-					// Forward to shunt server
-					if encoded, err := msg.Encode(nil); err == nil {
-						if _, err := sc.Write(encoded); err != nil {
-							if err != io.EOF {
-								slog.Error("error writing to shunt server", "error", err)
-							}
-							// Don't close done here, just report error to client
-							select {
-							case clientWrites <- createErrorResponse("shunt node error", err.Error(), ""):
-							case <-done:
-								return
-							}
-							select {
-							case clientWrites <- createReadyForQuery():
-							case <-done:
-								return
-							}
-							continue
-						}
-					}
-					_ = ss // shuntServer is used in goroutine
-					continue
-				}
-
-				// Approved query - route to fast node
-				if !approved {
-					// This shouldn't happen in shunt mode (rejected = shunted), but handle it
-					slog.Warn("query rejected but not shunted, blocking", "query", query, "reason", reason)
-					select {
-					case clientWrites <- createErrorResponse(reason, "", ""):
-					case <-done:
-						return
-					}
-					select {
-					case clientWrites <- createReadyForQuery():
-					case <-done:
-						return
-					}
-					continue
-				}
-
-				slog.Debug("routing query to fast node", "query", query)
+				r.skipUntilSync = false
 			}
 
-			// Forward to fast server (default path for approved queries and non-query messages)
-			if encoded, err := msg.Encode(nil); err == nil {
-				if _, err := fastConn.Write(encoded); err != nil {
-					if err != io.EOF {
-						slog.Error("error writing to fast server", "error", err)
-					}
-					closeDone("server write error: " + err.Error())
+			if errResp := p.sessionPolicyRefusal(msg); errResp != nil {
+				slog.Warn("refusing client message by session policy (shunt)", "type", fmt.Sprintf("%T", msg))
+				if !r.refuse(msg, errResp) {
 					return
 				}
+				continue
+			}
+
+			if !r.handle(msg) {
+				return
 			}
 		}
 	}()
 
 	<-done
 	// Cleanup
-	_ = clientConn.SetReadDeadline(time.Now())
-	_ = fastConn.SetReadDeadline(time.Now())
+	noteDeadlineErr(clientConn.SetReadDeadline(time.Now()))
+	noteDeadlineErr(fastConn.SetReadDeadline(time.Now()))
 	shuntMu.Lock()
 	if shuntConn != nil {
-		_ = shuntConn.SetReadDeadline(time.Now())
+		noteDeadlineErr(shuntConn.SetReadDeadline(time.Now()))
 		_ = shuntConn.Close()
 	}
 	shuntMu.Unlock()
-	close(clientWrites)
+	// clientWrites is never closed; see proxyQueryPhase.
 	wg.Wait()
 	return closeReason
 }
@@ -2249,6 +2663,9 @@ func (p *Proxy) proxyStartupPhaseForShunt(clientConn, shuntConn net.Conn) error 
 		switch msgType {
 		case 'Z': // ReadyForQuery
 			slog.Debug("shunt node ready")
+			if cc, ok := p.loadConnContext(clientConn); ok && cc.pgRole != "" {
+				return p.applySessionRole(shuntConn, cc.pgRole, nil)
+			}
 			return nil
 		case 'E': // ErrorResponse
 			return fmt.Errorf("shunt node error during startup")
@@ -2259,6 +2676,9 @@ func (p *Proxy) proxyStartupPhaseForShunt(clientConn, shuntConn net.Conn) error 
 				case 0: // AuthenticationOk
 					continue
 				case 3: // AuthenticationCleartextPassword
+					if !p.cleartextPasswordAllowed(shuntConn) {
+						return fmt.Errorf("shunt node requested a cleartext password over a non-TLS connection; refusing (enable shunt TLS, or set ALLOW_INSECURE_BACKEND_PASSWORD=true)")
+					}
 					if err := p.sendPasswordMessage(shuntConn, p.shuntPassword); err != nil {
 						return err
 					}
@@ -2284,7 +2704,7 @@ func (p *Proxy) sendPasswordMessage(conn net.Conn, password string) error {
 	msgLen := 4 + len(password) + 1
 	buf := make([]byte, 1+msgLen)
 	buf[0] = 'p'
-	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen))
+	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen)) //nolint:gosec // G115: SCRAM messages and configured passwords are far below 4 GiB
 	copy(buf[5:], password)
 	buf[5+len(password)] = 0
 
@@ -2295,19 +2715,52 @@ func (p *Proxy) sendPasswordMessage(conn net.Conn, password string) error {
 // sendMD5PasswordMessage sends an MD5-hashed password response to the server.
 func (p *Proxy) sendMD5PasswordMessage(conn net.Conn, user, password string, salt []byte) error {
 	// MD5 password: "md5" + md5(md5(password + user) + salt)
-	import_hash := md5.Sum([]byte(password + user))
+	import_hash := md5.Sum([]byte(password + user)) //nolint:gosec // G401: MD5 password auth as the Postgres protocol defines it, gated by ALLOW_MD5_AUTH
 	inner := hex.EncodeToString(import_hash[:])
-	outer_hash := md5.Sum([]byte(inner + string(salt)))
+	outer_hash := md5.Sum([]byte(inner + string(salt))) //nolint:gosec // G401: as above
 	md5pass := "md5" + hex.EncodeToString(outer_hash[:])
 
 	return p.sendPasswordMessage(conn, md5pass)
+}
+
+// roleTag identifies an analysis role in the approval cache without storing
+// its name. The service account (empty role) has an empty tag.
+func roleTag(role string) string {
+	if role == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("pgproxy-analysis-role\x00" + role))
+	return hex.EncodeToString(sum[:8])
+}
+
+// cachedVerdictText replaces a cached verdict's text analysed for another role.
+const cachedVerdictText = "query refused by a cached analysis verdict"
+
+// cachedReasonFor returns the cached reason when it was analysed for the
+// same role as the client's, and neutral text otherwise: the analysis tools
+// showed that role's view of the catalog, which can name objects this client
+// may not read.
+func cachedReasonFor(cached *cache.ApprovedQuery, analysisRole string) string {
+	if cached.AnalyzedFor == roleTag(analysisRole) {
+		return cached.Reason
+	}
+	if cached.Status == cache.StatusApproved {
+		return "approved by a cached analysis verdict"
+	}
+	return cachedVerdictText
 }
 
 // analyzeQueryShunt analyzes a query for shunt mode routing.
 // Returns (approved, shunted, reason).
 // In shunt mode: approved queries go to fast node, rejected queries are shunted.
 // database is the client's connected database for accurate metadata lookup.
-func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (approved bool, shunted bool, reason string) {
+func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username, analysisRole string) (approved bool, shunted bool, reason string) {
+	return p.analyzeQueryShuntUsing(p.cache, database, query, clientIP, username, analysisRole)
+}
+
+// analyzeQueryShuntUsing is analyzeQueryShunt with the approval cache to read
+// and write; nil analyses without one.
+func (p *Proxy) analyzeQueryShuntUsing(approvals cache.ApprovalCache, database, query, clientIP, username, analysisRole string) (approved bool, shunted bool, reason string) {
 	if p.analyzer == nil {
 		// No agent configured - all queries go to fast node
 		return true, false, "passthrough mode"
@@ -2318,14 +2771,20 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 		return true, false, "system query"
 	}
 
+	// Query filter applies in shunt mode too: matching queries go to the fast node unanalysed.
+	if p.queryFilter != nil && p.queryFilter.ShouldFilter(query) {
+		return true, false, "matched filter pattern"
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
 	defer cancel()
 
 	fingerprint := fingerprintQuery(query)
+	cacheKey := approvalCacheKey(database, query)
 
 	// Check cache first
-	if p.cache != nil {
-		cached, err := p.cache.Get(ctx, fingerprint)
+	if approvals != nil {
+		cached, err := approvals.Get(ctx, cacheKey)
 		if err != nil {
 			slog.Error("cache error", "error", err)
 		} else if cached != nil {
@@ -2339,34 +2798,37 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 			p.reportIssue(ctx, query, fingerprint, cached.Reason, cached.Details, "", clientIP, database, username,
 				cached.Status == cache.StatusApproved, false, true, routedTo)
 
+			reason := cachedReasonFor(cached, analysisRole)
 			if cached.Shunted {
-				return false, true, cached.Reason + " (cached, shunted)"
+				return false, true, reason + " (cached, shunted)"
 			}
-			return cached.Status == cache.StatusApproved, false, cached.Reason + " (cached)"
+			return cached.Status == cache.StatusApproved, false, reason + " (cached)"
 		}
 		slog.Debug("cache miss (shunt)", "fingerprint", fingerprint[:8])
 	}
 
-	// Analyze with agent (pass database for per-database metadata)
-	queryPreview := query
-	if len(query) > 80 {
-		queryPreview = query[:80] + "..."
-	}
-	slog.Info("analyzing query for database (shunt mode)", "database", database, "query_preview", queryPreview)
+	// Analyze with agent (pass database for per-database metadata).
+	// Query text can carry customer data in literals: it is logged only at debug.
+	slog.Info("analyzing query for database (shunt mode)", "database", database, "fingerprint", fingerprint)
+	slog.Debug("analyzing query text", "query_preview", truncateForLog(query, 80))
 
 	// Track LLM analysis latency (for logging only; shunt mode doesn't use separate metrics table yet)
 	llmStart := time.Now()
-	decision, err := p.analyzer.AnalyzeQuery(ctx, database, query)
+	decision, err := p.analyzer.AnalyzeQuery(agent.WithClientRole(ctx, analysisRole), database, query)
 	_ = int(time.Since(llmStart).Milliseconds()) // TODO: Add metrics tracking for shunt mode
 
 	if err != nil {
+		if p.analysisFailClosed {
+			slog.Error("agent error, refusing query (ANALYSIS_FAILURE_MODE=closed)", "database", database, "error", err)
+			return false, false, analysisUnavailableReason
+		}
 		// On error, allow query to fast node (fail-open)
 		slog.Error("agent error, routing to fast node", "database", database, "error", err)
 		return true, false, "analysis error - fail open"
 	}
 
 	// Cache the decision
-	if p.cache != nil {
+	if approvals != nil {
 		status := cache.StatusApproved
 		shuntedFlag := false
 		if !decision.Approved {
@@ -2374,15 +2836,16 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 			shuntedFlag = true // In shunt mode, rejected = shunted
 		}
 		approval := &cache.ApprovedQuery{
-			Query:       query,
+			Query:       p.storableQuery(query, fingerprint),
 			Fingerprint: fingerprint,
 			Status:      status,
 			Reason:      decision.Reason,
-			Details:     decision.Details,
+			Details:     p.storableDetails(decision.Details),
 			DecidedAt:   time.Now(),
 			Shunted:     shuntedFlag,
+			AnalyzedFor: roleTag(analysisRole),
 		}
-		if err := p.cache.Set(ctx, fingerprint, approval, approvalCacheTTL); err != nil {
+		if err := approvals.Set(ctx, cacheKey, approval, approvalCacheTTL); err != nil {
 			slog.Error("cache set error", "error", err)
 		} else {
 			slog.Debug("cache set (shunt)", "fingerprint", fingerprint[:8], "status", status, "shunted", shuntedFlag)
@@ -2410,7 +2873,13 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username string) (a
 // Returns (approved, reason, details, suggestedFix, llmLatencyMs).
 // In non-blocking mode, issues are logged but queries are always approved.
 // database is the client's connected database for accurate metadata lookup.
-func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, string, string, string, *int) {
+func (p *Proxy) analyzeQuery(database, query, clientIP, username, analysisRole string) (bool, string, string, string, *int) {
+	return p.analyzeQueryUsing(p.cache, database, query, clientIP, username, analysisRole)
+}
+
+// analyzeQueryUsing is analyzeQuery with the approval cache to read and write;
+// nil analyses without one.
+func (p *Proxy) analyzeQueryUsing(approvals cache.ApprovalCache, database, query, clientIP, username, analysisRole string) (bool, string, string, string, *int) {
 	if p.analyzer == nil {
 		// No agent configured - allow query through
 		return true, "passthrough mode", "", "", nil
@@ -2431,8 +2900,8 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 
 	// Check query filter - queries matching patterns bypass analysis
 	if p.queryFilter != nil && p.queryFilter.ShouldFilter(query) {
-		slog.Info("query matched filter, bypassing analysis",
-			"query_prefix", truncateForLog(query, 80))
+		slog.Info("query matched filter, bypassing analysis")
+		slog.Debug("filtered query text", "query_prefix", truncateForLog(query, 80))
 		return true, "matched filter pattern", "", "", nil
 	}
 
@@ -2440,12 +2909,15 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 	ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
 	defer cancel()
 
-	// Generate fingerprint for cache lookup
+	// Generate fingerprint for cache lookup. The cache key is scoped to the
+	// database: an approval decided against one database's tables and indexes
+	// says nothing about the same query text against another.
 	fingerprint := fingerprintQuery(query)
+	cacheKey := approvalCacheKey(database, query)
 
 	// Check cache first
-	if p.cache != nil {
-		cached, err := p.cache.Get(ctx, fingerprint)
+	if approvals != nil {
+		cached, err := approvals.Get(ctx, cacheKey)
 		if err != nil {
 			slog.Error("cache error", "error", err)
 		} else if cached != nil {
@@ -2457,47 +2929,54 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 			p.reportIssue(ctx, query, fingerprint, cached.Reason, cached.Details, "", clientIP, database, username, approved, wasBlocked, true, reporter.RoutedToNone)
 
 			// In non-blocking mode, always approve but report the issue
-			if !approved && p.mode == config.ModeNonBlocking {
-				return true, cached.Reason + " (logged, non-blocking)", cached.Details, "", nil
+			reason, details := cachedReasonFor(cached, analysisRole), cached.Details
+			if reason != cached.Reason {
+				details = ""
 			}
-			return approved, cached.Reason + " (cached)", cached.Details, "", nil
+			if !approved && p.mode == config.ModeNonBlocking {
+				return true, reason + " (logged, non-blocking)", details, "", nil
+			}
+			return approved, reason + " (cached)", details, "", nil
 		}
 		slog.Debug("cache miss", "fingerprint", fingerprint[:8])
 	}
 
-	// Analyze with agent (pass database for per-database metadata)
-	queryPreview := query
-	if len(query) > 80 {
-		queryPreview = query[:80] + "..."
-	}
-	slog.Info("analyzing query for database", "database", database, "query_preview", queryPreview)
+	// Analyze with agent (pass database for per-database metadata).
+	// Query text can carry customer data in literals: it is logged only at debug.
+	slog.Info("analyzing query for database", "database", database, "fingerprint", fingerprint)
+	slog.Debug("analyzing query text", "query_preview", truncateForLog(query, 80))
 
 	// Track LLM analysis latency
 	llmStart := time.Now()
-	decision, err := p.analyzer.AnalyzeQuery(ctx, database, query)
+	decision, err := p.analyzer.AnalyzeQuery(agent.WithClientRole(ctx, analysisRole), database, query)
 	llmLatencyMs := int(time.Since(llmStart).Milliseconds())
 
 	if err != nil {
+		if p.analysisFailClosed {
+			slog.Error("agent error, refusing query (ANALYSIS_FAILURE_MODE=closed)", "database", database, "error", err)
+			return false, analysisUnavailableReason, "Query analysis failed or timed out, and this proxy refuses queries it could not analyse.", "Retry shortly.", &llmLatencyMs
+		}
 		// On error or timeout, allow query through (fail-open)
 		slog.Error("agent error, allowing query", "database", database, "error", err)
 		return true, "analysis error - fail open", "", "", &llmLatencyMs
 	}
 
 	// Cache the decision
-	if p.cache != nil {
+	if approvals != nil {
 		status := cache.StatusApproved
 		if !decision.Approved {
 			status = cache.StatusRejected
 		}
 		approval := &cache.ApprovedQuery{
-			Query:       query,
+			Query:       p.storableQuery(query, fingerprint),
 			Fingerprint: fingerprint,
 			Status:      status,
 			Reason:      decision.Reason,
-			Details:     decision.Details,
+			Details:     p.storableDetails(decision.Details),
 			DecidedAt:   time.Now(),
+			AnalyzedFor: roleTag(analysisRole),
 		}
-		if err := p.cache.Set(ctx, fingerprint, approval, approvalCacheTTL); err != nil {
+		if err := approvals.Set(ctx, cacheKey, approval, approvalCacheTTL); err != nil {
 			slog.Error("cache set error", "error", err)
 		} else {
 			slog.Debug("cache set", "fingerprint", fingerprint[:8], "status", status)
@@ -2515,7 +2994,8 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username string) (bool, 
 			slog.Debug("agent details", "details", decision.Details)
 		}
 		if decision.SuggestedFix != "" {
-			slog.Info("suggested fix", "fix", decision.SuggestedFix)
+			_, fix := reporter.StorableLLMText("", decision.SuggestedFix, p.storeRawQuery)
+			slog.Info("suggested fix", "fix", fix)
 		}
 	}
 
@@ -2560,6 +3040,23 @@ func (p *Proxy) prewarmMetadataCache(database string) {
 	slog.Debug("metadata prewarm completed", "database", database)
 }
 
+// storableQuery returns what may be persisted for a query (cache entries,
+// metrics): the full text only when STORE_RAW_QUERY is enabled, otherwise the
+// fingerprint, because literals can carry customer data.
+func (p *Proxy) storableQuery(query, fingerprint string) string {
+	if p.storeRawQuery {
+		return query
+	}
+	return fingerprint
+}
+
+// storableDetails is the LLM's details as they may be cached: with
+// constants removed unless STORE_RAW_QUERY is enabled.
+func (p *Proxy) storableDetails(details string) string {
+	d, _ := reporter.StorableLLMText(details, "", p.storeRawQuery)
+	return d
+}
+
 // reportIssue logs a query analysis result to the configured reporter.
 // Reports both approved and rejected queries for audit purposes.
 // Note: Performance metrics (latency) are tracked separately in query_metrics table.
@@ -2590,6 +3087,8 @@ func (p *Proxy) reportIssue(ctx context.Context, query, fingerprint, reason, det
 	if p.storeRawQuery {
 		storedQuery = query
 	}
+	// The LLM's details and suggested fix echo the query's literals too.
+	details, suggestedFix = reporter.StorableLLMText(details, suggestedFix, p.storeRawQuery)
 
 	issue := &reporter.QueryIssue{
 		Timestamp:    time.Now(),

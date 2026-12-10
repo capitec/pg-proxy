@@ -1,13 +1,16 @@
 package proxy
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
-	"regexp"
+	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 	pg_query "github.com/pganalyze/pg_query_go/v6"
@@ -18,67 +21,72 @@ const (
 	sslRequestCode = 80877103
 )
 
-// fromRe matches the FROM keyword surrounded by whitespace, used to detect
-// whether a SELECT query references any table.
-var fromRe = regexp.MustCompile(`\bFROM\b`)
-
 // sanitizeAppNameValue strips NUL bytes and ASCII control characters (< 0x20,
 // except tab) from a value before it is injected into a PostgreSQL startup
 // parameter. NUL bytes are key/value delimiters in the wire protocol and could
-// inject additional parameters (IPT-009). Result is truncated to 62 bytes so
-// the "jwt:" prefix fits within NAMEDATALEN (63).
+// inject additional parameters (IPT-009). Postgres keeps 63 bytes of
+// application_name (NAMEDATALEN-1), so the result is cut to 59 bytes, on a
+// UTF-8 boundary, for "jwt:"+value to fit whole.
 func sanitizeAppNameValue(s string) string {
+	const maxBytes = 63 - len("jwt:")
 	var b strings.Builder
 	for _, r := range s {
 		if r == 0 || (r < 0x20 && r != '\t') {
 			continue
 		}
+		if b.Len()+utf8.RuneLen(r) > maxBytes {
+			break
+		}
 		b.WriteRune(r)
 	}
-	result := b.String()
-	if len(result) > 62 {
-		result = result[:62]
-	}
-	return result
+	return b.String()
 }
 
 // shouldSkipAnalysis returns true for internal/system queries that should bypass analysis.
+// The decision comes from the parsed SQL (see classifyQuery). A query that cannot
+// be parsed is analysed: Postgres will almost certainly reject it anyway, and a
+// string check here is exactly what used to let "SELECT ... -- pg_catalog" or
+// "SET x=1; SELECT ..." skip analysis.
 func shouldSkipAnalysis(query string) bool {
-	queryUpper := strings.ToUpper(strings.TrimSpace(query))
-
-	// SELECT without FROM is a constant expression (SELECT 1, SELECT NOW(), etc.).
-	// There are no tables involved so there is nothing to analyse.
-	if strings.HasPrefix(queryUpper, "SELECT") && !fromRe.MatchString(queryUpper) {
-		return true
+	qc, ok := classifyQuery(query)
+	if !ok {
+		return false
 	}
-
-	return strings.HasPrefix(queryUpper, "SET ") ||
-		strings.HasPrefix(queryUpper, "SHOW ") ||
-		strings.HasPrefix(queryUpper, "BEGIN") ||
-		strings.HasPrefix(queryUpper, "COMMIT") ||
-		strings.HasPrefix(queryUpper, "ROLLBACK") ||
-		strings.HasPrefix(queryUpper, "DEALLOCATE") ||
-		strings.Contains(queryUpper, "PG_CATALOG") ||
-		strings.Contains(queryUpper, "INFORMATION_SCHEMA")
+	return qc.skipAnalysis
 }
 
-// isWriteQuery returns true if the query is a write operation (INSERT, UPDATE, DELETE, etc.)
+// isWriteQuery returns true if the query can modify data or schema, including
+// data-modifying CTEs, multi-statement strings, MERGE, CALL and DO. Functions
+// with side effects called from a SELECT are not detectable here.
 func isWriteQuery(query string) bool {
-	queryUpper := strings.ToUpper(strings.TrimSpace(query))
-	return strings.HasPrefix(queryUpper, "INSERT ") ||
-		strings.HasPrefix(queryUpper, "UPDATE ") ||
-		strings.HasPrefix(queryUpper, "DELETE ") ||
-		strings.HasPrefix(queryUpper, "TRUNCATE ") ||
-		strings.HasPrefix(queryUpper, "DROP ") ||
-		strings.HasPrefix(queryUpper, "CREATE ") ||
-		strings.HasPrefix(queryUpper, "ALTER ") ||
-		strings.HasPrefix(queryUpper, "GRANT ") ||
-		strings.HasPrefix(queryUpper, "REVOKE ") ||
-		strings.HasPrefix(queryUpper, "COPY ") // COPY can write
+	if qc, ok := classifyQuery(query); ok {
+		return qc.write
+	}
+	return isWriteQueryPrefix(query)
 }
 
-// isTransactionQuery returns true if the query is a transaction control statement
+// isTransactionQuery returns true if any statement is transaction control.
 func isTransactionQuery(query string) bool {
+	if qc, ok := classifyQuery(query); ok {
+		return qc.transaction
+	}
+	return isTransactionQueryPrefix(query)
+}
+
+// isWriteQueryPrefix is the keyword check used only when the query cannot be parsed.
+func isWriteQueryPrefix(query string) bool {
+	queryUpper := strings.ToUpper(strings.TrimSpace(query))
+	for _, kw := range []string{"INSERT", "UPDATE", "DELETE", "TRUNCATE", "DROP", "CREATE", "ALTER",
+		"GRANT", "REVOKE", "COPY", "MERGE", "CALL", "DO", "WITH"} {
+		if strings.HasPrefix(queryUpper, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTransactionQueryPrefix is the keyword check used only when the query cannot be parsed.
+func isTransactionQueryPrefix(query string) bool {
 	queryUpper := strings.ToUpper(strings.TrimSpace(query))
 	return strings.HasPrefix(queryUpper, "BEGIN") ||
 		strings.HasPrefix(queryUpper, "START TRANSACTION") ||
@@ -118,6 +126,182 @@ func fingerprintQuery(query string) string {
 	// Hash the normalized query
 	hash := sha256.Sum256([]byte(normalized))
 	return hex.EncodeToString(hash[:16]) // Use first 16 bytes (32 hex chars)
+}
+
+// approvalCacheKey is the key an approval is cached under. It is scoped to the
+// database the decision was made against, and built from the query rather
+// than from fingerprintQuery, which is for logs and grouping and too coarse
+// to stand in for a decision:
+//   - fingerprintQuery upper-cases the text, so "small" and "SMALL" (two
+//     different quoted tables) shared an approval;
+//   - Normalize replaces every literal, so LIMIT 10 and LIMIT 1000000000, or
+//     generate_series(1,10) and generate_series(1,1e11), shared one too.
+//
+// The key therefore uses the normalized query with its case and spacing kept,
+// plus the literal values that set how many rows a query produces (see
+// approvalKeyLiterals). Other literals, e.g. in WHERE, still share a key.
+// A query that does not parse is keyed by its full text.
+//
+// The version prefix keeps entries written under older key schemes from
+// being read: "v2:" was keyed by the coarse fingerprint, and "v3:" left out
+// the arguments of functions in the select list.
+func approvalCacheKey(database, query string) string {
+	material := strings.TrimSpace(query)
+	if normalized, err := pg_query.Normalize(query); err == nil {
+		material = normalizeInClauses(strings.TrimSpace(normalized))
+		if lits, err := approvalKeyLiterals(query); err == nil {
+			material += "\x00" + strings.Join(lits, "\x00")
+		} else {
+			material = strings.TrimSpace(query)
+		}
+	}
+	h := sha256.Sum256([]byte("v4\x00" + database + "\x00" + material))
+	return "v4:" + hex.EncodeToString(h[:16])
+}
+
+// approvalKeyLiterals returns, in a stable order, the constants that
+// pg_query.Normalize hides but that change how much work a query does: those
+// in LIMIT, OFFSET and FETCH FIRST clauses, and those among the arguments of
+// set-returning functions (generate_series, unnest, ...), whether called in
+// FROM or in the select list.
+//
+// Parameters ($1) are not values here: a prepared statement's LIMIT $1 is
+// bound later. approvalKeyParams finds those, so they can be analysed at Bind.
+func approvalKeyLiterals(query string) ([]string, error) {
+	w, err := walkApprovalKey(query)
+	if err != nil {
+		return nil, err
+	}
+	return w.literals, nil
+}
+
+// keyParam is a parameter ($n) where approvalKeyLiterals would record a
+// constant: its bound value changes how much work the query does.
+type keyParam struct {
+	number   int  // n in $n
+	location int  // byte offset of the '$' in the query text
+	rowCount bool // the whole LIMIT, OFFSET or FETCH FIRST value, alone or cast
+	// castToArray: the parameter is cast to an array type where it is
+	// written ($1::int[]), so a value of unspecified type is an array.
+	castToArray bool
+}
+
+// approvalKeyParams returns the parameters of query in the positions
+// approvalKeyLiterals records constants from. A query that does not parse
+// has none.
+func approvalKeyParams(query string) []keyParam {
+	w, err := walkApprovalKey(query)
+	if err != nil {
+		return nil
+	}
+	return w.params
+}
+
+type keyWalk struct {
+	literals []string
+	params   []keyParam
+}
+
+func walkApprovalKey(query string) (*keyWalk, error) {
+	tree, err := pg_query.ParseToJSON(query)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(strings.NewReader(tree))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return nil, err
+	}
+	w := &keyWalk{}
+	w.walk(root, false, false)
+	return w, nil
+}
+
+// walk visits a pg_query JSON tree in sorted-key order and records every
+// A_Const (without its location) and every ParamRef found inside a
+// LIMIT/OFFSET expression, a RangeFunction (a function call in FROM), or a
+// function call in a select list. Without the catalog it cannot tell which
+// functions return sets, so every function call in a select list counts.
+//
+// inTarget is set within a select list and cleared at each nested SELECT, so
+// a subquery's WHERE literals are not recorded just because the subquery sits
+// in a select list.
+func (w *keyWalk) walk(node any, capture, inTarget bool) {
+	switch n := node.(type) {
+	case []any:
+		for _, item := range n {
+			w.walk(item, capture, inTarget)
+		}
+	case map[string]any:
+		if capture {
+			if c, ok := n["A_Const"].(map[string]any); ok {
+				v := make(map[string]any, len(c))
+				for k, val := range c {
+					if k != "location" {
+						v[k] = val
+					}
+				}
+				b, _ := json.Marshal(v) //nolint:errcheck // v was just decoded from JSON, so it re-encodes without error; map keys are sorted
+				w.literals = append(w.literals, string(b))
+				return
+			}
+			if pr, ok := n["ParamRef"].(map[string]any); ok {
+				w.addParam(pr, false)
+				return
+			}
+			if tc, ok := n["TypeCast"].(map[string]any); ok {
+				if pr := jsonObject(jsonObject(tc["arg"])["ParamRef"]); pr != nil {
+					w.addParam(pr, false)
+					w.params[len(w.params)-1].castToArray = jsonObject(tc["typeName"])["arrayBounds"] != nil
+					return
+				}
+			}
+		}
+		keys := make([]string, 0, len(n))
+		for k := range n {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			c, t := capture, inTarget
+			switch k {
+			case "limitCount", "limitOffset":
+				if pr := rowCountParam(n[k]); pr != nil {
+					w.addParam(pr, true)
+					continue
+				}
+				c = true
+			case "RangeFunction":
+				c = true
+			case "targetList":
+				t = true
+			case "FuncCall":
+				c = c || t
+			case "SelectStmt":
+				t = false
+			}
+			w.walk(n[k], c, t)
+		}
+	}
+}
+
+func (w *keyWalk) addParam(pr map[string]any, rowCount bool) {
+	// pg_query omits a zero field: $0 has no "number" (and a ParamRef at
+	// offset 0 no "location"). Both read as 0, which boundAnalysisText rejects.
+	num := jsonInt(pr["number"])
+	loc := jsonInt(pr["location"])
+	w.params = append(w.params, keyParam{number: int(num), location: int(loc), rowCount: rowCount})
+}
+
+// rowCountParam returns the ParamRef when a LIMIT or OFFSET value is a
+// parameter on its own ($1) or cast ($1::int).
+func rowCountParam(node any) map[string]any {
+	n := jsonObject(node)
+	if tc, ok := n["TypeCast"].(map[string]any); ok {
+		n = jsonObject(tc["arg"])
+	}
+	return jsonObject(n["ParamRef"])
 }
 
 // normalizeInClauses replaces variable-length IN clause placeholders with a single marker
@@ -180,7 +364,7 @@ func createErrorResponse(reason, detail, suggestedFix string) []byte {
 		Hint:                suggestedFix,
 		Routine:             "sqlengineer",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
@@ -195,7 +379,7 @@ func createShuntBlockedError(reason string) []byte {
 		Hint:                "Use a direct connection for write operations.",
 		Routine:             "sqlengineer_shunt",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
@@ -222,14 +406,25 @@ func createShuntedQueryError(upstreamError *pgproto3.ErrorResponse) []byte {
 		Line:                upstreamError.Line,
 		Routine:             upstreamError.Routine,
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 
 // createReadyForQuery creates a ReadyForQuery message to complete the error response.
 func createReadyForQuery() []byte {
-	rfq := &pgproto3.ReadyForQuery{TxStatus: 'I'} // 'I' = idle (not in transaction)
-	encoded, _ := rfq.Encode(nil)
+	return createReadyForQueryStatus('I') // 'I' = idle (not in transaction)
+}
+
+// createReadyForQueryStatus builds ReadyForQuery with the given transaction
+// status ('I' idle, 'T' in transaction, 'E' failed transaction).
+func createReadyForQueryStatus(status byte) []byte {
+	switch status {
+	case 'I', 'T', 'E':
+	default:
+		status = 'I'
+	}
+	rfq := &pgproto3.ReadyForQuery{TxStatus: status}
+	encoded := encodeMessage(rfq)
 	return encoded
 }
 
@@ -471,10 +666,27 @@ func injectApplicationName(body []byte, jwtUser string) []byte {
 	return result
 }
 
+// jwtForwardedStartupParams are the startup parameters a JWT-authenticated
+// client may set on the backend session (compared lower-case). search_path
+// is dropped as well when masking is on: see replaceStartupCredentials.
+var jwtForwardedStartupParams = map[string]bool{
+	"user":               true,
+	"database":           true,
+	"application_name":   true,
+	"client_encoding":    true,
+	"datestyle":          true,
+	"timezone":           true,
+	"intervalstyle":      true,
+	"extra_float_digits": true,
+	"search_path":        true,
+}
+
 // replaceStartupCredentials replaces the user and database in a startup message with backend credentials.
 // Also injects the JWT user's email into application_name for audit visibility.
 // This is used with JWT auth where clients authenticate with tokens but the proxy connects to the backend with service account credentials.
-func replaceStartupCredentials(body []byte, backendUser, backendDatabase, jwtEmail string) []byte {
+// dropSearchPath removes a client search_path: masking resolves unqualified
+// table names against the default path, so a client path could hide a table from it.
+func replaceStartupCredentials(body []byte, backendUser, backendDatabase, jwtEmail string, dropSearchPath bool) []byte {
 	if len(body) < 4 {
 		return body
 	}
@@ -513,6 +725,17 @@ func replaceStartupCredentials(body []byte, backendUser, backendDatabase, jwtEma
 		// (it should already be there from parsing, but make sure)
 		if originalDatabase != "" {
 			params.Options["database"] = originalDatabase
+		}
+	}
+
+	// Forward only ordinary session parameters. Everything else the client
+	// sends (replication, options="-c ...", protocol extensions) would run
+	// with the shared service account's rights, so it is dropped.
+	for key := range params.Options {
+		lk := strings.ToLower(key)
+		if !jwtForwardedStartupParams[lk] || (dropSearchPath && lk == "search_path") {
+			slog.Debug("dropping startup parameter in JWT mode", "param", key)
+			delete(params.Options, key)
 		}
 	}
 
@@ -562,11 +785,44 @@ func buildStartupMessage(params StartupParams) []byte {
 
 	// Build message
 	msg := make([]byte, totalLen)
-	binary.BigEndian.PutUint32(msg[:4], uint32(totalLen))
+	binary.BigEndian.PutUint32(msg[:4], uint32(totalLen)) //nolint:gosec // G115: params come from a startup packet capped at maxStartupPacketLen
 	binary.BigEndian.PutUint32(msg[4:8], params.ProtocolVersion)
 	copy(msg[8:], paramBytes)
 
 	return msg
+}
+
+// newErrorID returns a short random id that ties a generic client-facing
+// error to the detailed server-side log line carrying the same error_id.
+func newErrorID() string {
+	b := make([]byte, 6)
+	if _, err := rand.Read(b); err != nil {
+		return "unknown"
+	}
+	return hex.EncodeToString(b)
+}
+
+// errorReference is the client-facing detail for an internal error: it names
+// the error_id to quote to an operator and nothing else, so backend
+// addresses, service-account names and auth details stay in the server log.
+func errorReference(id string) string {
+	return "Internal error, reference " + id + ". Contact your DBA with this reference."
+}
+
+// createStartupFailedResponse is sent when the proxy cannot complete the
+// backend side of a client's startup. SQLSTATE 08006 (connection_failure)
+// lets drivers treat it as retryable rather than as a bad password.
+func createStartupFailedResponse(id string) []byte {
+	errResp := &pgproto3.ErrorResponse{
+		Severity:            "FATAL",
+		SeverityUnlocalized: "FATAL",
+		Code:                "08006",
+		Message:             "could not establish database session",
+		Detail:              errorReference(id),
+		Routine:             "sqlengineer",
+	}
+	encoded := encodeMessage(errResp)
+	return encoded
 }
 
 // createAuthErrorResponse creates a PostgreSQL error response for authentication failures.
@@ -579,7 +835,7 @@ func createAuthErrorResponse(message, detail string) []byte {
 		Detail:              detail,
 		Routine:             "auth",
 	}
-	encoded, _ := errResp.Encode(nil)
+	encoded := encodeMessage(errResp)
 	return encoded
 }
 

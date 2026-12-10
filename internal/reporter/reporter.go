@@ -36,10 +36,10 @@ type QueryIssue struct {
 	ClientIP     string    `json:"client_ip"`
 	Database     string    `json:"database"`
 	Username     string    `json:"username"`
-	Approved   bool     `json:"approved"`
-	WasBlocked bool     `json:"was_blocked"`
-	CacheHit   bool     `json:"cache_hit"`           // Whether the decision came from cache
-	RoutedTo   RoutedTo `json:"routed_to,omitempty"` // Which node handled the query (shunt mode)
+	Approved     bool      `json:"approved"`
+	WasBlocked   bool      `json:"was_blocked"`
+	CacheHit     bool      `json:"cache_hit"`           // Whether the decision came from cache
+	RoutedTo     RoutedTo  `json:"routed_to,omitempty"` // Which node handled the query (shunt mode)
 }
 
 // Reporter defines the interface for reporting query issues

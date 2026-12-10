@@ -34,6 +34,7 @@ Each test scenario requires specific infrastructure components. The test framewo
 | `cache_hits.feature` | `@cache` | Yes | No | Yes | Yes | Yes |
 | `generator.feature` | `@config-generator` | Yes | No | No | No | Yes |
 | `config.feature` | `@config` | Yes | No | No | No | No |
+| `security.feature` | `@security` | Yes | Yes | No | No | No |
 
 ## Infrastructure Components
 
@@ -68,7 +69,7 @@ The test framework uses feature flags to configure each proxy instance:
 |------|--------------------------|
 | `useRealBedrock` | `ANALYSIS_ENABLED=true` |
 | `useReporter` | `REPORTER_TYPE=postgres`, `REPORTER_DB_URL=...` |
-| `useCaching` | `VALKEY_URL=redis://localhost:6379` |
+| `useCaching` | `VALKEY_URL=redis://:pgproxy-dev@localhost:6379` (or `TEST_VALKEY_URL`) |
 
 ### Proxy Mode Setup Functions
 

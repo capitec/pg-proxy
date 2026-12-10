@@ -3,6 +3,7 @@ package masking
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
 
@@ -62,6 +63,11 @@ type InferencePattern struct {
 type MaskingSettings struct {
 	// UnknownTableBehavior: llm_inference, block, passthrough
 	UnknownTableBehavior string `yaml:"unknown_table_behavior"`
+
+	// UnsafeMode decides what happens to a query the masker cannot prove
+	// safe: "allow" (default) logs it at WARN and forwards it, "refuse"
+	// rejects it. ServiceConfig.UnsafeMode overrides this when set.
+	UnsafeMode string `yaml:"unsafe_mode,omitempty"`
 }
 
 // MaskingConfig is the user-defined masking configuration (v2 - table-centric)
@@ -131,6 +137,21 @@ func (c *MaskingConfig) validate() error {
 			if col.Sensitive && col.MaskType == "" {
 				return fmt.Errorf("column %s.%s is marked sensitive but has no mask_type", key, col.Name)
 			}
+
+			// An out-of-range reveal parameter is clamped when the mask is
+			// generated. It is not rejected here: a config error disables
+			// masking entirely, which is worse than a clamped mask.
+			if problem := invalidRevealParam(col.MaskType, col.Params); problem != "" {
+				slog.Warn("masking param out of range, it will be clamped",
+					"table", key, "column", col.Name, "mask_type", col.MaskType, "problem", problem)
+			}
+		}
+	}
+
+	for _, p := range c.InferencePatterns {
+		if problem := invalidRevealParam(p.LikelyMask, p.Params); problem != "" {
+			slog.Warn("masking inference pattern param out of range, it will be clamped",
+				"pattern", p.Pattern, "mask_type", p.LikelyMask, "problem", problem)
 		}
 	}
 
@@ -210,9 +231,15 @@ func DefaultMaskingConfig() *MaskingConfig {
 		},
 	}
 
-	// Compile patterns
+	// Compile patterns. A pattern that does not compile keeps a nil re and is
+	// skipped by MatchInferencePattern.
 	for i := range cfg.InferencePatterns {
-		cfg.InferencePatterns[i].re, _ = regexp.Compile(cfg.InferencePatterns[i].Pattern)
+		re, err := regexp.Compile(cfg.InferencePatterns[i].Pattern)
+		if err != nil {
+			slog.Error("default masking inference pattern does not compile", "pattern", cfg.InferencePatterns[i].Pattern, "error", err)
+			continue
+		}
+		cfg.InferencePatterns[i].re = re
 	}
 
 	return cfg

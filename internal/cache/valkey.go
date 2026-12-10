@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"pgproxy/internal/cache/vstore"
 	"pgproxy/internal/config"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -24,6 +26,7 @@ import (
 // ValkeyApprovalCache implements ApprovalCache using Valkey/Redis
 type ValkeyApprovalCache struct {
 	client      redis.UniversalClient // Supports both standalone and cluster modes
+	store       *vstore.Store
 	keyPrefix   string
 	clusterMode bool
 }
@@ -31,7 +34,7 @@ type ValkeyApprovalCache struct {
 // ValkeyConfig holds configuration for Valkey connection
 type ValkeyConfig struct {
 	URL         string // redis://host:port or redis://user:pass@host:port (for cluster: comma-separated list)
-	KeyPrefix   string // Prefix for all keys (default: "pgproxy:")
+	KeyPrefix   string // Prefix for all keys (default: "pgproxy:"); see VALKEY_KEY_PREFIX
 	ClusterMode bool   // Enable cluster mode (handles MOVED redirects automatically)
 
 	// IAM Authentication (for AWS ElastiCache)
@@ -44,6 +47,18 @@ type ValkeyConfig struct {
 	// Only for development with self-signed certificates. Never set in production.
 	// Configured via VALKEY_TLS_SKIP_VERIFY=true.
 	TLSSkipVerify bool
+
+	// HMACKey, when set, signs every value written and verifies every value
+	// read; a value that fails is a cache miss. See VALKEY_HMAC_KEY.
+	HMACKey []byte
+
+	// PreviousHMACKeys verify values signed before a key rotation; they
+	// never sign. See VALKEY_HMAC_PREVIOUS_KEYS.
+	PreviousHMACKeys [][]byte
+
+	// MaxValueBytes caps the size of a value read; larger values are a
+	// cache miss. Zero means vstore.DefaultMaxValueBytes.
+	MaxValueBytes int64
 }
 
 // NewValkeyApprovalCache creates a new Valkey-backed approval cache
@@ -67,7 +82,13 @@ func NewValkeyApprovalCache(ctx context.Context, cfg ValkeyConfig) (*ValkeyAppro
 		// Use standard password-based authentication (standalone mode)
 		opts, err := redis.ParseURL(cfg.URL)
 		if err != nil {
-			return nil, fmt.Errorf("invalid valkey URL: %w", err)
+			return nil, fmt.Errorf("invalid valkey URL: %w", stripURL(err))
+		}
+		// ParseURL sets TLSConfig for rediss://; apply the TLS floor and
+		// VALKEY_TLS_SKIP_VERIFY the same way as cluster and IAM modes.
+		if opts.TLSConfig != nil {
+			opts.TLSConfig.MinVersion = tls.VersionTLS12
+			opts.TLSConfig.InsecureSkipVerify = cfg.TLSSkipVerify //nolint:gosec // auditable via VALKEY_TLS_SKIP_VERIFY config
 		}
 		client = redis.NewClient(opts)
 	}
@@ -77,20 +98,26 @@ func NewValkeyApprovalCache(ctx context.Context, cfg ValkeyConfig) (*ValkeyAppro
 		return nil, fmt.Errorf("failed to connect to valkey: %w", err)
 	}
 
-	prefix := cfg.KeyPrefix
-	if prefix == "" {
-		prefix = "pgproxy:"
-	}
+	store := vstore.New(client, vstore.Options{
+		Prefix:           cfg.KeyPrefix,
+		HMACKey:          cfg.HMACKey,
+		PreviousHMACKeys: cfg.PreviousHMACKeys,
+		MaxValueBytes:    cfg.MaxValueBytes,
+	})
 
 	slog.Info("valkey cache initialized",
 		"iam_auth", cfg.IAMAuth,
 		"cluster_mode", cfg.ClusterMode,
-		"key_prefix", prefix,
+		"key_prefix", store.Prefix(),
+		"signed_values", store.Signed(),
+		"previous_hmac_keys", store.PreviousKeyCount(),
+		"max_value_bytes", store.MaxValueBytes(),
 	)
 
 	return &ValkeyApprovalCache{
 		client:      client,
-		keyPrefix:   prefix,
+		store:       store,
+		keyPrefix:   store.Prefix(),
 		clusterMode: cfg.ClusterMode,
 	}, nil
 }
@@ -104,7 +131,7 @@ func createClusterClient(cfg ValkeyConfig) (redis.UniversalClient, error) {
 	for _, urlStr := range urls {
 		parsedURL, err := url.Parse(strings.TrimSpace(urlStr))
 		if err != nil {
-			return nil, fmt.Errorf("invalid valkey cluster URL %s: %w", urlStr, err)
+			return nil, fmt.Errorf("invalid valkey cluster URL: %w", stripURL(err))
 		}
 
 		host := parsedURL.Hostname()
@@ -118,7 +145,7 @@ func createClusterClient(cfg ValkeyConfig) (redis.UniversalClient, error) {
 	// Extract credentials from first URL
 	firstURL, err := url.Parse(strings.TrimSpace(urls[0]))
 	if err != nil {
-		return nil, fmt.Errorf("invalid valkey URL: %w", err)
+		return nil, fmt.Errorf("invalid valkey URL: %w", stripURL(err))
 	}
 
 	var username, password string
@@ -128,9 +155,10 @@ func createClusterClient(cfg ValkeyConfig) (redis.UniversalClient, error) {
 	}
 
 	opts := &redis.ClusterOptions{
-		Addrs:    addrs,
-		Username: username,
-		Password: password,
+		Addrs:     addrs,
+		Username:  username,
+		Password:  password,
+		TLSConfig: valkeyTLSConfig(firstURL, cfg.TLSSkipVerify),
 
 		// Cluster-specific settings
 		MaxRedirects:   8, // Maximum MOVED/ASK redirects to follow
@@ -144,9 +172,35 @@ func createClusterClient(cfg ValkeyConfig) (redis.UniversalClient, error) {
 	slog.Info("valkey cluster client created",
 		"addrs", addrs,
 		"max_redirects", opts.MaxRedirects,
+		"tls", opts.TLSConfig != nil,
 	)
 
 	return client, nil
+}
+
+// stripURL removes the URL text from a url.Parse error. The URL may carry a
+// password, and these errors are logged.
+func stripURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
+// valkeyTLSConfig returns the TLS configuration implied by a Valkey URL:
+// nil for redis://, and for rediss:// a config verifying the server
+// certificate against the URL's host (as go-redis's own ParseClusterURL
+// does), unless skipVerify is set.
+func valkeyTLSConfig(u *url.URL, skipVerify bool) *tls.Config {
+	if !strings.EqualFold(u.Scheme, "rediss") {
+		return nil
+	}
+	return &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		ServerName:         u.Hostname(),
+		InsecureSkipVerify: skipVerify, //nolint:gosec // auditable via VALKEY_TLS_SKIP_VERIFY config
+	}
 }
 
 // createIAMAuthClient creates a Redis client with IAM authentication for ElastiCache
@@ -164,7 +218,7 @@ func createIAMAuthClient(ctx context.Context, cfg ValkeyConfig) (redis.Universal
 	// Parse the Valkey URL to extract host and port
 	parsedURL, err := url.Parse(cfg.URL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid valkey URL: %w", err)
+		return nil, fmt.Errorf("invalid valkey URL: %w", stripURL(err))
 	}
 
 	host := parsedURL.Hostname()
@@ -261,7 +315,7 @@ func createIAMAuthClient(ctx context.Context, cfg ValkeyConfig) (redis.Universal
 		for _, urlStr := range urls {
 			parsedURL, err := url.Parse(strings.TrimSpace(urlStr))
 			if err != nil {
-				return nil, fmt.Errorf("invalid valkey cluster URL %s: %w", urlStr, err)
+				return nil, fmt.Errorf("invalid valkey cluster URL: %w", stripURL(err))
 			}
 			clusterHost := parsedURL.Hostname()
 			clusterPort := parsedURL.Port()
@@ -376,31 +430,58 @@ func (vc *ValkeyApprovalCache) key(fingerprint string) string {
 	return vc.keyPrefix + "approval:" + fingerprint
 }
 
+func (vc *ValkeyApprovalCache) hitsKey(fingerprint string) string {
+	return vc.key(fingerprint) + ":hits"
+}
+
 func (vc *ValkeyApprovalCache) statsKey() string {
 	return vc.keyPrefix + "stats"
 }
 
 // Get retrieves an approval decision by query fingerprint
 func (vc *ValkeyApprovalCache) Get(ctx context.Context, fingerprint string) (*ApprovedQuery, error) {
-	data, err := vc.client.Get(ctx, vc.key(fingerprint)).Bytes()
-	if err == redis.Nil {
+	// Read the value and its remaining TTL in one round trip; the TTL is
+	// copied onto the per-fingerprint hit counter below.
+	// The read is size-bounded and, with VALKEY_HMAC_KEY, verified: an
+	// over-size, unsigned or tampered value is a miss, never an error.
+	key := vc.key(fingerprint)
+	readPipe := vc.client.Pipeline()
+	getCmd := vc.store.GetCmd(ctx, readPipe, key)
+	ttlCmd := readPipe.PTTL(ctx, key)
+	// When no connection can be obtained, go-redis returns the error from
+	// Exec only and leaves the queued commands without one, so the empty
+	// GETRANGE result would read as a miss. Errors of commands that did
+	// run are checked below.
+	if _, err := readPipe.Exec(ctx); err != nil && getCmd.Err() == nil && ttlCmd.Err() == nil && !errors.Is(err, redis.Nil) {
+		return nil, fmt.Errorf("valkey get failed: %w", err)
+	}
+
+	data, found, err := vc.store.Result(key, getCmd)
+	if err != nil {
+		return nil, fmt.Errorf("valkey get failed: %w", err)
+	}
+	if !found {
 		// Cache miss - increment miss counter
 		vc.client.HIncrBy(ctx, vc.statsKey(), "misses", 1)
 		return nil, nil
 	}
-	if err != nil {
-		return nil, fmt.Errorf("valkey get failed: %w", err)
-	}
 
 	var approval ApprovedQuery
 	if err := json.Unmarshal(data, &approval); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal approval: %w", err)
+		slog.Warn("cached approval is not valid JSON; treating as a cache miss", "key", key, "error", err)
+		vc.client.HIncrBy(ctx, vc.statsKey(), "misses", 1)
+		return nil, nil
 	}
 
 	// Increment hit counters (non-critical, log errors but don't fail)
+	// The ":hits" key expires with the approval it counts, so counters for
+	// fingerprints that are no longer cached do not accumulate forever.
 	pipe := vc.client.Pipeline()
 	pipe.HIncrBy(ctx, vc.statsKey(), "hits", 1)
-	pipe.HIncrBy(ctx, vc.key(fingerprint)+":hits", "count", 1)
+	pipe.HIncrBy(ctx, vc.hitsKey(fingerprint), "count", 1)
+	if ttl, err := ttlCmd.Result(); err == nil && ttl > 0 {
+		pipe.PExpire(ctx, vc.hitsKey(fingerprint), ttl)
+	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		slog.Debug("failed to update cache hit stats", "error", err)
 	}
@@ -415,12 +496,16 @@ func (vc *ValkeyApprovalCache) Set(ctx context.Context, fingerprint string, appr
 		return fmt.Errorf("failed to marshal approval: %w", err)
 	}
 
-	if err := vc.client.Set(ctx, vc.key(fingerprint), data, ttl).Err(); err != nil {
+	if err := vc.store.Set(ctx, vc.key(fingerprint), data, ttl); err != nil {
 		return fmt.Errorf("valkey set failed: %w", err)
 	}
 
 	// Increment total queries and approved/rejected/shunted counters (non-critical, log errors but don't fail)
 	pipe := vc.client.Pipeline()
+	if ttl > 0 {
+		// Keep an existing hit counter in step with the refreshed approval.
+		pipe.Expire(ctx, vc.hitsKey(fingerprint), ttl)
+	}
 	pipe.HIncrBy(ctx, vc.statsKey(), "total", 1)
 	switch approval.Status {
 	case StatusApproved:
@@ -465,25 +550,33 @@ func (vc *ValkeyApprovalCache) Stats(ctx context.Context) (*ApprovalCacheStats, 
 	stats := &ApprovalCacheStats{}
 
 	if v, ok := data["total"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.TotalQueries)
+		scanStat(v, "total", &stats.TotalQueries)
 	}
 	if v, ok := data["approved"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.ApprovedQueries)
+		scanStat(v, "approved", &stats.ApprovedQueries)
 	}
 	if v, ok := data["rejected"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.RejectedQueries)
+		scanStat(v, "rejected", &stats.RejectedQueries)
 	}
 	if v, ok := data["hits"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.HitCount)
+		scanStat(v, "hits", &stats.HitCount)
 	}
 	if v, ok := data["misses"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.MissCount)
+		scanStat(v, "misses", &stats.MissCount)
 	}
 	if v, ok := data["shunted"]; ok {
-		_, _ = fmt.Sscanf(v, "%d", &stats.ShuntedQueries)
+		scanStat(v, "shunted", &stats.ShuntedQueries)
 	}
 
 	return stats, nil
+}
+
+// scanStat parses the stats hash field name into dst. A malformed value
+// leaves dst at zero, as before, and is logged.
+func scanStat(v, name string, dst *int64) {
+	if _, err := fmt.Sscanf(v, "%d", dst); err != nil {
+		slog.Warn("valkey approval stats: malformed counter", "field", name, "value", v, "error", err)
+	}
 }
 
 // FlushAll clears the entire cache (only pgproxy keys)
@@ -520,4 +613,11 @@ func (vc *ValkeyApprovalCache) Close() error {
 // This allows other components to share the same Valkey connection
 func (vc *ValkeyApprovalCache) Client() redis.UniversalClient {
 	return vc.client
+}
+
+// Store returns the namespaced, size-bounded and (optionally) signed view of
+// the Valkey connection. Every other component that caches in Valkey uses it,
+// so they all share one prefix, key and limit.
+func (vc *ValkeyApprovalCache) Store() *vstore.Store {
+	return vc.store
 }

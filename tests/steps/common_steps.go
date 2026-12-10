@@ -6,8 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cucumber/godog"
 	"pgproxy/tests/support"
+
+	"github.com/cucumber/godog"
 )
 
 var testCtx *support.TestContext
@@ -23,6 +24,7 @@ func InitializeScenario(ctx *godog.ScenarioContext) {
 
 	ctx.After(func(ctx context.Context, sc *godog.Scenario, err error) (context.Context, error) {
 		if testCtx != nil {
+			testCtx.CloseRawSession()
 			_ = testCtx.StopProxy()
 			_ = testCtx.DisconnectDatabases()
 		}
@@ -80,6 +82,8 @@ func InitializeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^the config file should contain view "([^"]*)"$`, theConfigFileShouldContainView)
 	ctx.Step(`^the config file should mark "([^"]*)" as a view$`, theConfigFileShouldMarkAsView)
 	ctx.Step(`^the config file should not mark "([^"]*)" as a view$`, theConfigFileShouldNotMarkAsView)
+
+	initializeSecuritySteps(ctx)
 }
 
 // Given step implementations

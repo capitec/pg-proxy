@@ -18,6 +18,7 @@ import (
 	"pgproxy/internal/agent"
 	"pgproxy/internal/auth"
 	"pgproxy/internal/cache"
+	"pgproxy/internal/cache/vstore"
 	"pgproxy/internal/config"
 	dbPkg "pgproxy/internal/db"
 	"pgproxy/internal/logging"
@@ -28,19 +29,17 @@ import (
 	"pgproxy/internal/reporter"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
-	"github.com/joho/godotenv"
-	"github.com/redis/go-redis/v9"
 )
 
 func main() {
-	// Load environment file based on mode:
-	// - TEST_MODE=true: load .env.test (base test config)
-	// - Otherwise: load .env (development config)
-	// Environment variables set before startup take precedence over file values.
-	if os.Getenv("TEST_MODE") == "true" {
-		_ = godotenv.Load(".env.test")
-	} else {
-		_ = godotenv.Load()
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		os.Exit(runHealthcheck())
+	}
+
+	envFile, err := loadEnvFile()
+	if err != nil {
+		slog.Error("failed to load environment file", "error", err)
+		os.Exit(1)
 	}
 
 	// Load configuration
@@ -52,6 +51,9 @@ func main() {
 
 	// Setup logging based on config
 	logging.Setup(cfg.LogLevel, cfg.LogFormat)
+	if envFile != "" {
+		slog.Info("loaded environment file", "path", envFile)
+	}
 
 	ctx := context.Background()
 
@@ -99,14 +101,14 @@ func main() {
 		}()
 	}
 
-	approvalCache, metadataCache, inferenceCache, valkeyClient := initCache(ctx, cfg)
+	approvalCache, metadataCache, inferenceCache, valkeyStore := initCache(ctx, cfg)
 	defer func() {
 		if err := approvalCache.Close(); err != nil {
 			slog.Warn("failed to close cache", "error", err)
 		}
 	}()
 
-	analyzer := initAnalyzer(ctx, cfg, db, valkeyClient)
+	analyzer := initAnalyzer(ctx, cfg, db, valkeyStore)
 	if analyzer != nil {
 		defer func() {
 			if err := analyzer.Close(); err != nil {
@@ -126,52 +128,22 @@ func main() {
 
 	authenticator := initAuth(ctx, cfg)
 	tlsConfig := initTLS(cfg)
-	backendTLSConfig := initBackendTLS(cfg)
 	queryFilter := initQueryFilter(cfg)
 
 	// Create and start proxy
-	// Note: We only pass masker to Config if it's not nil to avoid the
-	// nil interface gotcha where a nil concrete type assigned to an interface
-	// results in a non-nil interface value.
-	backendUser, backendPassword, backendDatabase := parseCredentials(cfg.BackendURL)
-	backendSSLMode := parseSSLMode(cfg.BackendURL)
-	shuntUser, shuntPassword, shuntDatabase := parseCredentials(cfg.ShuntNodeURL)
-	shuntSSLMode := parseSSLMode(cfg.ShuntNodeURL)
-
-	proxyCfg := proxy.Config{
-		ListenAddr:       cfg.ListenAddr,
-		BackendAddr:      parseBackendAddr(cfg.BackendURL),
-		BackendSSLMode:   backendSSLMode,
-		BackendUser:      backendUser,
-		BackendPassword:  backendPassword,
-		BackendDatabase:  backendDatabase,
-		ShuntAddr:        parseBackendAddr(cfg.ShuntNodeURL),
-		ShuntSSLMode:     shuntSSLMode,
-		ShuntUser:        shuntUser,
-		ShuntPassword:    shuntPassword,
-		ShuntDatabase:    shuntDatabase,
-		Mode:             cfg.Mode,
-		Analyzer:         analyzer,
-		Cache:            approvalCache,
-		Reporter:         rep,
-		MetricsReporter:  metricsRep,
-		TLSConfig:           tlsConfig,
-		BackendTLSConfig:    backendTLSConfig,
-		RequireClientTLS:    cfg.RequireClientTLS,
-		MaxConnsPerIPPerMin: cfg.MaxConnsPerIPPerMin,
-		MaxMessageSize:      uint32(cfg.MaxMessageSizeMB) * 1024 * 1024,
-		StoreRawQuery:       cfg.StoreRawQuery,
-		AllowMD5Auth:        cfg.AllowMD5Auth,
-	}
-	if masker != nil {
-		proxyCfg.Masker = masker
-	}
-	if authenticator != nil {
-		proxyCfg.Authenticator = authenticator
-		proxyCfg.AllowedDatabases = cfg.OIDCAllowedDatabases
-	}
-	if queryFilter != nil {
-		proxyCfg.QueryFilter = queryFilter
+	proxyCfg := buildProxyConfig(cfg, proxyComponents{
+		analyzer:      analyzer,
+		approvalCache: approvalCache,
+		reporter:      rep,
+		metrics:       metricsRep,
+		masker:        masker,
+		authenticator: authenticator,
+		tlsConfig:     tlsConfig,
+		queryFilter:   queryFilter,
+	})
+	backendSSLMode, shuntSSLMode := proxyCfg.BackendSSLMode, proxyCfg.ShuntSSLMode
+	if len(cfg.ProxyProtocolTrustedCIDRs) > 0 {
+		slog.Info("PROXY protocol enabled for trusted peers", "cidrs", cfg.ProxyProtocolTrustedCIDRs)
 	}
 	p := proxy.New(proxyCfg)
 
@@ -194,25 +166,7 @@ func main() {
 	}
 	slog.Info("starting proxy server", logAttrs...)
 
-	// Warn on disabled security features so operators notice misconfigurations.
-	if !cfg.AuthEnabled {
-		slog.Warn("SECURITY: JWT/OIDC authentication is disabled — all clients are trusted")
-	}
-	if cfg.AuthEnabled && len(cfg.OIDCAllowedDatabases) == 0 {
-		slog.Warn("SECURITY: OIDC_ALLOWED_DATABASES not set — JWT users can access any database the service account can reach")
-	}
-	if !cfg.TLSEnabled {
-		slog.Warn("SECURITY: client TLS is disabled — connections are unencrypted")
-	}
-	if !cfg.MaskingEnabled {
-		slog.Warn("SECURITY: data masking is disabled — sensitive columns are exposed")
-	}
-	if backendSSLMode == "disable" {
-		slog.Warn("SECURITY: backend sslmode=disable — backend connection is unencrypted")
-	}
-	if backendSSLMode == "require" {
-		slog.Warn("SECURITY: backend sslmode=require — backend certificate is NOT verified")
-	}
+	logSecurityWarnings(cfg, backendSSLMode)
 
 	// Start HTTP health check server
 	healthServer := startHealthCheckServer(cfg, db)
@@ -244,6 +198,117 @@ func main() {
 			slog.Error("proxy server error", "error", err)
 			os.Exit(1)
 		}
+	}
+}
+
+// proxyComponents are the initialised parts main hands to the proxy.
+type proxyComponents struct {
+	analyzer      agent.Agent
+	approvalCache cache.ApprovalCache
+	reporter      reporter.Reporter
+	metrics       reporter.MetricsReporter
+	masker        *masking.Service
+	authenticator proxy.Authenticator
+	tlsConfig     *tls.Config
+	queryFilter   *proxy.QueryFilter
+}
+
+// buildProxyConfig turns the loaded configuration and initialised components
+// into the proxy's Config. It exits on an invalid sslmode or backend TLS
+// setting, as main did inline.
+func buildProxyConfig(cfg *config.Config, c proxyComponents) proxy.Config {
+	// Note: We only pass masker to Config if it's not nil to avoid the
+	// nil interface gotcha where a nil concrete type assigned to an interface
+	// results in a non-nil interface value.
+	backendUser, backendPassword, backendDatabase := parseCredentials(cfg.BackendURL)
+	backendSSLMode := mustParseSSLMode(cfg.BackendURL, "PG_BACKEND_URL")
+	shuntUser, shuntPassword, shuntDatabase := parseCredentials(cfg.ShuntNodeURL)
+	shuntSSLMode := mustParseSSLMode(cfg.ShuntNodeURL, "SHUNT_NODE_URL")
+	backendTLSConfig, shuntTLSConfig := initBackendTLS(cfg, backendSSLMode, shuntSSLMode)
+
+	proxyCfg := proxy.Config{
+		ListenAddr:                   cfg.ListenAddr,
+		BackendAddr:                  parseBackendAddr(cfg.BackendURL),
+		BackendSSLMode:               backendSSLMode,
+		BackendUser:                  backendUser,
+		BackendPassword:              backendPassword,
+		BackendDatabase:              backendDatabase,
+		ShuntAddr:                    parseBackendAddr(cfg.ShuntNodeURL),
+		ShuntSSLMode:                 shuntSSLMode,
+		ShuntUser:                    shuntUser,
+		ShuntPassword:                shuntPassword,
+		ShuntDatabase:                shuntDatabase,
+		Mode:                         cfg.Mode,
+		Analyzer:                     c.analyzer,
+		Cache:                        c.approvalCache,
+		Reporter:                     c.reporter,
+		MetricsReporter:              c.metrics,
+		TLSConfig:                    c.tlsConfig,
+		BackendTLSConfig:             backendTLSConfig,
+		ShuntTLSConfig:               shuntTLSConfig,
+		RequireClientTLS:             cfg.RequireClientTLS,
+		MaxConnsPerIPPerMin:          cfg.MaxConnsPerIPPerMin,
+		MaxMessageSize:               uint32(cfg.MaxMessageSizeMB) * 1024 * 1024, //nolint:gosec // G115: config validation bounds MAX_MESSAGE_SIZE_MB to 1..1024
+		StoreRawQuery:                cfg.StoreRawQuery,
+		AllowMD5Auth:                 cfg.AllowMD5Auth,
+		AllowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
+		BackendDialTimeout:           cfg.BackendDialTimeout,
+		BackendStartupTimeout:        cfg.BackendStartupTimeout,
+		ProxyProtocolTrustedCIDRs:    cfg.ProxyProtocolTrustedCIDRs,
+		AnalysisFailClosed:           cfg.AnalysisFailureMode == config.AnalysisFailClosed,
+	}
+	if c.masker != nil {
+		proxyCfg.Masker = c.masker
+	}
+	if c.authenticator != nil {
+		proxyCfg.Authenticator = c.authenticator
+		proxyCfg.AllowedDatabases = cfg.OIDCAllowedDatabases
+		proxyCfg.Session = proxy.SessionPolicy{
+			AllowJWTWithoutTLS: cfg.AllowJWTWithoutTLS,
+			MaxSessionLifetime: cfg.MaxSessionLifetime,
+			RoleClaim:          cfg.OIDCRoleClaim,
+			RoleMap:            cfg.OIDCRoleMap,
+			AllowedPGRoles:     cfg.OIDCAllowedPGRoles,
+		}
+	}
+	if c.queryFilter != nil {
+		proxyCfg.QueryFilter = c.queryFilter
+	}
+	return proxyCfg
+}
+
+// logSecurityWarnings logs the startup warnings for disabled or weakened
+// security settings, so operators notice misconfigurations.
+func logSecurityWarnings(cfg *config.Config, backendSSLMode string) {
+	if !cfg.AuthEnabled {
+		slog.Warn("SECURITY: JWT/OIDC authentication is disabled — all clients are trusted")
+	}
+	if cfg.AuthEnabled && len(cfg.OIDCAllowedDatabases) == 0 {
+		slog.Warn("SECURITY: OIDC_ALLOWED_DATABASES not set — JWT users can access any database the service account can reach")
+	}
+	if cfg.AuthEnabled && cfg.AllowJWTWithoutTLS {
+		slog.Warn("SECURITY: ALLOW_JWT_WITHOUT_TLS=true — clients may send their JWT over an unencrypted connection")
+	}
+	if cfg.AuthEnabled && cfg.OIDCAllowHTTPDiscovery {
+		slog.Warn("SECURITY: OIDC_ALLOW_HTTP_DISCOVERY=true — the OIDC discovery document may be fetched over plain http")
+	}
+	if cfg.AuthEnabled && cfg.OIDCRoleClaim == "" {
+		slog.Info("JWT users share the backend service role; server activity views and backend signal functions are refused (set OIDC_ROLE_CLAIM for per-user roles)")
+	}
+	if cfg.AnalysisEnabled && cfg.AnalysisFailureMode == config.AnalysisFailClosed {
+		slog.Warn("ANALYSIS_FAILURE_MODE=closed — queries are refused whenever LLM analysis fails or times out")
+	}
+	if !cfg.TLSEnabled {
+		slog.Warn("SECURITY: client TLS is disabled — connections are unencrypted")
+	}
+	if !cfg.MaskingEnabled {
+		slog.Warn("SECURITY: data masking is disabled — sensitive columns are exposed")
+	}
+	if backendSSLMode == "disable" {
+		slog.Warn("SECURITY: backend sslmode=disable — backend connection is unencrypted")
+	}
+	if backendSSLMode == "require" {
+		slog.Warn("SECURITY: backend sslmode=require — backend certificate is NOT verified")
 	}
 }
 
@@ -319,7 +384,7 @@ func initReporter(ctx context.Context, cfg *config.Config) reporter.Reporter {
 			os.Exit(1)
 		}
 		dbPkg.MustMigrate(migrationDB, "pgproxy")
-		if err := migrationDB.Close(); err != nil {
+		if err = migrationDB.Close(); err != nil {
 			slog.Warn("failed to close migration connection", "error", err)
 		}
 
@@ -333,6 +398,9 @@ func initReporter(ctx context.Context, cfg *config.Config) reporter.Reporter {
 			os.Exit(1)
 		}
 		slog.Info("PostgreSQL reporter initialized", "table", cfg.ReporterTableName)
+		reporter.WarnSharedReporterDB(cfg.ReporterDBURL, cfg.BackendURL, cfg.ReporterDBURLSet)
+		reporter.StartRetention(ctx, reporterDB, []string{cfg.ReporterTableName, "query_metrics"},
+			cfg.ReporterRetentionDays, reporter.RetentionInterval)
 		return rep
 
 	case "log":
@@ -377,27 +445,30 @@ func initMetricsReporter(ctx context.Context, cfg *config.Config) reporter.Metri
 	return metricsRep
 }
 
-func initCache(ctx context.Context, cfg *config.Config) (cache.ApprovalCache, masking.MetadataCache, masking.InferredMaskingCache, redis.UniversalClient) {
+func initCache(ctx context.Context, cfg *config.Config) (cache.ApprovalCache, masking.MetadataCache, masking.InferredMaskingCache, *vstore.Store) {
 	if cfg.ValkeyURL != "" {
 		vc, err := cache.NewValkeyApprovalCache(ctx, cache.ValkeyConfig{
-			URL:         cfg.ValkeyURL,
-			KeyPrefix:   "pgproxy:",
-			ClusterMode: cfg.ValkeyClusterMode,
-			IAMAuth:       cfg.ValkeyIAMAuth,
-			IAMUsername:   cfg.ValkeyIAMUsername,
-			CacheName:     cfg.ValkeyCacheName,
-			AWSConfig:     cfg,
-			TLSSkipVerify: cfg.ValkeyTLSSkipVerify,
+			URL:              cfg.ValkeyURL,
+			KeyPrefix:        cfg.ValkeyKeyPrefix,
+			HMACKey:          cfg.ValkeyHMACKey,
+			PreviousHMACKeys: cfg.ValkeyHMACPreviousKeys,
+			MaxValueBytes:    cfg.ValkeyMaxValueBytes,
+			ClusterMode:      cfg.ValkeyClusterMode,
+			IAMAuth:          cfg.ValkeyIAMAuth,
+			IAMUsername:      cfg.ValkeyIAMUsername,
+			CacheName:        cfg.ValkeyCacheName,
+			AWSConfig:        cfg,
+			TLSSkipVerify:    cfg.ValkeyTLSSkipVerify,
 		})
 		if err != nil {
 			slog.Warn("failed to connect to Valkey, falling back to in-memory cache",
-				"url", cfg.ValkeyURL,
+				"url", config.RedactURL(cfg.ValkeyURL),
 				"iam_auth", cfg.ValkeyIAMAuth,
 				"error", err,
 			)
 			return cache.NewMemoryApprovalCache(), masking.NewMemoryMetadataCache(), masking.NewMemoryInferenceCache(), nil
 		}
-		logAttrs := []any{"url", cfg.ValkeyURL}
+		logAttrs := []any{"url", config.RedactURL(cfg.ValkeyURL)}
 		if cfg.ValkeyIAMAuth {
 			logAttrs = append(logAttrs, "iam_auth", true, "username", cfg.ValkeyIAMUsername)
 			if cfg.ValkeyAssumeRoleARN != "" {
@@ -406,25 +477,30 @@ func initCache(ctx context.Context, cfg *config.Config) (cache.ApprovalCache, ma
 		}
 		slog.Info("connected to Valkey", logAttrs...)
 
-		// Get the underlying Valkey client for reuse
-		valkeyClient := vc.Client()
+		// Every Valkey user shares the approval cache's connection, key
+		// prefix, value signing and size cap.
+		store := vc.Store()
+		if !store.Signed() {
+			slog.Warn("VALKEY_HMAC_KEY is not set: Valkey cache contents (query approvals, metadata, masking inferences) are trusted without verification; anyone who can write to Valkey can influence approval and masking decisions",
+				"key_prefix", store.Prefix())
+		}
 
 		// Create metadata cache using the same Valkey client
-		metaCache := masking.NewValkeyMetadataCache(valkeyClient, "pgproxy:")
+		metaCache := masking.NewValkeyMetadataCacheWithStore(store)
 		slog.Info("metadata caching enabled via Valkey")
 
 		// Create inference cache using the same Valkey client
-		inferenceCache := masking.NewValkeyInferenceCache(valkeyClient, "pgproxy:masking-inference:")
+		inferenceCache := masking.NewValkeyInferenceCacheWithStore(store)
 		slog.Info("inference caching enabled via Valkey")
 
-		return vc, metaCache, inferenceCache, valkeyClient
+		return vc, metaCache, inferenceCache, store
 	}
 
 	slog.Info("using in-memory caches", "reason", "VALKEY_URL not set")
 	return cache.NewMemoryApprovalCache(), masking.NewMemoryMetadataCache(), masking.NewMemoryInferenceCache(), nil
 }
 
-func initAnalyzer(ctx context.Context, cfg *config.Config, db *sql.DB, valkeyClient redis.UniversalClient) agent.Agent {
+func initAnalyzer(ctx context.Context, cfg *config.Config, db *sql.DB, valkeyStore *vstore.Store) agent.Agent {
 	// If analysis is disabled, return nil
 	if !cfg.AnalysisEnabled {
 		slog.Info("query analysis disabled")
@@ -437,18 +513,20 @@ func initAnalyzer(ctx context.Context, cfg *config.Config, db *sql.DB, valkeyCli
 		// The pool uses BackendURL credentials as the base connection.
 		// These credentials must have permission to access all databases that clients may connect to.
 		var poolOpts *metadata.PoolOptions
-		if valkeyClient != nil {
+		if valkeyStore != nil {
 			poolOpts = &metadata.PoolOptions{
-				ValkeyClient: valkeyClient,
+				ValkeyStore:  valkeyStore,
 				CacheTTL:     cfg.MetadataCacheTTL,
 				Config:       cfg,
+				MaxDatabases: cfg.MetadataMaxDatabases,
 			}
 			slog.Info("agent metadata pool enabled via Valkey (per-database caching)",
 				"ttl", cfg.MetadataCacheTTL,
 			)
 		} else {
 			poolOpts = &metadata.PoolOptions{
-				Config: cfg,
+				Config:       cfg,
+				MaxDatabases: cfg.MetadataMaxDatabases,
 			}
 			slog.Info("agent metadata pool using in-memory cache (per-database)")
 		}
@@ -465,12 +543,12 @@ func initAnalyzer(ctx context.Context, cfg *config.Config, db *sql.DB, valkeyCli
 
 	case "redshift":
 		var rsOpts *metadata.RedshiftCacheOptions
-		if valkeyClient != nil {
+		if valkeyStore != nil {
 			dbName := extractDatabaseName(cfg.BackendURL)
 			rsOpts = &metadata.RedshiftCacheOptions{
-				ValkeyClient: valkeyClient,
-				DBName:       dbName,
-				CacheTTL:     cfg.MetadataCacheTTL,
+				ValkeyStore: valkeyStore,
+				DBName:      dbName,
+				CacheTTL:    cfg.MetadataCacheTTL,
 			}
 			slog.Info("Redshift metadata caching enabled via Valkey",
 				"database", dbName,
@@ -510,11 +588,12 @@ func initMasking(ctx context.Context, cfg *config.Config, db *sql.DB, metadataCa
 	svc, err := masking.NewService(ctx, db, masking.ServiceConfig{
 		Enabled:          true,
 		ConfigPath:       cfg.MaskingConfigPath,
-		Cache:            nil,                   // Query rewrite cache: nil triggers default in-memory cache (caches by query fingerprint only, not database-aware)
-		MetadataCache:    metadataCache,         // Cache table column info to avoid slow information_schema queries
-		InferenceCache:   inferenceCache,        // Cache LLM-inferred masking decisions
-		DatabaseName:     dbName,                // Masking operates on single database extracted from BackendURL
+		Cache:            nil,            // Query rewrite cache: nil triggers default in-memory cache (caches by query fingerprint only, not database-aware)
+		MetadataCache:    metadataCache,  // Cache table column info to avoid slow information_schema queries
+		InferenceCache:   inferenceCache, // Cache LLM-inferred masking decisions
+		DatabaseName:     dbName,         // Masking operates on single database extracted from BackendURL
 		MetadataCacheTTL: cfg.MetadataCacheTTL,
+		UnsafeMode:       cfg.MaskingUnsafeMode,
 	}, cfg)
 	if err != nil {
 		slog.Warn("failed to create masking service, masking disabled", "error", err)
@@ -557,11 +636,13 @@ func initAuth(ctx context.Context, cfg *config.Config) proxy.Authenticator {
 	}
 
 	keycloakAuth, err := auth.NewKeycloakAuth(auth.KeycloakConfig{
-		DiscoveryURL:   cfg.OIDCDiscoveryURL,
-		IssuerOverride: cfg.OIDCIssuerOverride,
-		Audiences:      cfg.OIDCAudiences,
-		AllowedRoles:   cfg.OIDCAllowedRoles,
-		CertPath:       cfg.OIDCCertPath,
+		DiscoveryURL:       cfg.OIDCDiscoveryURL,
+		IssuerOverride:     cfg.OIDCIssuerOverride,
+		Audiences:          cfg.OIDCAudiences,
+		AllowedRoles:       cfg.OIDCAllowedRoles,
+		CertPath:           cfg.OIDCCertPath,
+		ClientID:           cfg.OIDCClientID,
+		AllowHTTPDiscovery: cfg.OIDCAllowHTTPDiscovery,
 	})
 	if err != nil {
 		slog.Error("failed to create Keycloak auth", "error", err)
@@ -578,6 +659,9 @@ func initAuth(ctx context.Context, cfg *config.Config) proxy.Authenticator {
 		"audiences", cfg.OIDCAudiences,
 		"allowed_roles", cfg.OIDCAllowedRoles,
 		"allowed_databases", cfg.OIDCAllowedDatabases,
+		"client_id", cfg.OIDCClientID,
+		"role_claim", cfg.OIDCRoleClaim,
+		"allowed_pg_roles", cfg.OIDCAllowedPGRoles,
 	)
 
 	return &keycloakAuthAdapter{auth: keycloakAuth}
@@ -621,7 +705,6 @@ func initTLS(cfg *config.Config) *tls.Config {
 			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
 			// TLS 1.3 cipher suites are automatically included
 		},
-		PreferServerCipherSuites: true,
 	}
 
 	slog.Info("TLS enabled for client connections",
@@ -636,28 +719,39 @@ func initTLS(cfg *config.Config) *tls.Config {
 // When PG_BACKEND_CA_PATH is set the CA bundle is loaded and certificate verification
 // is performed. When unset, returns nil — the proxy falls back to its inline logic
 // which honours sslmode from the connection string.
-func initBackendTLS(cfg *config.Config) *tls.Config {
-	if cfg.BackendCAPath == "" {
-		return nil
+// initBackendTLS builds the TLS configurations for the backend and (if
+// configured) shunt connections from their sslmode, host and the optional
+// PG_BACKEND_CA_PATH bundle. Exits on an unreadable CA bundle or an unknown
+// sslmode.
+func initBackendTLS(cfg *config.Config, backendSSLMode, shuntSSLMode string) (backend, shunt *tls.Config) {
+	var pool *x509.CertPool
+	if cfg.BackendCAPath != "" {
+		caPEM, err := os.ReadFile(cfg.BackendCAPath)
+		if err != nil {
+			slog.Error("failed to read PG_BACKEND_CA_PATH", "path", cfg.BackendCAPath, "error", err)
+			os.Exit(1)
+		}
+		pool = x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			slog.Error("PG_BACKEND_CA_PATH contains no valid PEM certificates", "path", cfg.BackendCAPath)
+			os.Exit(1)
+		}
+		slog.Info("backend TLS CA bundle loaded", "path", cfg.BackendCAPath)
 	}
 
-	caPEM, err := os.ReadFile(cfg.BackendCAPath)
+	backend, err := buildBackendTLSConfig(backendSSLMode, backendHost(cfg.BackendURL), pool)
 	if err != nil {
-		slog.Error("failed to read PG_BACKEND_CA_PATH", "path", cfg.BackendCAPath, "error", err)
+		slog.Error("invalid PG_BACKEND_URL TLS settings", "error", err)
 		os.Exit(1)
 	}
-
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
-		slog.Error("PG_BACKEND_CA_PATH contains no valid PEM certificates", "path", cfg.BackendCAPath)
-		os.Exit(1)
+	if cfg.ShuntNodeURL != "" {
+		shunt, err = buildBackendTLSConfig(shuntSSLMode, backendHost(cfg.ShuntNodeURL), pool)
+		if err != nil {
+			slog.Error("invalid SHUNT_NODE_URL TLS settings", "error", err)
+			os.Exit(1)
+		}
 	}
-
-	slog.Info("backend TLS CA bundle loaded", "path", cfg.BackendCAPath)
-	return &tls.Config{
-		RootCAs:    pool,
-		MinVersion: tls.VersionTLS12,
-	}
+	return backend, shunt
 }
 
 // initQueryFilter creates a query filter from config patterns.
@@ -680,6 +774,7 @@ func runConfigGenerator(ctx context.Context, cfg *config.Config) {
 	slog.Info("starting config generator mode",
 		"schemas", cfg.ConfigGeneratorSchemas,
 		"output_path", cfg.MaskingConfigPath,
+		"allow_sample_data", cfg.ConfigGeneratorAllowSampleData,
 	)
 
 	if cfg.MaskingConfigPath == "" {
@@ -697,15 +792,16 @@ func runConfigGenerator(ctx context.Context, cfg *config.Config) {
 
 	// Create generator
 	generator, err := masking.NewGenerator(ctx, db, masking.GeneratorConfig{
-		Schemas: cfg.ConfigGeneratorSchemas,
+		Schemas:         cfg.ConfigGeneratorSchemas,
+		AllowSampleData: cfg.ConfigGeneratorAllowSampleData,
 	}, cfg)
 	if err != nil {
 		slog.Error("failed to create config generator", "error", err)
 		os.Exit(1)
 	}
 	defer func() {
-		if err := generator.Close(); err != nil {
-			slog.Warn("failed to close generator", "error", err)
+		if cerr := generator.Close(); cerr != nil {
+			slog.Warn("failed to close generator", "error", cerr)
 		}
 	}()
 
@@ -820,27 +916,30 @@ func parseCredentials(pgURL string) (user, password, database string) {
 
 // parseSSLMode extracts the sslmode parameter from a PostgreSQL connection URL.
 // Returns the sslmode value or "disable" if not specified.
-func parseSSLMode(url string) string {
+func parseSSLMode(url string) (string, error) {
 	if url == "" {
-		return "disable"
+		return "disable", nil
 	}
-
-	// Find query parameters (after '?')
-	_, query, found := strings.Cut(url, "?")
-	if !found {
-		return "disable"
+	// Same parser as the REQUIRE_BACKEND_TLS check, so the mode validated at
+	// startup is the mode used for connections.
+	mode, err := config.SSLModeFromURL(url)
+	if err != nil {
+		return "", err
 	}
-
-	params := strings.Split(query, "&")
-
-	for _, param := range params {
-		parts := strings.SplitN(param, "=", 2)
-		if len(parts) == 2 && parts[0] == "sslmode" {
-			return parts[1]
-		}
+	if mode == "" {
+		return "disable", nil
 	}
+	return mode, nil
+}
 
-	return "disable"
+// mustParseSSLMode is parseSSLMode for startup: an invalid value exits.
+func mustParseSSLMode(url, envVar string) string {
+	mode, err := parseSSLMode(url)
+	if err != nil {
+		slog.Error("invalid sslmode", "variable", envVar, "error", err)
+		os.Exit(1)
+	}
+	return mode
 }
 
 // startHealthCheckServer starts an HTTP server for load balancer health checks.
