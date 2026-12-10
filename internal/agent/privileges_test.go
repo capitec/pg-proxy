@@ -52,18 +52,6 @@ func TestQueryRelations(t *testing.T) {
 	}
 }
 
-func TestKeyRelName(t *testing.T) {
-	if got := keyRelName("public.orders"); got != `"public"."orders"` {
-		t.Errorf("got %s", got)
-	}
-	if got := keyRelName("orders"); got != `"public"."orders"` {
-		t.Errorf("got %s", got)
-	}
-	if got := keyRelName(`we"ird.t`); got != `"we""ird"."t"` {
-		t.Errorf("got %s", got)
-	}
-}
-
 func TestClientRoleContext(t *testing.T) {
 	ctx := context.Background()
 	if WithClientRole(ctx, "") != ctx || ClientRole(ctx) != "" {

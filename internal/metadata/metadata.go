@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,6 +89,9 @@ type Cache struct {
 	TableStats  map[string]*TableStats  // key: "schema.table"
 	ColumnStats map[string]*ColumnStats // key: "schema.table.column"
 	Settings    map[string]*PGSetting   // key: setting name
+
+	// colStatsByTable indexes ColumnStats by table, rebuilt on publish.
+	colStatsByTable map[tableRef][]*ColumnStats
 
 	// Valkey caching support
 	valkeyClient redis.UniversalClient
@@ -233,6 +237,7 @@ func (c *Cache) publish(s Snapshot, loadedAt time.Time) {
 	c.TableStats = s.TableStats
 	c.ColumnStats = s.ColumnStats
 	c.Settings = s.Settings
+	c.colStatsByTable = indexColumnStats(s.ColumnStats)
 	if !loadedAt.IsZero() {
 		c.loadedAt = loadedAt
 	}
@@ -716,6 +721,36 @@ func (c *Cache) GetTableStats(tableKey string) *TableStats {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.TableStats[tableKey]
+}
+
+// tableRef names a table by its parts. "schema.table" keys are ambiguous
+// when a name contains a dot.
+type tableRef struct{ schema, table string }
+
+// indexColumnStats groups column statistics by table, each group sorted by
+// column name.
+func indexColumnStats(all map[string]*ColumnStats) map[tableRef][]*ColumnStats {
+	out := make(map[tableRef][]*ColumnStats)
+	for _, st := range all {
+		ref := tableRef{st.Schema, st.Table}
+		out[ref] = append(out[ref], st)
+	}
+	for _, cols := range out {
+		sort.Slice(cols, func(i, j int) bool { return cols[i].Column < cols[j].Column })
+	}
+	return out
+}
+
+// ColumnStatsForTable returns the statistics of every column of one table,
+// sorted by column name. The slice must not be modified.
+func (c *Cache) ColumnStatsForTable(schema, table string) []*ColumnStats {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.colStatsByTable == nil && len(c.ColumnStats) > 0 {
+		// A cache that was not published (built directly, as in tests).
+		return indexColumnStats(c.ColumnStats)[tableRef{schema, table}]
+	}
+	return c.colStatsByTable[tableRef{schema, table}]
 }
 
 // GetColumnStats returns stats for a column

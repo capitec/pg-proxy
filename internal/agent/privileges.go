@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 
 	"github.com/jackc/pgx/v5"
@@ -65,14 +64,6 @@ func relName(schema, name string) string {
 		return pgx.Identifier{name}.Sanitize()
 	}
 	return pgx.Identifier{schema, name}.Sanitize()
-}
-
-// keyRelName turns a tool's "schema.table" cache key into regclass text.
-func keyRelName(key string) string {
-	if i := strings.IndexByte(key, '.'); i >= 0 {
-		return relName(key[:i], key[i+1:])
-	}
-	return relName("public", key)
 }
 
 const tableAccessSQL = `SELECT r, c IS NOT NULL AND has_any_column_privilege($1::name, c, 'SELECT')

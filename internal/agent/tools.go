@@ -198,33 +198,25 @@ func (t *PostgreSQLTools) normalizeTableKey(table string) string {
 	return table
 }
 
-// visibleKeys filters "schema.table" keys to those the client's role may read.
-// With no access check configured every key is visible.
-func (t *PostgreSQLTools) visibleKeys(ctx context.Context, keys []string) (map[string]bool, error) {
-	out := make(map[string]bool, len(keys))
+// visibleRels reports which relations (regclass text, see relName) the
+// client's role may read. Relations are named by the schema and table of the
+// cached object, never by its "schema.table" key: a key is ambiguous when a
+// name contains a dot, and the object shown must be the one checked. With no
+// access check configured every relation is visible.
+func (t *PostgreSQLTools) visibleRels(ctx context.Context, rels []string) (map[string]bool, error) {
 	if t.access == nil {
-		for _, k := range keys {
-			out[k] = true
+		out := make(map[string]bool, len(rels))
+		for _, r := range rels {
+			out[r] = true
 		}
 		return out, nil
 	}
-	rels := make([]string, len(keys))
-	for i, k := range keys {
-		rels[i] = keyRelName(k)
-	}
-	vis, err := t.access.tablesVisible(ctx, rels)
-	if err != nil {
-		return nil, err
-	}
-	for i, k := range keys {
-		out[k] = vis[rels[i]]
-	}
-	return out, nil
+	return t.access.tablesVisible(ctx, rels)
 }
 
-// keyVisible reports whether one table key is visible to the client's role.
-func (t *PostgreSQLTools) keyVisible(ctx context.Context, key string) bool {
-	return t.access == nil || t.access.tableVisible(ctx, keyRelName(key))
+// relVisible reports whether one relation is visible to the client's role.
+func (t *PostgreSQLTools) relVisible(ctx context.Context, schema, table string) bool {
+	return t.access == nil || t.access.tableVisible(ctx, relName(schema, table))
 }
 
 func (t *PostgreSQLTools) getSchema(ctx context.Context, table string) (string, error) {
@@ -239,9 +231,9 @@ func (t *PostgreSQLTools) getSchema(ctx context.Context, table string) (string, 
 		if t.access != nil {
 			keys := make([]string, len(tables))
 			for i, tbl := range tables {
-				keys[i] = tbl.Schema + "." + tbl.Name
+				keys[i] = relName(tbl.Schema, tbl.Name)
 			}
-			vis, err := t.visibleKeys(ctx, keys)
+			vis, err := t.visibleRels(ctx, keys)
 			if err != nil {
 				return "", err
 			}
@@ -269,7 +261,7 @@ func (t *PostgreSQLTools) getSchema(ctx context.Context, table string) (string, 
 
 	key := t.normalizeTableKey(table)
 	tbl := t.cache.GetTable(key)
-	if tbl == nil || !t.keyVisible(ctx, key) {
+	if tbl == nil || !t.relVisible(ctx, tbl.Schema, tbl.Name) {
 		return "", fmt.Errorf("table not found: %s", table)
 	}
 
@@ -280,7 +272,7 @@ func (t *PostgreSQLTools) getSchema(ctx context.Context, table string) (string, 
 		for i, c := range tbl.Columns {
 			names[i] = c.Name
 		}
-		vis, err := t.access.columnsVisible(ctx, keyRelName(key), names)
+		vis, err := t.access.columnsVisible(ctx, relName(tbl.Schema, tbl.Name), names)
 		if err != nil {
 			return "", err
 		}
@@ -340,9 +332,9 @@ func (t *PostgreSQLTools) getIndexes(ctx context.Context, table string) (string,
 		if t.access != nil {
 			keys := make([]string, len(all))
 			for i, idx := range all {
-				keys[i] = idx.Schema + "." + idx.Table
+				keys[i] = relName(idx.Schema, idx.Table)
 			}
-			vis, err := t.visibleKeys(ctx, keys)
+			vis, err := t.visibleRels(ctx, keys)
 			if err != nil {
 				return "", err
 			}
@@ -366,7 +358,7 @@ func (t *PostgreSQLTools) getIndexes(ctx context.Context, table string) (string,
 
 	key := t.normalizeTableKey(table)
 	indexes := t.cache.GetIndexes(key)
-	if indexes == nil || !t.keyVisible(ctx, key) {
+	if len(indexes) == 0 || !t.relVisible(ctx, indexes[0].Schema, indexes[0].Table) {
 		return "[]", nil
 	}
 
@@ -403,9 +395,9 @@ func (t *PostgreSQLTools) getTableStats(ctx context.Context, table string) (stri
 		if t.access != nil {
 			keys := make([]string, len(all))
 			for i, st := range all {
-				keys[i] = st.Schema + "." + st.Table
+				keys[i] = relName(st.Schema, st.Table)
 			}
-			vis, err := t.visibleKeys(ctx, keys)
+			vis, err := t.visibleRels(ctx, keys)
 			if err != nil {
 				return "", err
 			}
@@ -427,7 +419,7 @@ func (t *PostgreSQLTools) getTableStats(ctx context.Context, table string) (stri
 
 	key := t.normalizeTableKey(table)
 	stats := t.cache.GetTableStats(key)
-	if stats == nil || !t.keyVisible(ctx, key) {
+	if stats == nil || !t.relVisible(ctx, stats.Schema, stats.Table) {
 		return "", fmt.Errorf("table stats not found: %s", table)
 	}
 
@@ -457,39 +449,53 @@ func (t *PostgreSQLTools) getColumnStats(ctx context.Context, table, column stri
 		return "", fmt.Errorf("metadata cache not available")
 	}
 
+	// Name the table by its cached parts when it is known: the key is
+	// ambiguous when a name contains a dot.
 	key := t.normalizeTableKey(table)
-	if !t.keyVisible(ctx, key) {
+	schema, name, _ := strings.Cut(key, ".")
+	if tbl := t.cache.GetTable(key); tbl != nil {
+		schema, name = tbl.Schema, tbl.Name
+	}
+	if !t.relVisible(ctx, schema, name) {
 		return "", fmt.Errorf("column stats not found: %s", table)
 	}
 
-	if column == "" {
-		// Return all columns for this table
-		result := make([]map[string]any, 0)
-		prefix := key + "."
-		for colKey, stats := range t.cache.Snapshot().ColumnStats {
-			if strings.HasPrefix(colKey, prefix) {
-				if t.access != nil && !t.columnVisible(ctx, key, stats.Column) {
-					continue
-				}
-				result = append(result, t.colStatsToMap(stats))
+	var stats []*metadata.ColumnStats
+	for _, st := range t.cache.ColumnStatsForTable(schema, name) {
+		if column == "" || st.Column == column {
+			stats = append(stats, st)
+		}
+	}
+	if t.access != nil && len(stats) > 0 {
+		// One privilege query for all the columns, not one per column.
+		names := make([]string, len(stats))
+		for i, st := range stats {
+			names[i] = st.Column
+		}
+		vis, err := t.access.columnsVisible(ctx, relName(schema, name), names)
+		if err != nil {
+			return "", err
+		}
+		kept := stats[:0:0]
+		for _, st := range stats {
+			if vis[st.Column] {
+				kept = append(kept, st)
 			}
 		}
-		return toJSON(result)
+		stats = kept
 	}
 
-	colKey := key + "." + column
-	stats := t.cache.GetColumnStats(colKey)
-	if stats == nil || (t.access != nil && !t.columnVisible(ctx, key, column)) {
-		return "", fmt.Errorf("column stats not found: %s.%s", table, column)
+	if column != "" {
+		if len(stats) == 0 {
+			return "", fmt.Errorf("column stats not found: %s.%s", table, column)
+		}
+		return toJSON(t.colStatsToMap(stats[0]))
 	}
-
-	return toJSON(t.colStatsToMap(stats))
-}
-
-// columnVisible reports whether the client's role may read one column.
-func (t *PostgreSQLTools) columnVisible(ctx context.Context, key, column string) bool {
-	vis, err := t.access.columnsVisible(ctx, keyRelName(key), []string{column})
-	return err == nil && vis[column]
+	result := make([]map[string]any, 0, len(stats))
+	for _, st := range stats {
+		result = append(result, t.colStatsToMap(st))
+	}
+	return toJSON(result)
 }
 
 func (t *PostgreSQLTools) colStatsToMap(stats *metadata.ColumnStats) map[string]any {
