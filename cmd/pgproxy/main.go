@@ -253,6 +253,7 @@ func buildProxyConfig(cfg *config.Config, c proxyComponents) proxy.Config {
 		AllowMD5Auth:                 cfg.AllowMD5Auth,
 		AllowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
 		ShuntAsServiceAccount:        cfg.ShuntAsServiceAccount,
+		BackendAuthStrict:            cfg.BackendAuthStrict,
 		BackendDialTimeout:           cfg.BackendDialTimeout,
 		BackendStartupTimeout:        cfg.BackendStartupTimeout,
 		ProxyProtocolTrustedCIDRs:    cfg.ProxyProtocolTrustedCIDRs,
@@ -285,7 +286,10 @@ func logSecurityWarnings(cfg *config.Config, backendSSLMode string) {
 		slog.Warn("SECURITY: JWT/OIDC authentication is disabled — all clients are trusted")
 	}
 	if cfg.AuthEnabled && len(cfg.OIDCAllowedDatabases) == 0 {
-		slog.Warn("SECURITY: OIDC_ALLOWED_DATABASES not set — JWT users can access any database the service account can reach")
+		slog.Warn("SECURITY: OIDC_ALLOWED_DATABASES not set (or \"*\") — JWT users can access any database the service account can reach (OIDC_REQUIRE_ALLOWLISTS=true makes the lists mandatory)")
+	}
+	if cfg.AuthEnabled && len(cfg.OIDCAllowedRoles) == 0 {
+		slog.Warn("SECURITY: OIDC_ALLOWED_ROLES not set (or \"*\") — any user with a valid token for the audience is admitted as the service account (OIDC_REQUIRE_ALLOWLISTS=true makes the lists mandatory)")
 	}
 	if cfg.AuthEnabled && cfg.AllowJWTWithoutTLS {
 		slog.Warn("SECURITY: ALLOW_JWT_WITHOUT_TLS=true — clients may send their JWT over an unencrypted connection")
@@ -305,14 +309,25 @@ func logSecurityWarnings(cfg *config.Config, backendSSLMode string) {
 	if !cfg.MaskingEnabled {
 		slog.Warn("SECURITY: data masking is disabled — sensitive columns are exposed")
 	}
-	if backendSSLMode == "disable" {
-		slog.Warn("SECURITY: backend sslmode=disable — backend connection is unencrypted")
-	}
-	if backendSSLMode == "require" {
-		slog.Warn("SECURITY: backend sslmode=require — backend certificate is NOT verified")
+	warnSSLMode("backend", backendSSLMode, cfg.BackendCAPath != "")
+	if cfg.ShuntNodeURL != "" {
+		if mode, err := parseSSLMode(cfg.ShuntNodeURL); err == nil {
+			warnSSLMode("shunt node", mode, cfg.BackendCAPath != "")
+		}
 	}
 	if cfg.Mode == config.ModeShunt && !cfg.AuthEnabled && cfg.ShuntAsServiceAccount {
 		slog.Warn("SECURITY: SHUNT_RUN_AS_SERVICE_ACCOUNT=true — shunted queries run with the shunt account's privileges, not the client's; any client can reach them by sending a query the analysis shunts")
+	}
+}
+
+// warnSSLMode warns about a backend connection (who) that is unencrypted or
+// does not verify the certificate. A URL without sslmode is disable.
+func warnSSLMode(who, mode string, hasCA bool) {
+	switch {
+	case mode == "disable":
+		slog.Warn("SECURITY: " + who + " sslmode=disable (or no sslmode) — " + who + " connection is unencrypted (REQUIRE_BACKEND_TLS=true refuses it)")
+	case (mode == "allow" || mode == "prefer" || mode == "require") && !hasCA:
+		slog.Warn("SECURITY: " + who + " sslmode=" + mode + " — " + who + " certificate is NOT verified (use verify-full with PG_BACKEND_CA_PATH; REQUIRE_BACKEND_TLS=true refuses it)")
 	}
 }
 

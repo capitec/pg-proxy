@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -275,6 +276,12 @@ type Config struct {
 	// OIDCAllowedRoles is a list of roles required to authenticate (empty = no role check)
 	OIDCAllowedRoles []string
 
+	// OIDCRequireAllowlists (OIDC_REQUIRE_ALLOWLISTS) refuses to start with
+	// OIDC_AUTH=true unless OIDC_ALLOWED_ROLES and OIDC_ALLOWED_DATABASES are
+	// both set; "*" in either explicitly allows everything. Off by default,
+	// where an empty list allows everything with a startup warning.
+	OIDCRequireAllowlists bool
+
 	// OIDCAllowedDatabases is a list of databases JWT users can access (empty = allow all)
 	OIDCAllowedDatabases []string
 
@@ -382,6 +389,11 @@ type Config struct {
 	// queries running as the shunt account in password mode. By default the
 	// shunt session runs SET ROLE to the client's own user.
 	ShuntAsServiceAccount bool
+	// BackendAuthStrict (BACKEND_AUTH_STRICT) makes the proxy's own backend
+	// and shunt logins (JWT mode, shunt node) send a cleartext or MD5
+	// password only over TLS whose certificate is verified, and MD5 only with
+	// ALLOW_MD5_AUTH. Off by default: those cases are then logged as warnings.
+	BackendAuthStrict bool
 
 	// ValkeyTLSSkipVerify disables TLS certificate verification for Valkey.
 	// Only for development. Configured via VALKEY_TLS_SKIP_VERIFY=true.
@@ -541,6 +553,7 @@ func LoadFromEnv() (*Config, error) {
 		OIDCIssuerOverride:     os.Getenv("OIDC_ISSUER_OVERRIDE"),
 		OIDCAudiences:          splitAndTrim(os.Getenv("OIDC_AUDIENCE")),
 		OIDCAllowedRoles:       splitAndTrim(os.Getenv("OIDC_ALLOWED_ROLES")),
+		OIDCRequireAllowlists:  env.boolean("OIDC_REQUIRE_ALLOWLISTS", false),
 		OIDCAllowedDatabases:   splitAndTrim(os.Getenv("OIDC_ALLOWED_DATABASES")),
 		OIDCCertPath:           os.Getenv("OIDC_CERT_PATH"),
 		OIDCClientID:           strings.TrimSpace(os.Getenv("OIDC_CLIENT_ID")),
@@ -565,6 +578,7 @@ func LoadFromEnv() (*Config, error) {
 		AllowMD5Auth:                 env.boolean("ALLOW_MD5_AUTH", false),
 		AllowInsecureBackendPassword: env.boolean("ALLOW_INSECURE_BACKEND_PASSWORD", false),
 		ShuntAsServiceAccount:        env.boolean("SHUNT_RUN_AS_SERVICE_ACCOUNT", false),
+		BackendAuthStrict:            env.boolean("BACKEND_AUTH_STRICT", false),
 		ValkeyTLSSkipVerify:          env.boolean("VALKEY_TLS_SKIP_VERIFY", false),
 		RedshiftSSLMode:              strings.TrimSpace(os.Getenv("REDSHIFT_SSLMODE")),
 		// Query Filter
@@ -691,6 +705,22 @@ func LoadFromEnv() (*Config, error) {
 		if cfg.TLSKeyPath == "" {
 			return nil, fmt.Errorf("TLS_KEY_PATH is required when TLS_ENABLED is true")
 		}
+	}
+
+	if cfg.AuthEnabled && cfg.OIDCRequireAllowlists {
+		if len(cfg.OIDCAllowedRoles) == 0 {
+			return nil, fmt.Errorf("OIDC_REQUIRE_ALLOWLISTS=true needs OIDC_ALLOWED_ROLES (use \"*\" to allow any role)")
+		}
+		if len(cfg.OIDCAllowedDatabases) == 0 {
+			return nil, fmt.Errorf("OIDC_REQUIRE_ALLOWLISTS=true needs OIDC_ALLOWED_DATABASES (use \"*\" to allow any database)")
+		}
+	}
+	// "*" is the explicit form of the empty list: allow everything.
+	if slices.Contains(cfg.OIDCAllowedRoles, "*") {
+		cfg.OIDCAllowedRoles = nil
+	}
+	if slices.Contains(cfg.OIDCAllowedDatabases, "*") {
+		cfg.OIDCAllowedDatabases = nil
 	}
 
 	// Validate RequireClientTLS requires TLSEnabled

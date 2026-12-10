@@ -194,6 +194,11 @@ type Proxy struct {
 	// shuntAsServiceAccount keeps the old shunt identity in password mode:
 	// shunted queries run as the shunt account, not the client's role.
 	shuntAsServiceAccount bool
+	// backendAuthStrict (BACKEND_AUTH_STRICT) sends a stored password in
+	// cleartext or as MD5 only over verified TLS, and MD5 only with
+	// ALLOW_MD5_AUTH, on the JWT and shunt logins.
+	backendAuthStrict bool
+	authWarnings      sync.Map // warnOnce keys already logged
 
 	// Backend connect and startup bounds (0 = default)
 	backendDialTimeout    time.Duration
@@ -255,6 +260,7 @@ type Config struct {
 	AllowMD5Auth                 bool          // Allow MD5 password authentication (deprecated, default: false)
 	AllowInsecureBackendPassword bool          // Allow sending the backend/shunt password in cleartext without TLS
 	ShuntAsServiceAccount        bool          // Password mode: run shunted queries as the shunt account (SHUNT_RUN_AS_SERVICE_ACCOUNT)
+	BackendAuthStrict            bool          // Proxy logins: password only over verified TLS, MD5 only with AllowMD5Auth (BACKEND_AUTH_STRICT)
 	BackendDialTimeout           time.Duration // TCP connect timeout for backend/shunt (0 = 10s)
 	BackendStartupTimeout        time.Duration // Deadline for backend TLS, startup and auth (0 = 30s)
 	// Peers that must send a PROXY protocol header (empty = PROXY protocol off)
@@ -298,6 +304,7 @@ func New(cfg Config) *Proxy {
 		allowMD5Auth:                 cfg.AllowMD5Auth,
 		allowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
 		shuntAsServiceAccount:        cfg.ShuntAsServiceAccount,
+		backendAuthStrict:            cfg.BackendAuthStrict,
 		backendDialTimeout:           cfg.BackendDialTimeout,
 		backendStartupTimeout:        cfg.BackendStartupTimeout,
 		proxyProtoCIDRs:              cfg.ProxyProtocolTrustedCIDRs,
@@ -1330,53 +1337,8 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 			}
 
 			// Backend is requesting authentication - we need to respond with configured credentials
-			switch authType {
-			case 3: // Cleartext password
-				slog.Debug("backend requesting cleartext password")
-				// The service-account password must not cross an unencrypted link:
-				// anyone on the path (or impersonating the backend) could read it.
-				if !p.cleartextPasswordAllowed(serverConn) {
-					return "", fmt.Errorf("backend requested a cleartext password over a non-TLS connection; refusing (enable backend TLS, or set ALLOW_INSECURE_BACKEND_PASSWORD=true)")
-				}
-				if err := p.sendPasswordMessage(serverConn, p.backendPassword); err != nil {
-					return "", fmt.Errorf("failed to send cleartext password to backend: %w", err)
-				}
-
-			case 5: // MD5 password
-				slog.Debug("backend requesting MD5 password")
-				if len(body) < 8 {
-					return "", fmt.Errorf("MD5 auth message too short")
-				}
-				salt := body[4:8]
-				if err := p.sendMD5PasswordMessage(serverConn, p.backendUser, p.backendPassword, salt); err != nil {
-					return "", fmt.Errorf("failed to send MD5 password to backend: %w", err)
-				}
-
-			case 10: // SCRAM-SHA-256
-				slog.Debug("backend requesting SCRAM-SHA-256 authentication")
-				// Parse available mechanisms from body
-				mechanisms := parseSASLMechanisms(body[4:])
-				slog.Debug("SCRAM mechanisms available", "mechanisms", mechanisms)
-
-				// Find SCRAM-SHA-256
-				hasSCRAM := false
-				for _, m := range mechanisms {
-					if m == "SCRAM-SHA-256" {
-						hasSCRAM = true
-						break
-					}
-				}
-				if !hasSCRAM {
-					return "", fmt.Errorf("server doesn't support SCRAM-SHA-256")
-				}
-
-				// Perform SCRAM-SHA-256 authentication
-				if err := p.performSCRAMAuth(serverConn, p.backendUser, p.backendPassword); err != nil {
-					return "", fmt.Errorf("SCRAM-SHA-256 authentication failed: %w", err)
-				}
-
-			default:
-				return "", fmt.Errorf("backend auth type %d not supported with JWT auth", authType)
+			if err := p.answerBackendAuth(serverConn, p.backendTLSConfig, p.backendUser, p.backendPassword, body, "backend"); err != nil {
+				return "", err
 			}
 			continue
 		}
@@ -1815,16 +1777,6 @@ func (p *Proxy) readBackendBody(conn net.Conn, header []byte) ([]byte, error) {
 		return nil, err
 	}
 	return body, nil
-}
-
-// cleartextPasswordAllowed reports whether a stored password may be sent in
-// cleartext on conn: only over TLS, unless explicitly allowed.
-func (p *Proxy) cleartextPasswordAllowed(conn net.Conn) bool {
-	if p.allowInsecureBackendPassword {
-		return true
-	}
-	_, isTLS := conn.(*tls.Conn)
-	return isTLS
 }
 
 // saslPrepUsername performs minimal SASLprep on username.
@@ -2731,28 +2683,11 @@ func (p *Proxy) proxyStartupPhaseForShunt(clientConn, shuntConn net.Conn) error 
 		case 'E': // ErrorResponse
 			return fmt.Errorf("shunt node error during startup")
 		case 'R': // Authentication
-			if len(body) >= 4 {
-				authType := binary.BigEndian.Uint32(body[:4])
-				switch authType {
-				case 0: // AuthenticationOk
-					continue
-				case 3: // AuthenticationCleartextPassword
-					if !p.cleartextPasswordAllowed(shuntConn) {
-						return fmt.Errorf("shunt node requested a cleartext password over a non-TLS connection; refusing (enable shunt TLS, or set ALLOW_INSECURE_BACKEND_PASSWORD=true)")
-					}
-					if err := p.sendPasswordMessage(shuntConn, p.shuntPassword); err != nil {
-						return err
-					}
-				case 5: // AuthenticationMD5Password
-					if len(body) >= 8 {
-						salt := body[4:8]
-						if err := p.sendMD5PasswordMessage(shuntConn, p.shuntUser, p.shuntPassword, salt); err != nil {
-							return err
-						}
-					}
-				default:
-					return fmt.Errorf("shunt node requires unsupported authentication type %d", authType)
-				}
+			if len(body) >= 4 && binary.BigEndian.Uint32(body[:4]) == 0 { // AuthenticationOk
+				continue
+			}
+			if err := p.answerBackendAuth(shuntConn, p.shuntTLSConfig, p.shuntUser, p.shuntPassword, body, "shunt node"); err != nil {
+				return err
 			}
 		}
 		// Other messages (S=ParameterStatus, K=BackendKeyData) - continue

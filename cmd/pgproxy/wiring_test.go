@@ -60,6 +60,7 @@ func TestBuildProxyConfig_WiresSettings(t *testing.T) {
 		AllowMD5Auth:                 true,
 		AllowInsecureBackendPassword: true,
 		ShuntAsServiceAccount:        true,
+		BackendAuthStrict:            true,
 		BackendDialTimeout:           3 * time.Second,
 		BackendStartupTimeout:        7 * time.Second,
 		ProxyProtocolTrustedCIDRs:    cidrs,
@@ -105,6 +106,7 @@ func TestBuildProxyConfig_WiresSettings(t *testing.T) {
 		{"AllowMD5Auth", got.AllowMD5Auth, true},
 		{"AllowInsecureBackendPassword", got.AllowInsecureBackendPassword, true},
 		{"ShuntAsServiceAccount", got.ShuntAsServiceAccount, true},
+		{"BackendAuthStrict", got.BackendAuthStrict, true},
 		{"BackendDialTimeout", got.BackendDialTimeout, 3 * time.Second},
 		{"BackendStartupTimeout", got.BackendStartupTimeout, 7 * time.Second},
 		{"AnalysisFailClosed", got.AnalysisFailClosed, true},
@@ -179,6 +181,7 @@ func TestLogSecurityWarnings(t *testing.T) {
 			sslMode: "verify-full",
 			want: []string{
 				"OIDC_ALLOWED_DATABASES not set",
+				"OIDC_ALLOWED_ROLES not set",
 				"ALLOW_JWT_WITHOUT_TLS=true",
 				"OIDC_ALLOW_HTTP_DISCOVERY=true",
 				"JWT users share the backend service role",
@@ -187,15 +190,22 @@ func TestLogSecurityWarnings(t *testing.T) {
 		},
 		{
 			name:     "per-user roles and an allowlist",
-			cfg:      config.Config{AuthEnabled: true, OIDCRoleClaim: "groups", OIDCAllowedDatabases: []string{"app"}, TLSEnabled: true, MaskingEnabled: true},
+			cfg:      config.Config{AuthEnabled: true, OIDCRoleClaim: "groups", OIDCAllowedDatabases: []string{"app"}, OIDCAllowedRoles: []string{"analyst"}, TLSEnabled: true, MaskingEnabled: true},
 			sslMode:  "verify-ca",
-			dontWant: []string{"share the backend service role", "OIDC_ALLOWED_DATABASES", "ALLOW_JWT_WITHOUT_TLS", "OIDC_ALLOW_HTTP_DISCOVERY"},
+			dontWant: []string{"share the backend service role", "OIDC_ALLOWED_DATABASES", "OIDC_ALLOWED_ROLES", "ALLOW_JWT_WITHOUT_TLS", "OIDC_ALLOW_HTTP_DISCOVERY"},
 		},
 		{
 			name:    "fail-closed analysis",
 			cfg:     config.Config{AnalysisEnabled: true, AnalysisFailureMode: config.AnalysisFailClosed},
 			sslMode: "require",
 			want:    []string{"ANALYSIS_FAILURE_MODE=closed", "authentication is disabled", "client TLS is disabled", "masking is disabled", "certificate is NOT verified"},
+		},
+		{
+			name:     "shunt node TLS and identity",
+			cfg:      config.Config{Mode: config.ModeShunt, ShuntNodeURL: "postgres://s@shunt:5432/db?sslmode=prefer", ShuntAsServiceAccount: true},
+			sslMode:  "verify-full",
+			want:     []string{"shunt node sslmode=prefer", "SHUNT_RUN_AS_SERVICE_ACCOUNT=true"},
+			dontWant: []string{"backend sslmode"},
 		},
 		{
 			name:     "fail-closed setting ignored without analysis",
