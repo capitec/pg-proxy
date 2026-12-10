@@ -4,7 +4,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -26,8 +28,12 @@ import (
 type awsConfig = aws.Config
 
 func main() {
-	// Load .env file if it exists
-	_ = godotenv.Load()
+	// Load .env file if it exists. A missing file is normal; any other
+	// failure is reported on stderr (stdout carries only the token) and the
+	// process environment is used as is.
+	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "Warning: .env not loaded: %v\n", err)
+	}
 
 	// Load configuration
 	cfg, err := config.LoadFromEnv()
