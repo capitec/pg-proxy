@@ -143,7 +143,11 @@ func (p *CachePool) GetCacheForDatabase(ctx context.Context, dbName string) (*Ca
 		if r.Err != nil {
 			return nil, r.Err
 		}
-		return r.Val.(*Cache), nil
+		c, ok := r.Val.(*Cache)
+		if !ok {
+			return nil, fmt.Errorf("metadata load for %s returned %T, not *Cache", dbName, r.Val)
+		}
+		return c, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
