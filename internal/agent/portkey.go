@@ -45,8 +45,11 @@ func createHeaders(apiKey, virtualKey string, metadata map[string]any) map[strin
 		h["x-portkey-virtual-key"] = virtualKey
 	}
 	if len(metadata) > 0 {
-		b, _ := json.Marshal(metadata)
-		h["x-portkey-metadata"] = string(b)
+		if b, err := json.Marshal(metadata); err != nil {
+			slog.Warn("portkey: metadata header not sent", "error", err)
+		} else {
+			h["x-portkey-metadata"] = string(b)
+		}
 	}
 	return h
 }
@@ -96,7 +99,11 @@ func NewPortkeyClient(cfg *config.Config) (*PortkeyClient, error) {
 // file at that path so the client can verify TLS certificates signed by a
 // private/internal CA.
 func newHTTPClient(caCertPath string) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, fmt.Errorf("http.DefaultTransport is %T, not *http.Transport", http.DefaultTransport)
+	}
+	transport := base.Clone()
 
 	if caCertPath != "" {
 		pemData, err := os.ReadFile(caCertPath)

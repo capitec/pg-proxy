@@ -131,22 +131,22 @@ func (t *RedshiftTools) GetToolDefinitions() []ToolDefinition {
 func (t *RedshiftTools) CallTool(ctx context.Context, name string, args map[string]any) (string, error) {
 	switch name {
 	case "get_schema":
-		table, _ := args["table"].(string)
+		table := stringArg(args, "table")
 		return t.getSchema(table)
 	case "get_distribution_keys":
-		table, _ := args["table"].(string)
+		table := stringArg(args, "table")
 		return t.getDistributionKeys(table)
 	case "get_sort_keys":
-		table, _ := args["table"].(string)
+		table := stringArg(args, "table")
 		return t.getSortKeys(table)
 	case "get_table_skew":
-		table, _ := args["table"].(string)
+		table := stringArg(args, "table")
 		return t.getTableSkew(table)
 	case "get_table_stats":
-		table, _ := args["table"].(string)
+		table := stringArg(args, "table")
 		return t.getTableStats(table)
 	case "explain_query":
-		query, _ := args["query"].(string)
+		query := stringArg(args, "query")
 		return t.explainQuery(ctx, query)
 	default:
 		return "", fmt.Errorf("unknown tool: %s", name)

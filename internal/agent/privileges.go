@@ -34,7 +34,10 @@ func WithClientRole(ctx context.Context, role string) context.Context {
 
 // ClientRole returns the role set by WithClientRole, or "".
 func ClientRole(ctx context.Context) string {
-	r, _ := ctx.Value(clientRoleKey{}).(string)
+	r, ok := ctx.Value(clientRoleKey{}).(string)
+	if !ok {
+		return ""
+	}
 	return r
 }
 
@@ -189,9 +192,9 @@ func queryRelations(query string) (rels, cteShadowed []string, err error) {
 					}
 				case "RangeVar":
 					if m, ok := child.(map[string]any); ok {
-						cat, _ := m["catalogname"].(string)
-						schema, _ := m["schemaname"].(string)
-						name, _ := m["relname"].(string)
+						cat := stringArg(m, "catalogname")
+						schema := stringArg(m, "schemaname")
+						name := stringArg(m, "relname")
 						found = append(found, rv{cat, schema, name})
 					}
 				}
