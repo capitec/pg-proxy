@@ -166,8 +166,40 @@ func approvalCacheKey(database, query string) string {
 // FROM or in the select list.
 //
 // Parameters ($1) are not values here: a prepared statement's LIMIT $1 is
-// bound later and is not part of the key.
+// bound later. approvalKeyParams finds those, so they can be analysed at Bind.
 func approvalKeyLiterals(query string) ([]string, error) {
+	w, err := walkApprovalKey(query)
+	if err != nil {
+		return nil, err
+	}
+	return w.literals, nil
+}
+
+// keyParam is a parameter ($n) where approvalKeyLiterals would record a
+// constant: its bound value changes how much work the query does.
+type keyParam struct {
+	number   int  // n in $n
+	location int  // byte offset of the '$' in the query text
+	rowCount bool // the whole LIMIT, OFFSET or FETCH FIRST value, alone or cast
+}
+
+// approvalKeyParams returns the parameters of query in the positions
+// approvalKeyLiterals records constants from. A query that does not parse
+// has none.
+func approvalKeyParams(query string) []keyParam {
+	w, err := walkApprovalKey(query)
+	if err != nil {
+		return nil
+	}
+	return w.params
+}
+
+type keyWalk struct {
+	literals []string
+	params   []keyParam
+}
+
+func walkApprovalKey(query string) (*keyWalk, error) {
 	tree, err := pg_query.ParseToJSON(query)
 	if err != nil {
 		return nil, err
@@ -178,37 +210,43 @@ func approvalKeyLiterals(query string) ([]string, error) {
 	if err := dec.Decode(&root); err != nil {
 		return nil, err
 	}
-	var out []string
-	collectKeyLiterals(root, false, false, &out)
-	return out, nil
+	w := &keyWalk{}
+	w.walk(root, false, false)
+	return w, nil
 }
 
-// collectKeyLiterals walks a pg_query JSON tree in sorted-key order and
-// records every A_Const, without its location, found inside a LIMIT/OFFSET
-// expression, a RangeFunction (a function call in FROM), or a function call
-// in a select list. Without the catalog it cannot tell which functions return
-// sets, so every function call in a select list counts.
+// walk visits a pg_query JSON tree in sorted-key order and records every
+// A_Const (without its location) and every ParamRef found inside a
+// LIMIT/OFFSET expression, a RangeFunction (a function call in FROM), or a
+// function call in a select list. Without the catalog it cannot tell which
+// functions return sets, so every function call in a select list counts.
 //
 // inTarget is set within a select list and cleared at each nested SELECT, so
 // a subquery's WHERE literals are not recorded just because the subquery sits
 // in a select list.
-func collectKeyLiterals(node any, capture, inTarget bool, out *[]string) {
+func (w *keyWalk) walk(node any, capture, inTarget bool) {
 	switch n := node.(type) {
 	case []any:
 		for _, item := range n {
-			collectKeyLiterals(item, capture, inTarget, out)
+			w.walk(item, capture, inTarget)
 		}
 	case map[string]any:
-		if c, ok := n["A_Const"].(map[string]any); ok && capture {
-			v := make(map[string]any, len(c))
-			for k, val := range c {
-				if k != "location" {
-					v[k] = val
+		if capture {
+			if c, ok := n["A_Const"].(map[string]any); ok {
+				v := make(map[string]any, len(c))
+				for k, val := range c {
+					if k != "location" {
+						v[k] = val
+					}
 				}
+				b, _ := json.Marshal(v) // map keys are sorted
+				w.literals = append(w.literals, string(b))
+				return
 			}
-			b, _ := json.Marshal(v) // map keys are sorted
-			*out = append(*out, string(b))
-			return
+			if pr, ok := n["ParamRef"].(map[string]any); ok {
+				w.addParam(pr, false)
+				return
+			}
 		}
 		keys := make([]string, 0, len(n))
 		for k := range n {
@@ -218,7 +256,13 @@ func collectKeyLiterals(node any, capture, inTarget bool, out *[]string) {
 		for _, k := range keys {
 			c, t := capture, inTarget
 			switch k {
-			case "limitCount", "limitOffset", "RangeFunction":
+			case "limitCount", "limitOffset":
+				if pr := rowCountParam(n[k]); pr != nil {
+					w.addParam(pr, true)
+					continue
+				}
+				c = true
+			case "RangeFunction":
 				c = true
 			case "targetList":
 				t = true
@@ -227,9 +271,26 @@ func collectKeyLiterals(node any, capture, inTarget bool, out *[]string) {
 			case "SelectStmt":
 				t = false
 			}
-			collectKeyLiterals(n[k], c, t, out)
+			w.walk(n[k], c, t)
 		}
 	}
+}
+
+func (w *keyWalk) addParam(pr map[string]any, rowCount bool) {
+	num, _ := pr["number"].(json.Number).Int64()
+	loc, _ := pr["location"].(json.Number).Int64()
+	w.params = append(w.params, keyParam{number: int(num), location: int(loc), rowCount: rowCount})
+}
+
+// rowCountParam returns the ParamRef when a LIMIT or OFFSET value is a
+// parameter on its own ($1) or cast ($1::int).
+func rowCountParam(node any) map[string]any {
+	n, _ := node.(map[string]any)
+	if tc, ok := n["TypeCast"].(map[string]any); ok {
+		n, _ = tc["arg"].(map[string]any)
+	}
+	pr, _ := n["ParamRef"].(map[string]any)
+	return pr
 }
 
 // normalizeInClauses replaces variable-length IN clause placeholders with a single marker
