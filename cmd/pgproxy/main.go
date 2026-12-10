@@ -256,6 +256,8 @@ func buildProxyConfig(cfg *config.Config, c proxyComponents) proxy.Config {
 		ShuntTLSConfig:               shuntTLSConfig,
 		RequireClientTLS:             cfg.RequireClientTLS,
 		MaxConnsPerIPPerMin:          cfg.MaxConnsPerIPPerMin,
+		MaxPreAuthConns:              cfg.MaxPreAuthConns,
+		MaxConnsPerIP:                cfg.MaxConnsPerIP,
 		MaxMessageSize:               uint32(cfg.MaxMessageSizeMB) * 1024 * 1024, //nolint:gosec // G115: config validation bounds MAX_MESSAGE_SIZE_MB to 1..1024
 		StoreRawQuery:                cfg.StoreRawQuery,
 		AllowMD5Auth:                 cfg.AllowMD5Auth,

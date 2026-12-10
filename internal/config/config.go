@@ -350,6 +350,13 @@ type Config struct {
 	// 0 disables the limit. Configured via MAX_CONNS_PER_IP_PER_MIN (default: 60).
 	MaxConnsPerIPPerMin int
 
+	// MaxPreAuthConns (MAX_PREAUTH_CONNS) caps connections that have not
+	// finished authenticating (0: half of the 1000-connection limit).
+	MaxPreAuthConns int
+	// MaxConnsPerIP (MAX_CONNS_PER_IP) caps open connections from one client
+	// address, an IPv6 /64 counting as one (0: no limit, the default).
+	MaxConnsPerIP int
+
 	// BackendDialTimeout bounds the TCP connect to the backend or shunt node.
 	// Configured via BACKEND_DIAL_TIMEOUT (default: 10s).
 	BackendDialTimeout time.Duration
@@ -574,6 +581,8 @@ func LoadFromEnv() (*Config, error) {
 		RequireBackendTLS:            env.boolean("REQUIRE_BACKEND_TLS", false),
 		BackendCAPath:                os.Getenv("PG_BACKEND_CA_PATH"),
 		MaxConnsPerIPPerMin:          env.integer("MAX_CONNS_PER_IP_PER_MIN", 60),
+		MaxPreAuthConns:              env.integer("MAX_PREAUTH_CONNS", 0),
+		MaxConnsPerIP:                env.integer("MAX_CONNS_PER_IP", 0),
 		BackendDialTimeout:           env.duration("BACKEND_DIAL_TIMEOUT", 10*time.Second),
 		MetadataMaxDatabases:         env.integer("METADATA_MAX_DATABASES", 1000),
 		BackendStartupTimeout:        env.duration("BACKEND_STARTUP_TIMEOUT", 30*time.Second),

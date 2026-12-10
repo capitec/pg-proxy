@@ -213,9 +213,15 @@ type Proxy struct {
 	analysisFailClosed    bool          // refuse queries when LLM analysis fails
 
 	// Connection limiting
-	connMu      sync.Mutex
-	activeConns int
-	maxConns    int
+	connMu       sync.Mutex
+	activeConns  int
+	maxConns     int
+	preAuthConns int            // connections not yet authenticated
+	maxPreAuth   int            // MAX_PREAUTH_CONNS (0: half of maxConns)
+	connsPerIP   map[string]int // open connections per client address
+	// maxConnsPerIP (MAX_CONNS_PER_IP) caps open connections per client
+	// address (0: no limit).
+	maxConnsPerIP int
 
 	// Per-IP rate limiting (IPT-012)
 	ipLimiterMu     sync.Mutex
@@ -261,6 +267,8 @@ type Config struct {
 	BackendTLSConfig             *tls.Config   // TLS configuration for backend connections (optional)
 	ShuntTLSConfig               *tls.Config   // TLS configuration for shunt connections (optional)
 	MaxConnsPerIPPerMin          int           // Max new connections per source IP per minute (0 = disabled)
+	MaxPreAuthConns              int           // Max connections authenticating at once (0 = half the connection limit)
+	MaxConnsPerIP                int           // Max open connections per source IP (0 = no limit)
 	MaxMessageSize               uint32        // Max PostgreSQL message size in bytes (0 = use defaultMaxMessageSize)
 	StoreRawQuery                bool          // Store raw SQL in reporter/cache (default: fingerprint only)
 	AllowMD5Auth                 bool          // Allow MD5 password authentication (deprecated, default: false)
@@ -305,6 +313,8 @@ func New(cfg Config) *Proxy {
 		maxConns:                     maxConcurrentConnections,
 		ipLimiters:                   make(map[string]*ipLimiterEntry),
 		maxConnsPerIPpm:              cfg.MaxConnsPerIPPerMin,
+		maxPreAuth:                   cfg.MaxPreAuthConns,
+		maxConnsPerIP:                cfg.MaxConnsPerIP,
 		maxMessageSize:               cfg.MaxMessageSize,
 		storeRawQuery:                cfg.StoreRawQuery,
 		allowMD5Auth:                 cfg.AllowMD5Auth,
@@ -799,10 +809,37 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	}
 	defer p.releaseConnection()
 
+	ipKey, ok := p.acquireIPSlot(clientAddr)
+	if !ok {
+		slog.Warn("connection rejected: too many open connections from this address", "client", clientAddr, "max", p.maxConnsPerIP)
+		writeBestEffort(clientConn, createAuthErrorResponse("connection limit exceeded", "Too many open connections from your IP"))
+		return
+	}
+	defer p.releaseIPSlot(ipKey)
+
+	// Unauthenticated connections get only part of the slots, so clients
+	// that never log in cannot lock everyone else out.
+	if !p.acquirePreAuth() {
+		slog.Warn("connection rejected: too many connections authenticating", "client", clientAddr, "max", p.preAuthLimit())
+		writeBestEffort(clientConn, createAuthErrorResponse("connection limit exceeded", "Too many connections are logging in, please try again later"))
+		return
+	}
+	preAuth := true
+	endPreAuth := func() {
+		if preAuth {
+			preAuth = false
+			p.releasePreAuth()
+		}
+	}
+	defer endPreAuth()
+
 	slog.Debug("new connection", "client", clientAddr, "mode", p.mode, "active_conns", p.activeConnCount())
 
-	// Set authentication timeout to prevent slowloris attacks
-	noteDeadlineErr(clientConn.SetDeadline(time.Now().Add(authTimeout)))
+	// Set authentication timeout to prevent slowloris attacks: the startup
+	// must begin within preStartupTimeout, and authentication end within
+	// authTimeout.
+	connStart := time.Now()
+	noteDeadlineErr(clientConn.SetDeadline(connStart.Add(preStartupTimeout)))
 
 	// Handle SSL negotiation
 	var err error
@@ -830,6 +867,7 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 		p.forwardCancel(cancelKey)
 		return
 	}
+	noteDeadlineErr(clientConn.SetDeadline(connStart.Add(authTimeout)))
 
 	// If JWT authentication is enabled, authenticate first before connecting to backend
 	var authSession AuthSession
@@ -901,6 +939,7 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	}
 
 	slog.Debug("authentication complete", "client", clientAddr, "database", clientDatabase)
+	endPreAuth()
 	defer p.backendKeys.Delete(clientConn)
 	if p.mode == config.ModeShunt {
 		defer p.registerCancelRoute(clientConn)()
