@@ -175,6 +175,7 @@ type shuntRouter struct {
 
 	stmts      map[string]*shuntStatement
 	sqlStmts   map[string]shuntNode // statements prepared with SQL PREPARE, by node
+	prepared   *preparedSet         // statement texts, for analysing EXECUTE
 	pinned     bool
 	batchNode  shuntNode
 	batchEntry *pendingReply
@@ -426,22 +427,38 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 	case *pgproto3.Query:
 		slog.Debug("client query (shunt mode)", "query", m.String)
 		ops := sqlStatementOps(m.String)
+		// An EXECUTE is analysed as its statement's query with its values.
+		analysed, expanded, complete := r.prepared.expand(m.String)
+		// A query whose only statement operations are EXECUTEs of known
+		// statements can run as that text on any node: the node its
+		// analysis chooses. Anything else runs where its statements are.
+		rewritable := expanded && complete && onlyExecutes(ops)
 		var force *shuntNode
-		if sn, found, conflict := r.sqlQueryNode(ops); conflict {
-			return r.refuse(msg, createErrorResponse("query uses prepared statements on both nodes",
-				"In shunt mode, a prepared statement runs only on the node it was prepared on.",
-				"Use the statements in separate queries"))
-		} else if found {
-			force = &sn
+		if !rewritable {
+			if sn, found, conflict := r.sqlQueryNode(ops); conflict {
+				return r.refuse(msg, createErrorResponse("query uses prepared statements on both nodes",
+					"In shunt mode, a prepared statement runs only on the node it was prepared on.",
+					"Use the statements in separate queries"))
+			} else if found {
+				force = &sn
+			}
 		}
-		n, ok, alive := r.route(msg, m.String, r.analyse(m.String), force)
+		n, ok, alive := r.route(msg, analysed, r.analyse(analysed), force)
 		if !ok {
 			return alive
 		}
 		if name, taken := r.sqlNameTaken(ops, n); taken {
 			return r.refuse(msg, duplicateStatementError(name))
 		}
-		fwd, maskErr := r.p.maskMessage(msg, m.String)
+		send := m
+		if rewritable {
+			if held, found, conflict := r.sqlQueryNode(ops); conflict || !found || held != n {
+				slog.Info("running EXECUTE as its statement's query on the node its analysis chose",
+					"node", n.String(), "fingerprint", fingerprintQuery(analysed))
+				send = &pgproto3.Query{String: analysed}
+			}
+		}
+		fwd, maskErr := r.p.maskMessage(send, send.String)
 		if maskErr != nil {
 			return r.refuse(msg, maskingErrorResponse(maskErr))
 		}
@@ -451,6 +468,7 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 		// A simple Query destroys the unnamed statement.
 		r.forget("", fastNode, "")
 		r.applySQLOps(ops, n)
+		r.prepared.applyQuery(m.String)
 		r.end(nil)
 		return r.write(n, fwd)
 
@@ -487,6 +505,7 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 			return false
 		}
 		r.forget(m.Name, n, m.Name)
+		r.prepared.recordParse(m.Name, m.Query)
 		r.stmts[m.Name] = &shuntStatement{
 			parse: parse,
 			bound: bound,
@@ -595,6 +614,7 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 			}
 		}
 		r.forget(m.Name, n, name)
+		r.prepared.forget(m.Name)
 		return r.write(n, &pgproto3.Close{ObjectType: 'S', Name: name})
 
 	case *pgproto3.Sync:

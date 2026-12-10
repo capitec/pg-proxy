@@ -2010,6 +2010,9 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 		// the unnamed statement). Updated only when a Parse or Close reaches
 		// the backend, so it mirrors what a Bind will run.
 		bindAnalysed := map[string]*boundStatement{}
+		// Statements an SQL EXECUTE can name, so it is analysed as the
+		// statement's query with its values (see preparedSet).
+		prepared := newPreparedSet()
 		// refuse answers msg with errResp, in its place among the backend's
 		// replies (see replyOrder).
 		refuse := func(msg pgproto3.FrontendMessage, errResp []byte) bool {
@@ -2075,7 +2078,11 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			case *pgproto3.Query:
 				slog.Debug("client query", "database", database, "query", m.String)
 				query = m.String
-				approved, r, d, h, llm := p.analyzeQuery(database, query, clientIP, username, analysisRole)
+				analysed := query
+				if text, expanded, _ := prepared.expand(query); expanded {
+					analysed = text
+				}
+				approved, r, d, h, llm := p.analyzeQuery(database, analysed, clientIP, username, analysisRole)
 				llmLatency = llm
 				if !approved {
 					blocked = true
@@ -2196,15 +2203,19 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			}
 
 			switch m := msg.(type) {
+			case *pgproto3.Query:
+				prepared.applyQuery(m.String)
 			case *pgproto3.Parse:
 				if parsed != nil {
 					bindAnalysed[m.Name] = parsed
 				} else {
 					delete(bindAnalysed, m.Name)
 				}
+				prepared.recordParse(m.Name, m.Query)
 			case *pgproto3.Close:
 				if m.ObjectType == 'S' {
 					delete(bindAnalysed, m.Name)
+					prepared.forget(m.Name)
 				}
 			}
 
@@ -2530,6 +2541,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 			closeDone: closeDone,
 			stmts:     map[string]*shuntStatement{},
 			sqlStmts:  map[string]shuntNode{},
+			prepared:  newPreparedSet(),
 		}
 		for {
 			msg, err := client.Receive()
