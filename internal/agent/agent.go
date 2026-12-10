@@ -19,6 +19,11 @@ type PostgreSQLAgent struct {
 	// sendRawQuery sends query text and tool output to the LLM verbatim
 	// (LLM_SEND_RAW_QUERY=true). By default constants are stripped.
 	sendRawQuery bool
+
+	// clientPrivileges limits the analysis tools to what the client's own
+	// database role may read (ANALYSIS_CLIENT_PRIVILEGES, on by default).
+	// The role comes from WithClientRole on the analysis context.
+	clientPrivileges bool
 }
 
 // NewPostgreSQLAgent creates a new PostgreSQL query analysis agent
@@ -36,10 +41,11 @@ func NewPostgreSQLAgent(ctx context.Context, db *sql.DB, cachePool *metadata.Cac
 	}
 
 	return &PostgreSQLAgent{
-		llm:          llm,
-		db:           db,
-		cachePool:    cachePool,
-		sendRawQuery: cfg.LLMSendRawQuery,
+		llm:              llm,
+		db:               db,
+		cachePool:        cachePool,
+		sendRawQuery:     cfg.LLMSendRawQuery,
+		clientPrivileges: cfg.AnalysisClientPrivileges,
 	}, nil
 }
 
@@ -50,13 +56,21 @@ func (s *PostgreSQLAgent) WithRawQuery(sendRaw bool) *PostgreSQLAgent {
 	return s
 }
 
+// WithClientPrivileges sets whether the analysis tools are limited to the
+// relations and columns the client's role may read.
+func (s *PostgreSQLAgent) WithClientPrivileges(on bool) *PostgreSQLAgent {
+	s.clientPrivileges = on
+	return s
+}
+
 // NewPostgreSQLAgentWithDeps creates an agent with injected dependencies (for testing)
 // db and cachePool can be nil for simple unit tests that don't exercise metadata lookups
 func NewPostgreSQLAgentWithDeps(llm Converser, db *sql.DB, cachePool *metadata.CachePool) *PostgreSQLAgent {
 	return &PostgreSQLAgent{
-		llm:       llm,
-		db:        db,
-		cachePool: cachePool,
+		llm:              llm,
+		db:               db,
+		cachePool:        cachePool,
+		clientPrivileges: true,
 	}
 }
 
@@ -204,6 +218,9 @@ func (s *PostgreSQLAgent) AnalyzeQuery(ctx context.Context, database string, que
 	}
 	tools.redact = !s.sendRawQuery
 	tools.original = query
+	if role := ClientRole(ctx); role != "" && s.clientPrivileges {
+		tools.access = newRelationAccess(dbConn, role)
+	}
 	toolDefs := tools.GetToolDefinitions()
 
 	// Build initial message

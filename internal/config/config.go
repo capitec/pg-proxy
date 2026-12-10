@@ -416,6 +416,14 @@ type Config struct {
 	// literals redacted. Configured via LLM_SEND_RAW_QUERY=true.
 	LLMSendRawQuery bool
 
+	// AnalysisClientPrivileges limits the analysis tools (catalog lookups and
+	// EXPLAIN, which run as the service account) to the relations and columns
+	// the client's own database role may SELECT, so the LLM and the verdict
+	// text never describe objects the client cannot read. Applies when the
+	// client connects as its own role (password mode) or JWT mode maps users
+	// to roles. On by default. Configured via ANALYSIS_CLIENT_PRIVILEGES.
+	AnalysisClientPrivileges bool
+
 	// ReporterRetentionDays deletes reporter rows (query_issues and
 	// query_metrics) older than this many days, checked periodically.
 	// 0 (default) keeps everything. Configured via REPORTER_RETENTION_DAYS.
@@ -542,14 +550,15 @@ func LoadFromEnv() (*Config, error) {
 		// Query Filter
 		QueryFilterPatterns: splitAndTrim(os.Getenv("QUERY_FILTER_PATTERNS")),
 		// Portkey
-		PortkeyBaseURL:    getEnvOrDefault("PORTKEY_BASE_URL", "https://ai.portky.prd-plspla.asgard.capi/"),
-		PortkeyAPIKey:     os.Getenv("PORTKEY_API_KEY"),
-		PortkeyVirtualKey: os.Getenv("PORTKEY_VIRTUAL_KEY"),
-		PortkeyUser:       getEnvOrDefault("PORTKEY_USER", "pgproxy"),
-		PortkeyModelID:    getEnvOrDefault("PORTKEY_MODEL_ID", ""),
-		PortkeyCACertPath: getEnvOrDefault("PORTKEY_CA_CERT_PATH", "asgard.capi.pem"),
-		PortkeyAllowHTTP:  env.boolean("PORTKEY_ALLOW_HTTP", false),
-		LLMSendRawQuery:   env.boolean("LLM_SEND_RAW_QUERY", false),
+		PortkeyBaseURL:           getEnvOrDefault("PORTKEY_BASE_URL", "https://ai.portky.prd-plspla.asgard.capi/"),
+		PortkeyAPIKey:            os.Getenv("PORTKEY_API_KEY"),
+		PortkeyVirtualKey:        os.Getenv("PORTKEY_VIRTUAL_KEY"),
+		PortkeyUser:              getEnvOrDefault("PORTKEY_USER", "pgproxy"),
+		PortkeyModelID:           getEnvOrDefault("PORTKEY_MODEL_ID", ""),
+		PortkeyCACertPath:        getEnvOrDefault("PORTKEY_CA_CERT_PATH", "asgard.capi.pem"),
+		PortkeyAllowHTTP:         env.boolean("PORTKEY_ALLOW_HTTP", false),
+		LLMSendRawQuery:          env.boolean("LLM_SEND_RAW_QUERY", false),
+		AnalysisClientPrivileges: env.boolean("ANALYSIS_CLIENT_PRIVILEGES", true),
 		// Reporter retention
 		ReporterRetentionDays: env.integer("REPORTER_RETENTION_DAYS", 0),
 	}

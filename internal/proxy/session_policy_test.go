@@ -388,15 +388,15 @@ func (failingAgent) Close() error                                 { return nil }
 
 func TestAnalysisFailureMode(t *testing.T) {
 	open := New(Config{Mode: config.ModeBlocking, Analyzer: failingAgent{}})
-	if ok, _, _, _, _ := open.analyzeQuery("db", "SELECT * FROM orders", "", ""); !ok {
+	if ok, _, _, _, _ := open.analyzeQuery("db", "SELECT * FROM orders", "", "", ""); !ok {
 		t.Fatal("open mode must allow a query when analysis fails")
 	}
 	closed := New(Config{Mode: config.ModeBlocking, Analyzer: failingAgent{}, AnalysisFailClosed: true})
-	if ok, reason, _, _, _ := closed.analyzeQuery("db", "SELECT * FROM orders", "", ""); ok || reason != analysisUnavailableReason {
+	if ok, reason, _, _, _ := closed.analyzeQuery("db", "SELECT * FROM orders", "", "", ""); ok || reason != analysisUnavailableReason {
 		t.Fatalf("closed mode: ok=%v reason=%q", ok, reason)
 	}
 	shunt := New(Config{Mode: config.ModeShunt, Analyzer: failingAgent{}, AnalysisFailClosed: true})
-	if ok, shunted, _ := shunt.analyzeQueryShunt("db", "SELECT * FROM orders", "", ""); ok || shunted {
+	if ok, shunted, _ := shunt.analyzeQueryShunt("db", "SELECT * FROM orders", "", "", ""); ok || shunted {
 		t.Fatalf("closed mode (shunt): approved=%v shunted=%v", ok, shunted)
 	}
 }

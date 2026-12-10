@@ -114,6 +114,7 @@ Key configuration options:
 | `MAX_SESSION_LIFETIME` | Close a JWT session after this long (e.g. `8h`), or at token expiry if sooner. `0` = at token expiry | `0` |
 | `MASKING_UNSAFE_MODE` | `allow`: forward a query masking cannot prove safe and log `masking_unverified`. `refuse`: reject it | `allow` |
 | `ANALYSIS_FAILURE_MODE` | `open`: allow a query when LLM analysis fails or times out. `closed`: refuse it | `open` |
+| `ANALYSIS_CLIENT_PRIVILEGES` | Limit the analysis tools (catalog lookups and EXPLAIN, run as the service account) to the tables and columns the client's own role may `SELECT`. Applies in password mode and to JWT users mapped to roles. A cached verdict's text is shown only to the role it was analysed for | `true` |
 
 ### Valkey cache
 

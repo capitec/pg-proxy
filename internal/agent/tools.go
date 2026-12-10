@@ -28,6 +28,9 @@ type PostgreSQLTools struct {
 	// normalized form; when it asks to explain a query of the same shape,
 	// the original is explained instead and the plan is redacted.
 	original string
+	// access, when set, limits every tool to relations and columns the
+	// client's database role may SELECT (see privileges.go).
+	access *relationAccess
 }
 
 // maxListedObjects caps tool results that list the whole catalog (a table
@@ -144,17 +147,17 @@ func (t *PostgreSQLTools) CallTool(ctx context.Context, name string, args map[st
 	switch name {
 	case "get_schema":
 		table, _ := args["table"].(string)
-		return t.getSchema(table)
+		return t.getSchema(ctx, table)
 	case "get_indexes":
 		table, _ := args["table"].(string)
-		return t.getIndexes(table)
+		return t.getIndexes(ctx, table)
 	case "get_table_stats":
 		table, _ := args["table"].(string)
-		return t.getTableStats(table)
+		return t.getTableStats(ctx, table)
 	case "get_column_stats":
 		table, _ := args["table"].(string)
 		column, _ := args["column"].(string)
-		return t.getColumnStats(table, column)
+		return t.getColumnStats(ctx, table, column)
 	case "get_pg_settings":
 		if t.db == nil {
 			return "", fmt.Errorf("no database connection available")
@@ -181,7 +184,36 @@ func (t *PostgreSQLTools) normalizeTableKey(table string) string {
 	return table
 }
 
-func (t *PostgreSQLTools) getSchema(table string) (string, error) {
+// visibleKeys filters "schema.table" keys to those the client's role may read.
+// With no access check configured every key is visible.
+func (t *PostgreSQLTools) visibleKeys(ctx context.Context, keys []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(keys))
+	if t.access == nil {
+		for _, k := range keys {
+			out[k] = true
+		}
+		return out, nil
+	}
+	rels := make([]string, len(keys))
+	for i, k := range keys {
+		rels[i] = keyRelName(k)
+	}
+	vis, err := t.access.tablesVisible(ctx, rels)
+	if err != nil {
+		return nil, err
+	}
+	for i, k := range keys {
+		out[k] = vis[rels[i]]
+	}
+	return out, nil
+}
+
+// keyVisible reports whether one table key is visible to the client's role.
+func (t *PostgreSQLTools) keyVisible(ctx context.Context, key string) bool {
+	return t.access == nil || t.access.tableVisible(ctx, keyRelName(key))
+}
+
+func (t *PostgreSQLTools) getSchema(ctx context.Context, table string) (string, error) {
 	if t.cache == nil {
 		return "", fmt.Errorf("metadata cache not available")
 	}
@@ -190,6 +222,23 @@ func (t *PostgreSQLTools) getSchema(table string) (string, error) {
 		// List table names only, capped: a full catalog dump is neither
 		// needed nor acceptable to send to the LLM.
 		tables := t.cache.GetAllTables()
+		if t.access != nil {
+			keys := make([]string, len(tables))
+			for i, tbl := range tables {
+				keys[i] = tbl.Schema + "." + tbl.Name
+			}
+			vis, err := t.visibleKeys(ctx, keys)
+			if err != nil {
+				return "", err
+			}
+			kept := tables[:0:0]
+			for i, tbl := range tables {
+				if vis[keys[i]] {
+					kept = append(kept, tbl)
+				}
+			}
+			tables = kept
+		}
 		sort.Slice(tables, func(i, j int) bool {
 			return tables[i].Schema+"."+tables[i].Name < tables[j].Schema+"."+tables[j].Name
 		})
@@ -206,11 +255,32 @@ func (t *PostgreSQLTools) getSchema(table string) (string, error) {
 
 	key := t.normalizeTableKey(table)
 	tbl := t.cache.GetTable(key)
-	if tbl == nil {
+	if tbl == nil || !t.keyVisible(ctx, key) {
 		return "", fmt.Errorf("table not found: %s", table)
 	}
 
-	return toJSON(t.tableToMap(tbl))
+	m := t.tableToMap(tbl)
+	if t.access != nil {
+		// Drop columns the role may not read.
+		names := make([]string, len(tbl.Columns))
+		for i, c := range tbl.Columns {
+			names[i] = c.Name
+		}
+		vis, err := t.access.columnsVisible(ctx, keyRelName(key), names)
+		if err != nil {
+			return "", err
+		}
+		if cols, ok := m["columns"].([]map[string]any); ok {
+			kept := make([]map[string]any, 0, len(cols))
+			for i, c := range cols {
+				if i < len(names) && vis[names[i]] {
+					kept = append(kept, c)
+				}
+			}
+			m["columns"] = kept
+		}
+	}
+	return toJSON(m)
 }
 
 func (t *PostgreSQLTools) tableToMap(tbl *metadata.Table) map[string]any {
@@ -243,7 +313,7 @@ func (t *PostgreSQLTools) catalogExpr(expr string) string {
 	return cleanText(expr)
 }
 
-func (t *PostgreSQLTools) getIndexes(table string) (string, error) {
+func (t *PostgreSQLTools) getIndexes(ctx context.Context, table string) (string, error) {
 	if t.cache == nil {
 		return "", fmt.Errorf("metadata cache not available")
 	}
@@ -252,6 +322,23 @@ func (t *PostgreSQLTools) getIndexes(table string) (string, error) {
 		var all []*metadata.Index
 		for _, idxs := range t.cache.Snapshot().Indexes {
 			all = append(all, idxs...)
+		}
+		if t.access != nil {
+			keys := make([]string, len(all))
+			for i, idx := range all {
+				keys[i] = idx.Schema + "." + idx.Table
+			}
+			vis, err := t.visibleKeys(ctx, keys)
+			if err != nil {
+				return "", err
+			}
+			kept := all[:0:0]
+			for i, idx := range all {
+				if vis[keys[i]] {
+					kept = append(kept, idx)
+				}
+			}
+			all = kept
 		}
 		sort.Slice(all, func(i, j int) bool {
 			return all[i].Schema+"."+all[i].Table+"."+all[i].Name < all[j].Schema+"."+all[j].Table+"."+all[j].Name
@@ -265,7 +352,7 @@ func (t *PostgreSQLTools) getIndexes(table string) (string, error) {
 
 	key := t.normalizeTableKey(table)
 	indexes := t.cache.GetIndexes(key)
-	if indexes == nil {
+	if indexes == nil || !t.keyVisible(ctx, key) {
 		return "[]", nil
 	}
 
@@ -288,7 +375,7 @@ func (t *PostgreSQLTools) indexToMap(idx *metadata.Index) map[string]any {
 	}
 }
 
-func (t *PostgreSQLTools) getTableStats(table string) (string, error) {
+func (t *PostgreSQLTools) getTableStats(ctx context.Context, table string) (string, error) {
 	if t.cache == nil {
 		return "", fmt.Errorf("metadata cache not available")
 	}
@@ -298,6 +385,23 @@ func (t *PostgreSQLTools) getTableStats(table string) (string, error) {
 		var all []*metadata.TableStats
 		for _, stats := range t.cache.Snapshot().TableStats {
 			all = append(all, stats)
+		}
+		if t.access != nil {
+			keys := make([]string, len(all))
+			for i, st := range all {
+				keys[i] = st.Schema + "." + st.Table
+			}
+			vis, err := t.visibleKeys(ctx, keys)
+			if err != nil {
+				return "", err
+			}
+			kept := all[:0:0]
+			for i, st := range all {
+				if vis[keys[i]] {
+					kept = append(kept, st)
+				}
+			}
+			all = kept
 		}
 		sort.Slice(all, func(i, j int) bool { return all[i].RowEstimate > all[j].RowEstimate })
 		result := make([]map[string]any, 0, min(len(all), maxListedObjects))
@@ -309,7 +413,7 @@ func (t *PostgreSQLTools) getTableStats(table string) (string, error) {
 
 	key := t.normalizeTableKey(table)
 	stats := t.cache.GetTableStats(key)
-	if stats == nil {
+	if stats == nil || !t.keyVisible(ctx, key) {
 		return "", fmt.Errorf("table stats not found: %s", table)
 	}
 
@@ -334,12 +438,15 @@ func (t *PostgreSQLTools) statsToMap(stats *metadata.TableStats) map[string]any 
 	return result
 }
 
-func (t *PostgreSQLTools) getColumnStats(table, column string) (string, error) {
+func (t *PostgreSQLTools) getColumnStats(ctx context.Context, table, column string) (string, error) {
 	if t.cache == nil {
 		return "", fmt.Errorf("metadata cache not available")
 	}
 
 	key := t.normalizeTableKey(table)
+	if !t.keyVisible(ctx, key) {
+		return "", fmt.Errorf("column stats not found: %s", table)
+	}
 
 	if column == "" {
 		// Return all columns for this table
@@ -347,6 +454,9 @@ func (t *PostgreSQLTools) getColumnStats(table, column string) (string, error) {
 		prefix := key + "."
 		for colKey, stats := range t.cache.Snapshot().ColumnStats {
 			if strings.HasPrefix(colKey, prefix) {
+				if t.access != nil && !t.columnVisible(ctx, key, stats.Column) {
+					continue
+				}
 				result = append(result, t.colStatsToMap(stats))
 			}
 		}
@@ -355,11 +465,17 @@ func (t *PostgreSQLTools) getColumnStats(table, column string) (string, error) {
 
 	colKey := key + "." + column
 	stats := t.cache.GetColumnStats(colKey)
-	if stats == nil {
+	if stats == nil || (t.access != nil && !t.columnVisible(ctx, key, column)) {
 		return "", fmt.Errorf("column stats not found: %s.%s", table, column)
 	}
 
 	return toJSON(t.colStatsToMap(stats))
+}
+
+// columnVisible reports whether the client's role may read one column.
+func (t *PostgreSQLTools) columnVisible(ctx context.Context, key, column string) bool {
+	vis, err := t.access.columnsVisible(ctx, keyRelName(key), []string{column})
+	return err == nil && vis[column]
 }
 
 func (t *PostgreSQLTools) colStatsToMap(stats *metadata.ColumnStats) map[string]any {
@@ -405,6 +521,19 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		return "", fmt.Errorf("explain: begin transaction failed: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if t.access != nil {
+		// EXPLAIN only what the client's role could read itself. The
+		// original query is checked too, since it may be explained instead.
+		if err := t.access.queryVisible(ctx, query); err != nil {
+			return "", fmt.Errorf("explain: %w", err)
+		}
+		if t.original != "" && sameQueryShape(query, t.original) {
+			if err := t.access.queryVisible(ctx, t.original); err != nil {
+				return "", fmt.Errorf("explain: %w", err)
+			}
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, "SET LOCAL statement_timeout = '5s'"); err != nil {
 		return "", fmt.Errorf("explain: set timeout failed: %w", err)
