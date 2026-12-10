@@ -74,6 +74,7 @@ Key configuration options:
 | `MASKING_CONFIG_PATH` | Path to masking config | `./masking_config.yaml` |
 | `ANALYSIS_ENABLED` | Enable AI query analysis | `false` |
 | `CONFIG_GENERATOR_MODE` | Run config generator instead of proxy | `false` |
+| `CONFIG_GENERATOR_ALLOW_SAMPLE_DATA` | Config generator sends one row of real data per table to the LLM (otherwise schema only) | `false` |
 | `OIDC_AUTH` | Enable JWT/OIDC authentication | `false` |
 | `OIDC_DISCOVERY_URL` | OIDC discovery endpoint URL | - |
 | `OIDC_ISSUER_OVERRIDE` | Override expected issuer claim (for EntraID) | - |
@@ -402,9 +403,16 @@ export MASKING_CONFIG_PATH=./masking_config.yaml
 
 The generator:
 1. Scans all tables in specified schemas
-2. Queries a sample row from each table
+2. Reads their schema: column names, data types, nullability and key constraints
 3. Uses AI to identify sensitive columns
 4. Outputs YAML config with confidence comments for review
+
+By default no row data is read or sent to the LLM: the analysis uses the
+schema only, and each table in the output carries a `REVIEW` comment saying so.
+`CONFIG_GENERATOR_ALLOW_SAMPLE_DATA=true` additionally reads one row from every
+table and includes its values in the prompt, which can improve the
+classification but sends customer data (usually PII) to the LLM provider. Use
+it only where that is acceptable; the generator logs a warning when it is on.
 
 ## Load Testing
 

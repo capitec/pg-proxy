@@ -774,6 +774,7 @@ func runConfigGenerator(ctx context.Context, cfg *config.Config) {
 	slog.Info("starting config generator mode",
 		"schemas", cfg.ConfigGeneratorSchemas,
 		"output_path", cfg.MaskingConfigPath,
+		"allow_sample_data", cfg.ConfigGeneratorAllowSampleData,
 	)
 
 	if cfg.MaskingConfigPath == "" {
@@ -791,7 +792,8 @@ func runConfigGenerator(ctx context.Context, cfg *config.Config) {
 
 	// Create generator
 	generator, err := masking.NewGenerator(ctx, db, masking.GeneratorConfig{
-		Schemas: cfg.ConfigGeneratorSchemas,
+		Schemas:         cfg.ConfigGeneratorSchemas,
+		AllowSampleData: cfg.ConfigGeneratorAllowSampleData,
 	}, cfg)
 	if err != nil {
 		slog.Error("failed to create config generator", "error", err)
