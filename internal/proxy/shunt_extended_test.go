@@ -65,7 +65,30 @@ func (n *statefulNode) serve(conn net.Conn, startup bool) {
 			n.add("Q:" + v.String)
 			delete(stmts, "")
 			time.Sleep(n.delay)
-			_, _ = conn.Write(append(regMsg(&pgproto3.CommandComplete{CommandTag: []byte(n.name + ":" + v.String)}),
+			tag := n.name + ":" + v.String
+			// SQL-level prepared statements, in the simplest syntax.
+			switch f := strings.Fields(v.String); {
+			case len(f) >= 4 && f[0] == "PREPARE" && f[2] == "AS":
+				if _, ok := stmts[f[1]]; ok {
+					_, _ = conn.Write(append(regMsg(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "42P05", Message: "prepared statement " + f[1] + " already exists"}),
+						regMsg(&pgproto3.ReadyForQuery{TxStatus: 'I'})...))
+					continue
+				}
+				stmts[f[1]] = strings.Join(f[3:], " ")
+			case len(f) == 2 && f[0] == "EXECUTE":
+				q, ok := stmts[f[1]]
+				if !ok {
+					_, _ = conn.Write(append(regMsg(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "26000", Message: "prepared statement " + f[1] + " does not exist"}),
+						regMsg(&pgproto3.ReadyForQuery{TxStatus: 'I'})...))
+					continue
+				}
+				tag = n.name + ":" + q
+			case v.String == "DEALLOCATE ALL":
+				stmts = map[string]string{"": stmts[""]}
+			case len(f) == 2 && f[0] == "DEALLOCATE":
+				delete(stmts, f[1])
+			}
+			_, _ = conn.Write(append(regMsg(&pgproto3.CommandComplete{CommandTag: []byte(tag)}),
 				regMsg(&pgproto3.ReadyForQuery{TxStatus: 'I'})...))
 			continue
 		case *pgproto3.Sync:

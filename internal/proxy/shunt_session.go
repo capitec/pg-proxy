@@ -174,6 +174,7 @@ type shuntRouter struct {
 	closeDone func(string)
 
 	stmts      map[string]*shuntStatement
+	sqlStmts   map[string]shuntNode // statements prepared with SQL PREPARE, by node
 	pinned     bool
 	batchNode  shuntNode
 	batchEntry *pendingReply
@@ -201,6 +202,11 @@ func (r *shuntRouter) conn(n shuntNode) (net.Conn, error) {
 		r.lazyClose[slowNode] = nil
 		for _, st := range r.stmts {
 			delete(st.local, slowNode)
+		}
+		for name, sn := range r.sqlStmts {
+			if sn == slowNode {
+				delete(r.sqlStmts, name)
+			}
 		}
 	}
 	return c, nil
@@ -334,9 +340,10 @@ func (r *shuntRouter) start(n shuntNode, msg pgproto3.FrontendMessage) (ok, refu
 }
 
 // route decides where a query goes: write and transaction statements are
-// refused, then the analysis picks the node. ok is false when the message
+// refused, then the analysis picks the node, unless force names the node
+// holding a prepared statement the query uses. ok is false when the message
 // was refused (or the session ended: alive false).
-func (r *shuntRouter) route(msg pgproto3.FrontendMessage, query string, analyse func() (bool, bool, string)) (n shuntNode, ok, alive bool) {
+func (r *shuntRouter) route(msg pgproto3.FrontendMessage, query string, analyse func() (bool, bool, string), force *shuntNode) (n shuntNode, ok, alive bool) {
 	if isWriteQuery(query) {
 		slog.Warn("blocking write query in shunt mode", "fingerprint", fingerprintQuery(query))
 		return 0, false, r.refuse(msg, createShuntBlockedError("write operations not allowed"))
@@ -357,6 +364,10 @@ func (r *shuntRouter) route(msg pgproto3.FrontendMessage, query string, analyse 
 	if shunted {
 		want = slowNode
 		slog.Info("routing query to shunt node", "fingerprint", fingerprintQuery(query), "reason", reason)
+	}
+	if force != nil {
+		// The statement exists only there; its PREPARE was analysed.
+		want = *force
 	}
 	n, fits := r.place(want)
 	if !fits {
@@ -414,9 +425,21 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 	switch m := msg.(type) {
 	case *pgproto3.Query:
 		slog.Debug("client query (shunt mode)", "query", m.String)
-		n, ok, alive := r.route(msg, m.String, r.analyse(m.String))
+		ops := sqlStatementOps(m.String)
+		var force *shuntNode
+		if sn, found, conflict := r.sqlQueryNode(ops); conflict {
+			return r.refuse(msg, createErrorResponse("query uses prepared statements on both nodes",
+				"In shunt mode, a prepared statement runs only on the node it was prepared on.",
+				"Use the statements in separate queries"))
+		} else if found {
+			force = &sn
+		}
+		n, ok, alive := r.route(msg, m.String, r.analyse(m.String), force)
 		if !ok {
 			return alive
+		}
+		if name, taken := r.sqlNameTaken(ops, n); taken {
+			return r.refuse(msg, duplicateStatementError(name))
 		}
 		fwd, maskErr := r.p.maskMessage(msg, m.String)
 		if maskErr != nil {
@@ -427,6 +450,7 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 		}
 		// A simple Query destroys the unnamed statement.
 		r.forget("", fastNode, "")
+		r.applySQLOps(ops, n)
 		r.end(nil)
 		return r.write(n, fwd)
 
@@ -441,9 +465,12 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 				analyse = nil
 			}
 		}
-		n, ok, alive := r.route(msg, m.Query, analyse)
+		n, ok, alive := r.route(msg, m.Query, analyse, nil)
 		if !ok {
 			return alive
+		}
+		if sn, held := r.sqlStmts[m.Name]; held && sn != n && m.Name != "" {
+			return r.refuse(msg, duplicateStatementError(m.Name))
 		}
 		fwd, maskErr := r.p.maskMessage(msg, m.Query)
 		if maskErr != nil {
@@ -474,8 +501,10 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 			if m.PreparedStatement == "" {
 				return r.refuse(msg, unnamedStatementMissing())
 			}
-			// Not prepared through this session's Parse (an SQL PREPARE):
-			// it goes where the batch goes.
+			if sn, held := r.sqlStmts[m.PreparedStatement]; held {
+				return r.sqlStatementAt(msg, sn)
+			}
+			// Unknown here: the node reports it does not exist.
 			return r.forward(msg)
 		}
 		want := st.home
@@ -521,6 +550,9 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 			if m.Name == "" {
 				return r.refuse(msg, unnamedStatementMissing())
 			}
+			if sn, held := r.sqlStmts[m.Name]; held {
+				return r.sqlStatementAt(msg, sn)
+			}
 			return r.forward(msg)
 		}
 		// Describing runs nothing, so any node will do.
@@ -542,9 +574,19 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 		if st := r.stmts[m.Name]; st != nil {
 			n = st.home
 		}
+		sqlNode, sqlHeld := r.sqlStmts[m.Name]
+		if sqlHeld {
+			n = sqlNode
+		}
 		n = r.nodeFor(n)
 		if ok, refused := r.start(n, msg); !ok {
 			return refused
+		}
+		if sqlHeld {
+			if n != sqlNode {
+				r.lazyClose[sqlNode] = append(r.lazyClose[sqlNode], m.Name)
+			}
+			delete(r.sqlStmts, m.Name)
 		}
 		name := m.Name
 		if st := r.stmts[m.Name]; st != nil {
