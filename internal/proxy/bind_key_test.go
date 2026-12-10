@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -86,8 +87,25 @@ func TestBoundAnalysisText(t *testing.T) {
 			&pgproto3.Bind{Parameters: [][]byte{[]byte("1000000001")}}, "SELECT * FROM generate_series(1, 1000000001)", true},
 		{"select-list function argument", st("SELECT generate_series(1, $1)"),
 			&pgproto3.Bind{Parameters: [][]byte{[]byte("12")}}, "SELECT generate_series(1, 12)", true},
-		{"non-integer function argument left as is", st("SELECT * FROM unnest($1::text[])"),
-			&pgproto3.Bind{Parameters: [][]byte{[]byte("{a,b}")}}, "SELECT * FROM unnest($1::text[])", true},
+		{"text array, type left to the server, cast", st("SELECT * FROM unnest($1::text[])"),
+			&pgproto3.Bind{Parameters: [][]byte{[]byte("{a,b}")}}, "SELECT * FROM unnest((array_fill(NULL::text, ARRAY[10]))::text[])", true},
+		{"text array, typed", st("SELECT * FROM unnest($1)", 1007),
+			&pgproto3.Bind{Parameters: [][]byte{[]byte("{1,2,3,4,5,6,7,8,9,10,11}")}}, "SELECT * FROM unnest((array_fill(NULL::int4, ARRAY[100])))", true},
+		{"empty array", st("SELECT * FROM unnest($1)", 1009),
+			&pgproto3.Bind{Parameters: [][]byte{[]byte("{}")}}, "SELECT * FROM unnest((array_fill(NULL::text, ARRAY[0])))", true},
+		{"binary int8 array", st("SELECT * FROM unnest($1)"),
+			&pgproto3.Bind{ParameterFormatCodes: []int16{1}, Parameters: [][]byte{binaryArray(20, int8Bytes(1), nil, int8Bytes(3))}},
+			"SELECT * FROM unnest((array_fill(NULL::int8, ARRAY[10])))", true},
+		{"select-list array argument", st("SELECT unnest($1::int[]) FROM t WHERE id = $2"),
+			&pgproto3.Bind{Parameters: [][]byte{[]byte("{1,2}"), []byte("x")}}, "SELECT unnest((array_fill(NULL::text, ARRAY[10]))::int[]) FROM t WHERE id = $2", true},
+		{"untyped, uncast text is not taken for an array", st("SELECT * FROM jsonb_each($1)"),
+			&pgproto3.Bind{Parameters: [][]byte{[]byte(`{}`)}}, "SELECT * FROM jsonb_each($1)", true},
+		{"array of an unknown type left as is", st("SELECT * FROM unnest($1)", 99999),
+			&pgproto3.Bind{Parameters: [][]byte{[]byte("{a,b}")}}, "SELECT * FROM unnest($1)", true},
+		{"timestamp argument left as is", st("SELECT * FROM generate_series($1::timestamp, now(), '1 day')"),
+			&pgproto3.Bind{Parameters: [][]byte{[]byte("2020-01-01")}}, "SELECT * FROM generate_series($1::timestamp, now(), '1 day')", true},
+		{"array in LIMIT is unreadable", st("SELECT * FROM t LIMIT $1"),
+			&pgproto3.Bind{Parameters: [][]byte{[]byte("{1}")}}, "SELECT * FROM t LIMIT $1", false},
 		{"$1 does not match $10", st("SELECT * FROM t WHERE a=$1 OR a=$2 OR a=$3 OR a=$4 OR a=$5 OR a=$6 OR a=$7 OR a=$8 OR a=$9 LIMIT $10"),
 			&pgproto3.Bind{Parameters: [][]byte{nil, nil, nil, nil, nil, nil, nil, nil, nil, []byte("3")}},
 			"SELECT * FROM t WHERE a=$1 OR a=$2 OR a=$3 OR a=$4 OR a=$5 OR a=$6 OR a=$7 OR a=$8 OR a=$9 LIMIT 10", true},
@@ -96,6 +114,68 @@ func TestBoundAnalysisText(t *testing.T) {
 		got, cacheable := boundAnalysisText(c.st, c.bind)
 		if got != c.want || cacheable != c.cacheable {
 			t.Errorf("%s: got %q cacheable=%v, want %q cacheable=%v", c.name, got, cacheable, c.want, c.cacheable)
+		}
+	}
+}
+
+// binaryArray encodes a one-dimensional binary array; a nil element is NULL.
+func binaryArray(elemOID uint32, elems ...[]byte) []byte {
+	b := binary.BigEndian.AppendUint32(nil, 1)
+	b = binary.BigEndian.AppendUint32(b, 1)
+	b = binary.BigEndian.AppendUint32(b, elemOID)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(elems)))
+	b = binary.BigEndian.AppendUint32(b, 1)
+	for _, e := range elems {
+		if e == nil {
+			b = binary.BigEndian.AppendUint32(b, 0xFFFFFFFF)
+			continue
+		}
+		b = binary.BigEndian.AppendUint32(b, uint32(len(e)))
+		b = append(b, e...)
+	}
+	return b
+}
+
+func TestTextArrayLen(t *testing.T) {
+	for in, want := range map[string]int64{
+		"{}": 0, " { } ": 0, "{1}": 1, "{1,2,3}": 3, "{ a , b }": 2, "{NULL,NULL}": 2,
+		`{"a,b","c}"}`: 2, `{"x\"y",z}`: 2, `{a\,b}`: 1, "{{1,2},{3,4}}": 4, "[0:1]={1,2}": 2,
+		"{{{{{{1}}}}}}": 1,
+	} {
+		if got, ok := textArrayLen(in); !ok || got != want {
+			t.Errorf("textArrayLen(%q) = %d, %v; want %d", in, got, ok, want)
+		}
+	}
+	for _, in := range []string{
+		"", "1", "{", "{1", "{1,}", "{,1}", "{1}x", `{"a":1}`, `{"a"`, "{1 {2}}", "{{1}{2}}",
+		"{{{{{{{1}}}}}}}", "[x]={1}", `{"a\`,
+	} {
+		if n, ok := textArrayLen(in); ok {
+			t.Errorf("textArrayLen(%q) = %d, accepted", in, n)
+		}
+	}
+}
+
+func TestBinaryArrayLen(t *testing.T) {
+	good := binaryArray(23, int4Bytes(1), nil, int4Bytes(2))
+	if n, oid, ok := binaryArrayLen(good); !ok || n != 3 || oid != 23 {
+		t.Errorf("binaryArrayLen = %d, %d, %v", n, oid, ok)
+	}
+	empty := binary.BigEndian.AppendUint32(make([]byte, 8), 25)
+	if n, _, ok := binaryArrayLen(empty); !ok || n != 0 {
+		t.Errorf("empty array: %d, %v", n, ok)
+	}
+	huge := binaryArray(23)
+	binary.BigEndian.PutUint32(huge[12:], 1<<30) // claims 2^30 elements in 20 bytes
+	for name, v := range map[string][]byte{
+		"short":     good[:len(good)-1],
+		"trailing":  append(append([]byte(nil), good...), 0),
+		"huge":      huge,
+		"too short": {0, 0, 0, 1},
+		"int4":      int4Bytes(7),
+	} {
+		if n, _, ok := binaryArrayLen(v); ok {
+			t.Errorf("%s: accepted, %d elements", name, n)
 		}
 	}
 }
@@ -123,7 +203,7 @@ func (a *limitAgent) AnalyzeQuery(_ context.Context, _, q string) (*agent.QueryD
 	if a.err != nil {
 		return nil, a.err
 	}
-	if strings.Contains(q, "LIMIT 1000000") || strings.Contains(q, "LIMIT NULL") {
+	if strings.Contains(q, "LIMIT 1000000") || strings.Contains(q, "LIMIT NULL") || strings.Contains(q, "ARRAY[1000000]") {
 		return &agent.QueryDecision{Approved: false, Reason: "returns too many rows"}, nil
 	}
 	return &agent.QueryDecision{Approved: true, Reason: "ok"}, nil
@@ -226,6 +306,44 @@ func TestBindTimeAnalysisFollowsStatementNames(t *testing.T) {
 	}
 	if q := a.seen(); !equalStrings(q, []string{"SELECT * FROM t WHERE id = $1"}) {
 		t.Fatalf("analysed %q, want only the WHERE statement at Parse", q)
+	}
+	s.terminate(t)
+}
+
+// An approval of unnest($1) bound to a small array does not cover the same
+// statement bound to a large one; arrays of sizes that round alike share one.
+func TestBindTimeAnalysisSeparatesArraySizes(t *testing.T) {
+	a := &limitAgent{}
+	p := New(Config{Mode: config.ModeBlocking, Analyzer: a, Cache: cache.NewMemoryApprovalCache()})
+	s := startQueryPhase(t, p, 'I')
+
+	arr := func(n int) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = strconv.Itoa(i)
+		}
+		return "{" + strings.Join(parts, ",") + "}"
+	}
+	s.client.send(&pgproto3.Parse{Name: "s", Query: "SELECT * FROM unnest($1::int[])"},
+		textBind("s", arr(3)), &pgproto3.Execute{}, &pgproto3.Sync{})
+	if got := s.client.until(); !equalStrings(got, []string{"Z:I"}) {
+		t.Fatalf("3 elements: client got %q", got)
+	}
+	s.client.send(textBind("s", arr(200000)), &pgproto3.Execute{}, &pgproto3.Sync{})
+	got := s.client.until()
+	if len(got) != 2 || !strings.Contains(got[0], "returns too many rows") || got[1] != "Z:I" {
+		t.Fatalf("200000 elements: client got %q, want the refusal", got)
+	}
+	s.client.send(textBind("s", arr(8)), &pgproto3.Execute{}, &pgproto3.Sync{})
+	if got := s.client.until(); !equalStrings(got, []string{"Z:I"}) {
+		t.Fatalf("8 elements: client got %q", got)
+	}
+	want := []string{
+		"SELECT * FROM unnest((array_fill(NULL::text, ARRAY[10]))::int[])",
+		"SELECT * FROM unnest((array_fill(NULL::text, ARRAY[1000000]))::int[])",
+	}
+	if q := a.seen(); !equalStrings(q, want) {
+		t.Fatalf("analysed %q, want %q", q, want)
 	}
 	s.terminate(t)
 }

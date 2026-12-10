@@ -38,13 +38,18 @@ type boundStatement struct {
 // not need one analysis per page: a larger value is never cheaper, so the
 // approval of the rounded value covers the smaller one.
 //
+// An array bound to a function argument (unnest($1)) is analysed as an
+// array of NULLs with its element count rounded up the same way, so the
+// approval of 1,000 elements does not cover 1,000,000.
+//
 // cacheable is false when a LIMIT or OFFSET value could not be read (an
 // unknown binary format, text that is not an integer): it is left as $n, and
 // the caller analyses without the cache, which would otherwise hold a verdict
-// made without the value. Function arguments that are not integers (arrays,
-// timestamps) are also left as $n but stay cacheable: keying by such values
-// would analyse nearly every execution, and they are approved as they were
-// at Parse before.
+// made without the value. Function arguments that are neither integers nor
+// arrays (timestamps, text) are also left as $n but stay cacheable: keying by
+// such values would analyse nearly every execution, and they are approved as
+// they were at Parse before. So is an array whose type is not one of the
+// built-in types named in arrayElemTypes.
 func boundAnalysisText(st *boundStatement, bind *pgproto3.Bind) (text string, cacheable bool) {
 	params := append([]keyParam(nil), st.params...)
 	// Replace from the end so earlier locations stay valid.
@@ -70,9 +75,10 @@ func boundAnalysisText(st *boundStatement, bind *pgproto3.Bind) (text string, ca
 	return text, cacheable
 }
 
-// boundLiteral renders the value bound to p as SQL: an integer, or NULL.
-// Only digits and NULL are ever written into the text, which the analysis
-// passes to EXPLAIN.
+// boundLiteral renders the value bound to p as SQL: an integer, NULL, or
+// for an array bound to a function argument an array of NULLs of the same
+// size (see boundArray). Only digits, NULL and fixed text are ever written
+// into the text, which the analysis passes to EXPLAIN.
 func boundLiteral(p keyParam, oids []uint32, bind *pgproto3.Bind) (string, bool) {
 	i := p.number - 1
 	if i < 0 || i >= len(bind.Parameters) {
@@ -100,12 +106,18 @@ func boundLiteral(p keyParam, oids []uint32, bind *pgproto3.Bind) (string, bool)
 	case 0:
 		var err error
 		if n, err = strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64); err != nil {
-			return "", false
+			if p.rowCount {
+				return "", false
+			}
+			return boundArray(v, false, oid, p.castToArray)
 		}
 	case 1:
 		var ok bool
 		if n, ok = binaryInt(v, oid, p.rowCount); !ok {
-			return "", false
+			if p.rowCount {
+				return "", false
+			}
+			return boundArray(v, true, oid, p.castToArray)
 		}
 	default:
 		return "", false
@@ -144,4 +156,189 @@ func roundUpPow10(n int64) int64 {
 		return n
 	}
 	return p
+}
+
+// arrayElemTypes names the element type of each built-in array type, by
+// the array type's OID and by the element type's OID (as a binary array's
+// header gives it). Only these names are written into the analysis text.
+var arrayElemTypes = map[uint32]string{
+	1000: "bool", 1001: "bytea", 1005: "int2", 1007: "int4", 1016: "int8",
+	1009: "text", 1028: "oid", 199: "json", 1021: "float4", 1022: "float8",
+	1015: "varchar", 1014: "bpchar", 1182: "date", 1183: "time",
+	1115: "timestamp", 1185: "timestamptz", 1187: "interval", 1231: "numeric",
+	2951: "uuid", 3807: "jsonb", 1041: "inet",
+}
+
+var scalarTypes = map[uint32]string{
+	16: "bool", 17: "bytea", 21: "int2", 23: "int4", 20: "int8",
+	25: "text", 26: "oid", 114: "json", 700: "float4", 701: "float8",
+	1043: "varchar", 1042: "bpchar", 1082: "date", 1083: "time",
+	1114: "timestamp", 1184: "timestamptz", 1186: "interval", 1700: "numeric",
+	2950: "uuid", 3802: "jsonb", 869: "inet",
+}
+
+// maxArrayDims is PostgreSQL's MAXDIM.
+const maxArrayDims = 6
+
+// boundArray renders an array bound to a function argument as an array of
+// NULLs with as many elements, rounded up to a power of ten:
+// (array_fill(NULL::int4, ARRAY[1000])). The planner reads its size like the
+// bound array's (unnest estimates one row per element), and a cast written
+// after $n still applies. The element type comes from the parameter's array
+// type, a binary array's header, or, when the statement left the type to the
+// server and casts $n to an array (castToArray), is text. Anything else, or
+// a value that is not a well-formed array, is not rendered.
+func boundArray(v []byte, binaryFormat bool, oid uint32, castToArray bool) (string, bool) {
+	var (
+		n    int64
+		elem string
+		ok   bool
+	)
+	if binaryFormat {
+		var elemOID uint32
+		if n, elemOID, ok = binaryArrayLen(v); !ok {
+			return "", false
+		}
+		elem = scalarTypes[elemOID]
+		if oid != 0 && arrayElemTypes[oid] != elem {
+			return "", false
+		}
+	} else {
+		if n, ok = textArrayLen(string(v)); !ok {
+			return "", false
+		}
+		switch {
+		case oid != 0:
+			elem = arrayElemTypes[oid]
+		case castToArray:
+			elem = "text"
+		}
+	}
+	if elem == "" {
+		return "", false
+	}
+	return "(array_fill(NULL::" + elem + ", ARRAY[" + strconv.FormatInt(roundUpPow10(n), 10) + "]))", true
+}
+
+// binaryArrayLen reads a binary array's element count and element type,
+// checking that the value is exactly a well-formed array.
+func binaryArrayLen(v []byte) (n int64, elemOID uint32, ok bool) {
+	if len(v) < 12 {
+		return 0, 0, false
+	}
+	ndim := int32(binary.BigEndian.Uint32(v))      //nolint:gosec // G115: wire int4
+	flags := int32(binary.BigEndian.Uint32(v[4:])) //nolint:gosec // G115: wire int4
+	elemOID = binary.BigEndian.Uint32(v[8:])
+	if ndim < 0 || ndim > maxArrayDims || (flags != 0 && flags != 1) {
+		return 0, 0, false
+	}
+	rest := v[12:]
+	if len(rest) < int(ndim)*8 {
+		return 0, 0, false
+	}
+	if ndim > 0 {
+		n = 1
+	}
+	for d := range int(ndim) {
+		dim := int32(binary.BigEndian.Uint32(rest[d*8:])) //nolint:gosec // G115: wire int4
+		if dim < 0 {
+			return 0, 0, false
+		}
+		n *= int64(dim)
+		// Each element takes at least its four-byte length.
+		if n > int64(len(v)/4) {
+			return 0, 0, false
+		}
+	}
+	rest = rest[int(ndim)*8:]
+	for range n {
+		if len(rest) < 4 {
+			return 0, 0, false
+		}
+		l := int32(binary.BigEndian.Uint32(rest)) //nolint:gosec // G115: wire int4
+		rest = rest[4:]
+		if l == -1 {
+			continue
+		}
+		if l < 0 || int(l) > len(rest) {
+			return 0, 0, false
+		}
+		rest = rest[l:]
+	}
+	return n, elemOID, len(rest) == 0
+}
+
+// textArrayLen counts the elements of an array in PostgreSQL's text form
+// ({1,2,3}, {{1,2},{3,4}}, {"a,b",NULL}, [0:1]={1,2}), checking its syntax
+// closely enough that JSON or other text starting with a brace is refused.
+func textArrayLen(s string) (int64, bool) {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "[") {
+		eq := strings.IndexByte(s, '=')
+		if eq < 0 || strings.Trim(s[:eq], "[]:-0123456789 ") != "" {
+			return 0, false
+		}
+		s = strings.TrimSpace(s[eq+1:])
+	}
+	if !strings.HasPrefix(s, "{") {
+		return 0, false
+	}
+	var (
+		n     int64
+		depth int
+		// prev is the last thing read: '{', ',', '}' or 'e' (an element).
+		prev byte
+	)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case ' ', '\t', '\n', '\r':
+		case '{':
+			if prev == 'e' || prev == '}' || depth == maxArrayDims {
+				return 0, false
+			}
+			depth++
+			prev = '{'
+		case '}':
+			if depth == 0 || prev == ',' {
+				return 0, false
+			}
+			depth--
+			prev = '}'
+			if depth == 0 && strings.TrimSpace(s[i+1:]) != "" {
+				return 0, false
+			}
+		case ',':
+			if prev != 'e' && prev != '}' {
+				return 0, false
+			}
+			prev = ','
+		default:
+			if prev != '{' && prev != ',' {
+				return 0, false
+			}
+			if c == '"' {
+				for i++; i < len(s) && s[i] != '"'; i++ {
+					if s[i] == '\\' {
+						i++
+					}
+				}
+				if i >= len(s) {
+					return 0, false
+				}
+			} else {
+				j := i
+				for j < len(s) && !strings.ContainsRune(",{}\"", rune(s[j])) {
+					if s[j] == '\\' {
+						j++
+					}
+					j++
+				}
+				i = j - 1
+			}
+			n++
+			prev = 'e'
+		}
+	}
+	return n, depth == 0 && prev == '}'
 }

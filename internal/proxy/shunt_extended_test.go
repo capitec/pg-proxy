@@ -157,7 +157,7 @@ func (n *statefulNode) serve(conn net.Conn, startup bool) {
 type slowAgent struct{}
 
 func (slowAgent) AnalyzeQuery(_ context.Context, _ string, q string) (*agent.QueryDecision, error) {
-	if strings.Contains(q, "big") || strings.Contains(q, "LIMIT 1000000") || strings.Contains(q, "OFFSET 1000000") {
+	if strings.Contains(q, "big") || strings.Contains(q, "LIMIT 1000000") || strings.Contains(q, "OFFSET 1000000") || strings.Contains(q, "ARRAY[1000000]") {
 		return &agent.QueryDecision{Approved: false, Reason: "slow"}, nil
 	}
 	return &agent.QueryDecision{Approved: true, Reason: "fine"}, nil
@@ -313,6 +313,22 @@ func TestShuntExtended_BindTimeRouting(t *testing.T) {
 	if !strings.Contains(strings.Join(shunt, ","), "C:S"+copyName+",Q:SELECT * FROM big2") {
 		t.Fatalf("shunt node got %q, want the copy closed before the next query", shunt)
 	}
+	s.end(t)
+}
+
+// An array bound to a function argument routes by its size.
+func TestShuntExtended_BindTimeArrayRouting(t *testing.T) {
+	s := startShuntSession(t, 0)
+	q := "SELECT * FROM unnest($1::int[])"
+	small, large := []byte("{1,2,3}"), []byte("{"+strings.Repeat("1,", 500000)+"1}")
+	s.client.send(&pgproto3.Parse{Name: "q", Query: q}, &pgproto3.Bind{PreparedStatement: "q", Parameters: [][]byte{small}},
+		&pgproto3.Execute{}, &pgproto3.Sync{})
+	wantReplies(t, "small array", s.client.until(),
+		"*pgproto3.ParseComplete", "*pgproto3.BindComplete", "C:FAST:"+q, "Z:I")
+	s.client.send(execBatch("q", large)...)
+	wantReplies(t, "large array", s.client.until(), "*pgproto3.BindComplete", "C:SHUNT:"+q, "Z:I")
+	s.client.send(execBatch("q", small)...)
+	wantReplies(t, "small again", s.client.until(), "*pgproto3.BindComplete", "C:FAST:"+q, "Z:I")
 	s.end(t)
 }
 
