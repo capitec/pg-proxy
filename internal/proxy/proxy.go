@@ -116,6 +116,10 @@ type connContext struct {
 	// pgRole in JWT mode. Analysis tools only describe what it may read.
 	analysisRole string
 	expiresAt    time.Time // when a JWT session must close (zero: never)
+	// sessionParams are the client's startup parameters as sent to the
+	// backend (application_name, TimeZone, ...), lower-cased, without user
+	// and database: the shunt session is opened with them too.
+	sessionParams map[string]string
 }
 
 // extractIPFromAddr extracts the IP address from a net.Addr string (removes port)
@@ -187,6 +191,9 @@ type Proxy struct {
 	// Whether to allow MD5 password auth from clients (deprecated, IPT-018)
 	allowMD5Auth                 bool
 	allowInsecureBackendPassword bool
+	// shuntAsServiceAccount keeps the old shunt identity in password mode:
+	// shunted queries run as the shunt account, not the client's role.
+	shuntAsServiceAccount bool
 
 	// Backend connect and startup bounds (0 = default)
 	backendDialTimeout    time.Duration
@@ -247,6 +254,7 @@ type Config struct {
 	StoreRawQuery                bool          // Store raw SQL in reporter/cache (default: fingerprint only)
 	AllowMD5Auth                 bool          // Allow MD5 password authentication (deprecated, default: false)
 	AllowInsecureBackendPassword bool          // Allow sending the backend/shunt password in cleartext without TLS
+	ShuntAsServiceAccount        bool          // Password mode: run shunted queries as the shunt account (SHUNT_RUN_AS_SERVICE_ACCOUNT)
 	BackendDialTimeout           time.Duration // TCP connect timeout for backend/shunt (0 = 10s)
 	BackendStartupTimeout        time.Duration // Deadline for backend TLS, startup and auth (0 = 30s)
 	// Peers that must send a PROXY protocol header (empty = PROXY protocol off)
@@ -289,6 +297,7 @@ func New(cfg Config) *Proxy {
 		storeRawQuery:                cfg.StoreRawQuery,
 		allowMD5Auth:                 cfg.AllowMD5Auth,
 		allowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
+		shuntAsServiceAccount:        cfg.ShuntAsServiceAccount,
 		backendDialTimeout:           cfg.BackendDialTimeout,
 		backendStartupTimeout:        cfg.BackendStartupTimeout,
 		proxyProtoCIDRs:              cfg.ProxyProtocolTrustedCIDRs,
@@ -916,7 +925,8 @@ func (p *Proxy) forwardStartupPhase(clientConn, serverConn net.Conn, lenBuf, sta
 		username: params.User,
 		clientIP: clientIP,
 		// The client authenticates to the backend as this user.
-		analysisRole: params.User,
+		analysisRole:  params.User,
+		sessionParams: sessionParams(params.Options, false),
 	})
 
 	// Log startup params
@@ -1399,12 +1409,13 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 			// Store connection context for audit trail (use JWT email as username)
 			clientIP := extractIPFromAddr(clientConn.RemoteAddr().String())
 			p.connContexts.Store(clientConn, &connContext{
-				database:     actualDatabase,
-				username:     auditUser, // JWT user email for audit
-				clientIP:     clientIP,
-				pgRole:       pgRole,
-				analysisRole: pgRole,
-				expiresAt:    p.sessionDeadline(authSession),
+				database:      actualDatabase,
+				username:      auditUser, // JWT user email for audit
+				clientIP:      clientIP,
+				pgRole:        pgRole,
+				analysisRole:  pgRole,
+				expiresAt:     p.sessionDeadline(authSession),
+				sessionParams: sessionParams(parseStartupParams(modifiedStartup).Options, false),
 			})
 
 			return actualDatabase, nil
@@ -2632,13 +2643,27 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 }
 
 // proxyStartupPhaseForShunt performs authentication with the shunt node.
-// Uses credentials from the proxy configuration (parsed from SHUNT_NODE_URL).
+// It logs in with the credentials from SHUNT_NODE_URL, to the client's
+// database with the client's session parameters (application_name carries
+// a JWT user's identity), and then takes on the client's identity: the
+// per-user role in JWT mode, and in password mode the client's own user
+// (SET ROLE, which needs the shunt account to be a member of it), unless
+// SHUNT_RUN_AS_SERVICE_ACCOUNT keeps the shunt account.
 func (p *Proxy) proxyStartupPhaseForShunt(clientConn, shuntConn net.Conn) error {
-	// Build startup message with credentials from config
-	params := map[string]string{
-		"user":     p.shuntUser,
-		"database": p.shuntDatabase,
+	cc, _ := p.loadConnContext(clientConn)
+	params := map[string]string{}
+	database, role := p.shuntDatabase, ""
+	if cc != nil {
+		for k, v := range cc.sessionParams {
+			params[k] = v
+		}
+		if cc.database != "" {
+			database = cc.database
+		}
+		role = p.shuntRole(cc)
 	}
+	params["user"] = p.shuntUser
+	params["database"] = database
 
 	// Calculate message size: [length(4)][protocol(4)][params...][null]
 	msgLen := 4 + 4 // length + protocol version
@@ -2692,8 +2717,8 @@ func (p *Proxy) proxyStartupPhaseForShunt(clientConn, shuntConn net.Conn) error 
 		switch msgType {
 		case 'Z': // ReadyForQuery
 			slog.Debug("shunt node ready")
-			if cc, ok := p.loadConnContext(clientConn); ok && cc.pgRole != "" {
-				return p.applySessionRole(shuntConn, cc.pgRole, nil)
+			if role != "" {
+				return p.applySessionRole(shuntConn, role, nil)
 			}
 			return nil
 		case 'E': // ErrorResponse

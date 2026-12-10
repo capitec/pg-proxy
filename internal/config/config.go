@@ -378,6 +378,10 @@ type Config struct {
 	// service-account password in cleartext over a connection without TLS.
 	// Off by default: the password is only sent in cleartext over TLS.
 	AllowInsecureBackendPassword bool
+	// ShuntAsServiceAccount (SHUNT_RUN_AS_SERVICE_ACCOUNT) keeps shunted
+	// queries running as the shunt account in password mode. By default the
+	// shunt session runs SET ROLE to the client's own user.
+	ShuntAsServiceAccount bool
 
 	// ValkeyTLSSkipVerify disables TLS certificate verification for Valkey.
 	// Only for development. Configured via VALKEY_TLS_SKIP_VERIFY=true.
@@ -560,6 +564,7 @@ func LoadFromEnv() (*Config, error) {
 		StoreRawQuery:                env.boolean("STORE_RAW_QUERY", false),
 		AllowMD5Auth:                 env.boolean("ALLOW_MD5_AUTH", false),
 		AllowInsecureBackendPassword: env.boolean("ALLOW_INSECURE_BACKEND_PASSWORD", false),
+		ShuntAsServiceAccount:        env.boolean("SHUNT_RUN_AS_SERVICE_ACCOUNT", false),
 		ValkeyTLSSkipVerify:          env.boolean("VALKEY_TLS_SKIP_VERIFY", false),
 		RedshiftSSLMode:              strings.TrimSpace(os.Getenv("REDSHIFT_SSLMODE")),
 		// Query Filter

@@ -3,6 +3,8 @@ package proxy
 import (
 	"encoding/json"
 	"log/slog"
+	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 	pg_query "github.com/pganalyze/pg_query_go/v6"
@@ -235,6 +237,88 @@ func duplicateStatementError(name string) []byte {
 		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "42P05",
 		Message: "prepared statement \"" + name + "\" already exists",
 	})
+}
+
+// sessionSettings are a session's SET and RESET statements, one per
+// setting, in order.
+type sessionSettings struct {
+	list []sessionSetting
+	full bool
+}
+
+type sessionSetting struct{ name, text string }
+
+// maxSessionSettings bounds the settings replayed per session.
+const maxSessionSettings = 256
+
+// note records the settings in query, when every statement in it is a
+// session SET or RESET (not SET LOCAL, which ends with its transaction, nor
+// SET ROLE, whose shunt-node role is the proxy's). It reports whether
+// anything changed.
+func (s *sessionSettings) note(query string) bool {
+	q := strings.ToLower(query)
+	if !strings.Contains(q, "set") {
+		return false
+	}
+	tree, err := pg_query.Parse(query)
+	if err != nil || len(tree.GetStmts()) == 0 {
+		return false
+	}
+	var found []sessionSetting
+	for _, raw := range tree.GetStmts() {
+		vs := raw.GetStmt().GetVariableSetStmt()
+		if vs == nil || vs.GetIsLocal() {
+			return false
+		}
+		name := strings.ToLower(vs.GetName())
+		if name == "role" || name == "session_authorization" {
+			return false
+		}
+		if vs.GetKind() == pg_query.VariableSetKind_VAR_RESET_ALL {
+			name = "*"
+		}
+		// The statement's own text: deparsing would requote values.
+		start, end := int(raw.GetStmtLocation()), len(query)
+		if raw.GetStmtLen() > 0 {
+			end = start + int(raw.GetStmtLen())
+		}
+		if start < 0 || end > len(query) || start > end {
+			return false
+		}
+		found = append(found, sessionSetting{name: name, text: strings.TrimSpace(query[start:end])})
+	}
+	for _, f := range found {
+		if f.name == "*" {
+			s.list = s.list[:0]
+		}
+		s.list = slices.DeleteFunc(s.list, func(e sessionSetting) bool { return e.name == f.name })
+		if len(s.list) >= maxSessionSettings {
+			if !s.full {
+				s.full = true
+				slog.Warn("too many session settings to replay on the shunt node", "limit", maxSessionSettings)
+			}
+			continue
+		}
+		s.list = append(s.list, f)
+	}
+	return true
+}
+
+// text is the settings as one query ("" for none).
+func (s *sessionSettings) text() string {
+	parts := make([]string, len(s.list))
+	for i, e := range s.list {
+		parts[i] = e.text
+	}
+	return strings.Join(parts, "; ")
+}
+
+// noteSettings records a forwarded query's session settings, to be
+// replayed on the shunt connection.
+func (r *shuntRouter) noteSettings(query string) {
+	if r.settings.note(query) {
+		r.settingsStale = true
+	}
 }
 
 // onlyExecutes reports whether ops has EXECUTEs and nothing else.

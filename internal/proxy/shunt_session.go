@@ -60,6 +60,9 @@ type pendingReply struct {
 	// (see replyOrder).
 	sentinel        string
 	sentinelRefusal []byte
+	// silent: a batch the proxy sent on its own (replayed SETs), none of
+	// whose replies the client sees.
+	silent bool
 }
 
 // nodeReplies follows one node's reply stream.
@@ -104,6 +107,20 @@ func (r *nodeReplies) filter(msg pgproto3.BackendMessage) (before []byte, drop b
 	var head *pendingReply
 	if len(r.pending) > 0 {
 		head = r.pending[0]
+	}
+	if head != nil && head.silent {
+		switch m := msg.(type) {
+		case *pgproto3.ErrorResponse:
+			slog.Warn("replaying the client's settings on the shunt node failed", "error", m.Message)
+		case *pgproto3.ReadyForQuery:
+			r.sawErr = false
+			r.pending[0] = nil
+			r.pending = r.pending[1:]
+			if len(r.pending) == 0 {
+				close(r.idle)
+			}
+		}
+		return nil, true
 	}
 	switch m := msg.(type) {
 	case *pgproto3.ErrorResponse:
@@ -198,6 +215,11 @@ type shuntRouter struct {
 	shuntConn   net.Conn    // connection the shunt-node copies were made on
 	shuntLedger *stmtLedger // that connection's ledger
 	copySeq     int
+
+	// The client's session settings (SET, RESET), replayed on the shunt
+	// connection before a batch when they changed since it last had them.
+	settings      sessionSettings
+	settingsStale bool
 }
 
 // conn returns the node's connection. A new shunt connection has none of
@@ -212,6 +234,7 @@ func (r *shuntRouter) conn(n shuntNode) (net.Conn, *stmtLedger, error) {
 	}
 	if c != r.shuntConn {
 		r.shuntConn, r.shuntLedger = c, l
+		r.settingsStale = true
 		r.lazyClose[slowNode] = nil
 		for name, st := range r.stmts {
 			delete(st.local, slowNode)
@@ -291,6 +314,16 @@ func (r *shuntRouter) begin(n shuntNode) error {
 	if _, _, err := r.conn(n); err != nil {
 		slog.Error("failed to get shunt connection", "error", err)
 		return errShuntUnavailable
+	}
+	if n == slowNode && r.settingsStale {
+		r.settingsStale = false
+		if sets := r.settings.text(); sets != "" {
+			se := r.replies[n].begin()
+			r.replies[n].change(func() { se.silent = true })
+			if !r.write(n, &pgproto3.Query{String: sets}) {
+				return errors.New("session closed")
+			}
+		}
 	}
 	e := r.replies[n].begin()
 	r.pinned, r.batchNode, r.batchEntry = true, n, e
@@ -426,6 +459,9 @@ func (r *shuntRouter) route(msg pgproto3.FrontendMessage, query string, analyse 
 		slog.Warn("refusing shunted query in a batch already on the fast node", "fingerprint", fingerprintQuery(query))
 		return 0, false, r.refuse(msg, mixedBatchError())
 	}
+	if n == slowNode && r.p.changesShuntRole(query) {
+		return 0, false, r.refuse(msg, shuntRoleChangeError())
+	}
 	return n, true, true
 }
 
@@ -525,6 +561,7 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 		r.prepared.forget("")
 		r.applySQLOps(ops, n)
 		undos := r.applyPrepared(changes, n)
+		r.noteSettings(m.String)
 		r.end(nil)
 		return r.writeWith(n, fwd, func(l *stmtLedger) {
 			if len(undos) > 0 {
@@ -580,6 +617,7 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 			local: map[shuntNode]string{n: name},
 		}
 		r.stmts[name] = st
+		r.noteSettings(m.Query)
 		// Undone if the node does not prepare it (see stmtLedger).
 		return r.writeWith(n, parse, func(l *stmtLedger) {
 			l.enter(ledgerParse, name, func() {
@@ -628,6 +666,9 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 		if !fits {
 			slog.Warn("refusing shunted statement in a batch already on the fast node", "statement", m.PreparedStatement)
 			return r.refuse(msg, mixedBatchError())
+		}
+		if n == slowNode && r.p.changesShuntRole(st.parse.Query) {
+			return r.refuse(msg, shuntRoleChangeError())
 		}
 		if ok, refused := r.start(n, msg); !ok {
 			return refused

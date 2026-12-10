@@ -252,6 +252,7 @@ func buildProxyConfig(cfg *config.Config, c proxyComponents) proxy.Config {
 		StoreRawQuery:                cfg.StoreRawQuery,
 		AllowMD5Auth:                 cfg.AllowMD5Auth,
 		AllowInsecureBackendPassword: cfg.AllowInsecureBackendPassword,
+		ShuntAsServiceAccount:        cfg.ShuntAsServiceAccount,
 		BackendDialTimeout:           cfg.BackendDialTimeout,
 		BackendStartupTimeout:        cfg.BackendStartupTimeout,
 		ProxyProtocolTrustedCIDRs:    cfg.ProxyProtocolTrustedCIDRs,
@@ -309,6 +310,9 @@ func logSecurityWarnings(cfg *config.Config, backendSSLMode string) {
 	}
 	if backendSSLMode == "require" {
 		slog.Warn("SECURITY: backend sslmode=require — backend certificate is NOT verified")
+	}
+	if cfg.Mode == config.ModeShunt && !cfg.AuthEnabled && cfg.ShuntAsServiceAccount {
+		slog.Warn("SECURITY: SHUNT_RUN_AS_SERVICE_ACCOUNT=true — shunted queries run with the shunt account's privileges, not the client's; any client can reach them by sending a query the analysis shunts")
 	}
 }
 

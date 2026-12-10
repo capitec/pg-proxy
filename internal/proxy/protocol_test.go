@@ -938,7 +938,7 @@ func TestReplaceStartupCredentialsDropsPrivilegedParams(t *testing.T) {
 			t.Errorf("parameter %q was forwarded", k)
 		}
 	}
-	if got.Options["TimeZone"] != "UTC" || got.User != "svc" || got.Options["database"] != "sales" {
+	if got.Options["timezone"] != "UTC" || got.User != "svc" || got.Options["database"] != "sales" {
 		t.Errorf("unexpected params: %v", got.Options)
 	}
 }

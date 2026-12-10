@@ -681,6 +681,27 @@ var jwtForwardedStartupParams = map[string]bool{
 	"search_path":        true,
 }
 
+// sessionParams returns the ordinary session parameters among a client's
+// startup parameters (jwtForwardedStartupParams, without user and
+// database), keyed by lower-case name. Of two spellings of one name the
+// lexically first wins, so the choice does not depend on map order.
+func sessionParams(options map[string]string, dropSearchPath bool) map[string]string {
+	out := map[string]string{}
+	chosen := map[string]string{}
+	for key, val := range options {
+		lk := strings.ToLower(key)
+		if lk == "user" || lk == "database" || !jwtForwardedStartupParams[lk] || (dropSearchPath && lk == "search_path") {
+			continue
+		}
+		if prev, ok := chosen[lk]; ok && prev < key {
+			continue
+		}
+		chosen[lk] = key
+		out[lk] = val
+	}
+	return out
+}
+
 // replaceStartupCredentials replaces the user and database in a startup message with backend credentials.
 // Also injects the JWT user's email into application_name for audit visibility.
 // This is used with JWT auth where clients authenticate with tokens but the proxy connects to the backend with service account credentials.
@@ -728,16 +749,18 @@ func replaceStartupCredentials(body []byte, backendUser, backendDatabase, jwtEma
 		}
 	}
 
-	// Forward only ordinary session parameters. Everything else the client
-	// sends (replication, options="-c ...", protocol extensions) would run
-	// with the shared service account's rights, so it is dropped.
-	for key := range params.Options {
-		lk := strings.ToLower(key)
-		if !jwtForwardedStartupParams[lk] || (dropSearchPath && lk == "search_path") {
-			slog.Debug("dropping startup parameter in JWT mode", "param", key)
-			delete(params.Options, key)
-		}
+	// Forward only ordinary session parameters, under their lower-case
+	// names. Everything else the client sends (replication, options="-c
+	// ...", protocol extensions) would run with the shared service account's
+	// rights, so it is dropped. Postgres matches parameter names without
+	// case and the last one wins, so a client's APPLICATION_NAME must not
+	// travel next to the proxy's application_name.
+	forwarded := sessionParams(params.Options, dropSearchPath)
+	forwarded["user"] = params.Options["user"]
+	if db, ok := params.Options["database"]; ok {
+		forwarded["database"] = db
 	}
+	params.Options = forwarded
 
 	// Set application_name to JWT user (prefixed for audit trail)
 	appName := "jwt:" + sanitizeAppNameValue(jwtEmail)

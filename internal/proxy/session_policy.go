@@ -52,6 +52,38 @@ func (p *Proxy) maskingEnabled() bool { return p.masker != nil && p.masker.IsEna
 // perUserRoles reports whether each JWT session runs as its own Postgres role.
 func (p *Proxy) perUserRoles() bool { return p.jwtMode() && p.session.RoleClaim != "" }
 
+// shuntRole is the role a client's shunt session runs as ("" for the shunt
+// account itself): its per-user role in JWT mode, its own user in password
+// mode.
+func (p *Proxy) shuntRole(cc *connContext) string {
+	if cc.pgRole != "" || p.jwtMode() {
+		return cc.pgRole
+	}
+	if p.shuntAsServiceAccount {
+		return ""
+	}
+	return cc.username
+}
+
+// changesShuntRole reports whether query, about to run on the shunt node,
+// changes the session role there (RESET ROLE, DISCARD ALL, set_config) in
+// password mode, where the shunt session runs SET ROLE to the client's user:
+// the client would get the shunt account's privileges. On the fast node the
+// session is the client's own, so it may.
+func (p *Proxy) changesShuntRole(query string) bool {
+	if p.jwtMode() || p.shuntAsServiceAccount {
+		return false // JWT sessions: sessionPolicyRefusal
+	}
+	r, ok := classifySessionRisks(query)
+	return ok && r.changesRole
+}
+
+func shuntRoleChangeError() []byte {
+	return createErrorResponse("changing the session role is not allowed on the shunt node",
+		"In shunt mode, queries sent to the shunt node run as your role, which they cannot change.",
+		"Change the role in a separate, cheap query")
+}
+
 // jwtTransportAllowed reports whether a JWT may be requested over conn: only
 // over TLS, unless ALLOW_JWT_WITHOUT_TLS is set.
 func (p *Proxy) jwtTransportAllowed(conn net.Conn) bool {
