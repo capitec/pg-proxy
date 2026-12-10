@@ -2529,6 +2529,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 			done:      done,
 			closeDone: closeDone,
 			stmts:     map[string]*shuntStatement{},
+			sqlStmts:  map[string]shuntNode{},
 		}
 		for {
 			msg, err := client.Receive()
