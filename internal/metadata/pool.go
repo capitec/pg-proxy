@@ -114,7 +114,7 @@ func (p *CachePool) GetCacheForDatabase(ctx context.Context, dbName string) (*Ca
 				}
 			} else if cache.needsRefresh(p.cacheTTL) {
 				// >80% of TTL elapsed — refresh in background, serve current data now
-				go p.backgroundRefresh(dbName, cache)
+				go p.backgroundRefresh(dbName, cache) //nolint:gosec // G118: the refresh is meant to outlive the lookup that triggers it; it sets its own timeout
 			}
 		}
 		return cache, nil

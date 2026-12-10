@@ -579,7 +579,7 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		if _, err := parseSingleStatement(t.original); err != nil {
 			return "", fmt.Errorf("explain: %w", err)
 		}
-		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+t.original).Scan(&planJSON)
+		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+t.original).Scan(&planJSON) //nolint:gosec // G701: explaining the client's own query is the purpose; parsed as one statement above, in a read-only transaction that is rolled back
 	case maxParam > 0:
 		planJSON, err = explainGeneric(ctx, tx, query, maxParam)
 	default:

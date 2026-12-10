@@ -101,6 +101,7 @@ func StartRetention(ctx context.Context, db *sql.DB, tables []string, days int, 
 // DeleteOlderThan deletes rows whose timestamp is more than days old, in
 // batches, and returns how many were deleted.
 func DeleteOlderThan(ctx context.Context, db *sql.DB, table string, days int) (int64, error) {
+	//nolint:gosec // G201: table goes through quoteIdentifier and the batch size is a constant; days is bound
 	q := fmt.Sprintf(`DELETE FROM %[1]s WHERE ctid IN (
 		SELECT ctid FROM %[1]s WHERE timestamp < NOW() - make_interval(days => $1) LIMIT %[2]d)`,
 		quoteIdentifier(table), retentionBatch)

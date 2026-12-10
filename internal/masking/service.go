@@ -405,7 +405,7 @@ func (s *Service) PrewarmUnknownTables(ctx context.Context) error {
 	)
 
 	// Prewarm each unknown table asynchronously
-	go s.prewarmTablesAsync(context.Background(), unknownTables)
+	go s.prewarmTablesAsync(context.Background(), unknownTables) //nolint:gosec // G118: prewarming is meant to outlive the call that starts it
 
 	return nil
 }
