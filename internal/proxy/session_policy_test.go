@@ -113,7 +113,9 @@ func TestSessionPolicyRefusal(t *testing.T) {
 		{"ordinary query allowed", shared, q("SELECT * FROM orders"), false},
 		{"FunctionCall refused in JWT mode", shared, &pgproto3.FunctionCall{Function: 1}, true},
 		{"FunctionCall refused with masking", &Proxy{masker: stubMasker{}}, &pgproto3.FunctionCall{Function: 1}, true},
-		{"FunctionCall allowed otherwise", noJWT, &pgproto3.FunctionCall{Function: 1}, false},
+		{"FunctionCall refused with analysis", &Proxy{analyzer: rejectAgent{}}, &pgproto3.FunctionCall{Function: 1}, true},
+		{"FunctionCall refused in shunt mode", &Proxy{mode: config.ModeShunt}, &pgproto3.FunctionCall{Function: 1}, true},
+		{"FunctionCall allowed in passthrough", noJWT, &pgproto3.FunctionCall{Function: 1}, false},
 	}
 	for _, tt := range tests {
 		got := tt.p.sessionPolicyRefusal(tt.msg) != nil

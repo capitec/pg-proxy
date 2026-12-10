@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
+	"pgproxy/internal/config"
 	"pgproxy/internal/masking"
 )
 
@@ -227,8 +228,9 @@ func (p *Proxy) sessionPolicyRefusal(msg pgproto3.FrontendMessage) []byte {
 	switch m := msg.(type) {
 	case *pgproto3.FunctionCall:
 		// FunctionCall runs a function by OID with no SQL text, so it can be
-		// neither analysed nor masked.
-		if p.jwtMode() || p.maskingEnabled() {
+		// neither analysed nor masked, and in shunt mode it would get round
+		// the block on writes. It is only forwarded by a passthrough proxy.
+		if p.jwtMode() || p.maskingEnabled() || p.analyzer != nil || p.mode == config.ModeShunt {
 			return createErrorResponse("function call messages are not allowed",
 				"The FunctionCall protocol message bypasses query analysis and masking.",
 				"Call the function from a SELECT statement instead.")

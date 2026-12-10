@@ -14,7 +14,12 @@ import (
 type queryClass struct {
 	// skipAnalysis is true when every statement is session/utility control
 	// (SET, SHOW, transaction control, DEALLOCATE), a constant SELECT with no
-	// table, subquery or set-returning FROM item, or reads only system catalogs.
+	// table, subquery or set-returning FROM item, or reads one system catalog
+	// relation. Either kind of SELECT may call only functions known to be
+	// cheap (cheapFunctions) and may have no WITH clause: pg_sleep(3600),
+	// generate_series(1, 1e11), a user function or a recursive CTE can each
+	// run for as long as they like, and a join of catalogs can be a cartesian
+	// product, so they are analysed.
 	skipAnalysis bool
 	// write is true when any statement can modify data or schema, including a
 	// data-modifying CTE inside a SELECT, SELECT INTO, MERGE, CALL and DO.
@@ -99,8 +104,8 @@ func classifyQuery(query string) (qc queryClass, ok bool) {
 			case utilityStmtTypes[stmtType]:
 				// skippable
 			case stmtType == "SelectStmt" && !f.write && !f.selectInto && !f.subquery &&
-				(f.tables == 0 || f.tables == f.systemTables):
-				// constant SELECT, or reads only system catalogs
+				!f.cte && !f.costlyCall && f.tables <= 1 && f.tables == f.systemTables:
+				// constant SELECT, or reads one system catalog
 			default:
 				qc.skipAnalysis = false
 			}
@@ -115,6 +120,44 @@ type nodeFacts struct {
 	subquery     bool // SubLink, RangeSubselect or RangeFunction present
 	write        bool // a data-modifying node anywhere in the tree
 	selectInto   bool // SELECT ... INTO creates a table
+	cte          bool // a WITH clause (a CTE can recurse without bound)
+	costlyCall   bool // a function call not in cheapFunctions
+}
+
+// cheapFunctions are the functions a SELECT may call and still skip
+// analysis: constant-time lookups that drivers, ORMs and tools run on every
+// connection. Anything else (pg_sleep, generate_series, a user function) can
+// take unbounded time, so a query calling it is analysed.
+var cheapFunctions = map[string]bool{
+	"version": true, "current_database": true, "current_schema": true, "current_schemas": true,
+	"current_setting": true, "pg_backend_pid": true, "now": true, "timeofday": true,
+	"statement_timestamp": true, "transaction_timestamp": true, "clock_timestamp": true,
+	"pg_is_in_recovery": true, "pg_postmaster_start_time": true,
+	"inet_server_addr": true, "inet_server_port": true, "inet_client_addr": true, "inet_client_port": true,
+	"pg_encoding_to_char": true, "pg_client_encoding": true, "format_type": true,
+	"pg_get_expr": true, "pg_get_indexdef": true, "pg_get_constraintdef": true, "pg_get_userbyid": true,
+	"pg_get_viewdef": true, "pg_get_functiondef": true, "pg_get_triggerdef": true, "pg_get_serial_sequence": true,
+	"pg_table_is_visible": true, "pg_type_is_visible": true, "pg_function_is_visible": true,
+	"obj_description": true, "col_description": true, "shobj_description": true,
+	"has_table_privilege": true, "has_schema_privilege": true, "has_database_privilege": true,
+	"to_regclass": true, "to_regtype": true, "to_regproc": true, "quote_ident": true,
+	"count": true, "min": true, "max": true, "lower": true, "upper": true, "length": true,
+}
+
+// isCheapFuncCall reports whether a FuncCall node calls a cheapFunctions
+// entry, unqualified or in pg_catalog.
+func isCheapFuncCall(node map[string]any) bool {
+	parts := jsonArray(node["funcname"])
+	if len(parts) == 0 || len(parts) > 2 {
+		return false
+	}
+	if len(parts) == 2 {
+		schema := jsonString(jsonObject(jsonObject(parts[0])["String"])["sval"])
+		if !strings.EqualFold(schema, "pg_catalog") {
+			return false
+		}
+	}
+	return cheapFunctions[lastNamePart(node["funcname"])]
 }
 
 // scanNode walks the generic JSON form of a parse tree.
@@ -133,6 +176,12 @@ func scanNode(n any) nodeFacts {
 					}
 				case k == "SubLink" || k == "RangeSubselect" || k == "RangeFunction":
 					f.subquery = true
+				case k == "withClause" || k == "CommonTableExpr":
+					f.cte = true
+				case k == "FuncCall":
+					if fc, ok := child.(map[string]any); !ok || !isCheapFuncCall(fc) {
+						f.costlyCall = true
+					}
 				case k == "intoClause":
 					f.selectInto = true
 				case writeNodeTypes[k]:
@@ -303,7 +352,22 @@ func isSystemRangeVar(rv map[string]any) bool {
 	if schema != "" {
 		return systemSchemas[strings.ToLower(schema)]
 	}
-	// Unqualified pg_* relations resolve to pg_catalog first by default.
-	name := jsonString(rv["relname"])
-	return strings.HasPrefix(strings.ToLower(name), "pg_")
+	// pg_catalog is searched first unless search_path names it later, so an
+	// unqualified catalog name resolves there. Any other pg_ name can be a
+	// user's table (pg_orders), so only the catalog's own names count.
+	return catalogRelations[strings.ToLower(jsonString(rv["relname"]))]
+}
+
+// catalogRelations are the pg_catalog tables and views that drivers, ORMs
+// and admin tools commonly name without a schema.
+var catalogRelations = map[string]bool{
+	"pg_class": true, "pg_attribute": true, "pg_namespace": true, "pg_type": true, "pg_index": true,
+	"pg_proc": true, "pg_database": true, "pg_roles": true, "pg_user": true, "pg_settings": true,
+	"pg_tables": true, "pg_views": true, "pg_indexes": true, "pg_matviews": true, "pg_sequences": true,
+	"pg_constraint": true, "pg_description": true, "pg_am": true, "pg_attrdef": true, "pg_inherits": true,
+	"pg_extension": true, "pg_enum": true, "pg_range": true, "pg_collation": true, "pg_trigger": true,
+	"pg_depend": true, "pg_sequence": true, "pg_tablespace": true, "pg_language": true, "pg_operator": true,
+	"pg_cast": true, "pg_auth_members": true, "pg_stat_activity": true, "pg_stat_database": true,
+	"pg_stat_user_tables": true, "pg_stat_user_indexes": true, "pg_statio_user_tables": true,
+	"pg_stat_replication": true, "pg_locks": true, "pg_timezone_names": true, "pg_available_extensions": true,
 }
