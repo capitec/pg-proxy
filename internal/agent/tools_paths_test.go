@@ -426,7 +426,7 @@ func TestNewAgents_RequireHTTPSPortkey(t *testing.T) {
 // ---- llm_safety helpers ----
 
 func TestLLMSafetyHelpers(t *testing.T) {
-	if got := catalogIdent("‮"); got != "" {
+	if got := catalogIdent("\u202e"); got != "" {
 		t.Errorf("catalogIdent of only formatting characters = %q, want empty", got)
 	}
 	if got := sanitizeLLMText("a\n\tb\x1bc", 100, true); got != "a\n\tbc" {

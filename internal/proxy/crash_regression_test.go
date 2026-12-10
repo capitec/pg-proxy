@@ -376,7 +376,7 @@ func TestApprovalCacheKeyIsScopedToDatabase(t *testing.T) {
 	if approvalCacheKey("dev", fp) == approvalCacheKey("prod", fp) {
 		t.Fatal("approval cache key must differ between databases")
 	}
-	if approvalCacheKey("prod", fp) != approvalCacheKey("prod", fp) {
+	if first, again := approvalCacheKey("prod", fp), approvalCacheKey("prod", fp); first != again {
 		t.Fatal("approval cache key must be stable")
 	}
 	if approvalCacheKey("prod", fp) == fp {

@@ -704,7 +704,6 @@ func initTLS(cfg *config.Config) *tls.Config {
 			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
 			// TLS 1.3 cipher suites are automatically included
 		},
-		PreferServerCipherSuites: true,
 	}
 
 	slog.Info("TLS enabled for client connections",

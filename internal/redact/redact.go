@@ -120,7 +120,7 @@ func skipQuoted(s string, i int, q byte) int {
 // it. An unterminated dollar quote runs to the end of s.
 func dollarQuoteEnd(s string, i int) (int, bool) {
 	j := i + 1
-	for j < len(s) && (isIdentChar(s[j]) && !(j == i+1 && isDigit(s[j]))) {
+	for j < len(s) && (isIdentChar(s[j]) && (j != i+1 || !isDigit(s[j]))) {
 		j++
 	}
 	if j >= len(s) || s[j] != '$' {

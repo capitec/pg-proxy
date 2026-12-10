@@ -211,11 +211,20 @@ func TestJWTSessionEndToEnd(t *testing.T) {
 	if len(queries) != 1 || queries[0] != `SET ROLE "pg_analyst"` {
 		t.Fatalf("backend queries before the client's first = %q, want the SET ROLE", queries)
 	}
+	// The context is stored after ReadyForQuery is forwarded, on the
+	// proxy's goroutine, so wait for it rather than racing it.
 	var contexts []*connContext
-	p.connContexts.Range(func(_, v any) bool {
-		contexts = append(contexts, v.(*connContext))
-		return true
-	})
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		contexts = contexts[:0]
+		p.connContexts.Range(func(_, v any) bool {
+			contexts = append(contexts, v.(*connContext))
+			return true
+		})
+		if len(contexts) > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if len(contexts) != 1 {
 		t.Fatalf("%d connection contexts stored, want 1", len(contexts))
 	}

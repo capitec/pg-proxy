@@ -221,8 +221,6 @@ type colResolution struct {
 	wholeRow bool          // whole-row (or composite field) reference to a sensitive table
 }
 
-func (c colResolution) sensitive() bool { return c.col != nil || c.wholeRow }
-
 // resolveColumnRef resolves a ColumnRef against the scope chain.
 // Resolution errs towards "sensitive" whenever it is ambiguous.
 func resolveColumnRef(cr *pg_query.ColumnRef, lvl *scopeLevel) colResolution {
