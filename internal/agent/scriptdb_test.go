@@ -20,6 +20,8 @@ type scriptDB struct {
 	queries []string
 	fail    map[string]error
 	rows    map[string][]string
+	opened  int // connections opened
+	closed  int // connections closed
 }
 
 func (d *scriptDB) record(q string) error {
@@ -42,13 +44,23 @@ func (d *scriptDB) all() string {
 
 type scriptDrv struct{ d *scriptDB }
 
-func (s scriptDrv) Open(string) (driver.Conn, error) { return scriptConn(s), nil }
+func (s scriptDrv) Open(string) (driver.Conn, error) {
+	s.d.mu.Lock()
+	s.d.opened++
+	s.d.mu.Unlock()
+	return scriptConn(s), nil
+}
 
 type scriptConn struct{ d *scriptDB }
 
 func (c scriptConn) Prepare(q string) (driver.Stmt, error) { return scriptStmt{c.d, q}, nil }
-func (c scriptConn) Close() error                          { return nil }
-func (c scriptConn) Begin() (driver.Tx, error)             { return scriptTx{}, nil }
+func (c scriptConn) Close() error {
+	c.d.mu.Lock()
+	c.d.closed++
+	c.d.mu.Unlock()
+	return nil
+}
+func (c scriptConn) Begin() (driver.Tx, error) { return scriptTx{}, nil }
 func (c scriptConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	return scriptTx{}, nil
 }

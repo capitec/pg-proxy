@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -527,9 +528,25 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		return "", fmt.Errorf("database connection not available")
 	}
 
+	// A connection of its own, so that one left with session state it should
+	// not keep (see explainGeneric) can be dropped instead of pooled.
+	conn, err := t.db.Conn(ctx)
+	if err != nil {
+		return "", fmt.Errorf("explain: get connection failed: %w", err)
+	}
+	dirty := false
+	defer func() {
+		if dirty {
+			discardConn(conn)
+		}
+		if err := conn.Close(); err != nil && !errors.Is(err, sql.ErrConnDone) {
+			slog.Warn("explain: release connection failed", "error", err)
+		}
+	}()
+
 	// Run inside an aborted read-only transaction so no side effects can persist,
 	// including volatile functions evaluated at plan time (IPT-001, IPT-017).
-	tx, err := t.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return "", fmt.Errorf("explain: begin transaction failed: %w", err)
 	}
@@ -581,7 +598,7 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		}
 		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+t.original).Scan(&planJSON) //nolint:gosec // G701: explaining the client's own query is the purpose; parsed as one statement above, in a read-only transaction that is rolled back
 	case maxParam > 0:
-		planJSON, err = explainGeneric(ctx, tx, query, maxParam)
+		planJSON, dirty, err = explainGeneric(ctx, tx, query, maxParam)
 	default:
 		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query).Scan(&planJSON)
 	}
@@ -597,45 +614,68 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 // NULL arguments (the generic plan does not depend on their values). The
 // simple protocol is used so the driver does not try to bind $n itself;
 // query was checked to be a single statement.
-func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int) (string, error) {
+//
+// A prepared statement belongs to the session and survives the transaction's
+// rollback. dirty reports that it could not be removed, so the caller must
+// not return the connection to the pool.
+func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int) (planJSON string, dirty bool, err error) {
 	simple := pgx.QueryExecModeSimpleProtocol
 
 	if _, err := tx.ExecContext(ctx, "SAVEPOINT pgproxy_explain", simple); err != nil {
-		return "", err
+		return "", false, err
 	}
-	var planJSON string
-	err := tx.QueryRowContext(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+query, simple).Scan(&planJSON)
+	err = tx.QueryRowContext(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+query, simple).Scan(&planJSON)
 	if err == nil {
-		return planJSON, nil
+		return planJSON, false, nil
 	}
 	// Before PostgreSQL 16 GENERIC_PLAN is unknown; the failure aborted the
 	// subtransaction only.
 	if _, rbErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pgproxy_explain", simple); rbErr != nil {
-		return "", err
+		return "", false, err
 	}
 
 	name := fmt.Sprintf("pgproxy_explain_%d", time.Now().UnixNano())
 	if _, err := tx.ExecContext(ctx, "SET LOCAL plan_cache_mode = force_generic_plan", simple); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if _, err := tx.ExecContext(ctx, "PREPARE "+name+" AS "+query, simple); err != nil {
-		return "", err
+		// A PREPARE that failed (or whose outcome is unknown, e.g. on a
+		// timeout) may still have left the statement behind.
+		return "", true, err
 	}
-	// Prepared statements belong to the session, not the transaction:
-	// remove it before the connection goes back to the pool.
+	// Remove it before the connection goes back to the pool. The cleanup
+	// gets its own time budget: when ctx has expired, the statements would
+	// otherwise fail without reaching the server.
 	defer func() {
-		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pgproxy_explain", simple); err != nil {
-			slog.Warn("explain: rollback to savepoint failed", "error", err)
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), explainCleanupTimeout)
+		defer cancel()
+		if _, err := tx.ExecContext(cctx, "ROLLBACK TO SAVEPOINT pgproxy_explain", simple); err != nil {
+			slog.Warn("explain: rollback to savepoint failed; dropping the connection", "error", err)
+			dirty = true
+			return
 		}
-		if _, err := tx.ExecContext(ctx, "DEALLOCATE "+name, simple); err != nil {
-			slog.Warn("explain: deallocate failed; the prepared statement stays on the pooled connection", "statement", name, "error", err)
+		if _, err := tx.ExecContext(cctx, "DEALLOCATE "+name, simple); err != nil {
+			slog.Warn("explain: deallocate failed; dropping the connection", "statement", name, "error", err)
+			dirty = true
 		}
 	}()
 	args := strings.TrimSuffix(strings.Repeat("NULL,", maxParam), ",")
 	if err := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) EXECUTE "+name+"("+args+")", simple).Scan(&planJSON); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return planJSON, nil
+	return planJSON, false, nil
+}
+
+// explainCleanupTimeout bounds removing explainGeneric's prepared statement.
+const explainCleanupTimeout = 5 * time.Second
+
+// discardConn makes database/sql close conn instead of returning it to the
+// pool.
+func discardConn(conn *sql.Conn) {
+	err := conn.Raw(func(any) error { return driver.ErrBadConn })
+	if err != nil && !errors.Is(err, driver.ErrBadConn) {
+		slog.Warn("explain: could not discard connection", "error", err)
+	}
 }
 
 func toJSON(v any) (string, error) {
