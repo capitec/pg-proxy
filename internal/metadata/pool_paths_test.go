@@ -113,9 +113,11 @@ func newPathDB(t *testing.T, d *pathDB) *sql.DB {
 	return db
 }
 
-// A failed load is returned and not stored, so the next lookup retries.
+// A failed load is returned and not stored. Lookups during the backoff that
+// follows fail without loading again; the next lookup after it retries.
 func TestCachePool_LoadFailureIsNotCached(t *testing.T) {
 	pool := NewCachePool("postgres://u:p@localhost:5432/x", nil)
+	pool.backoffMin = 50 * time.Millisecond
 	var calls atomic.Int32
 	pool.load = func(ctx context.Context, db string) (*Cache, error) {
 		if calls.Add(1) == 1 {
@@ -129,6 +131,13 @@ func TestCachePool_LoadFailureIsNotCached(t *testing.T) {
 	if got := pool.GetCachedDatabases(); len(got) != 0 {
 		t.Fatalf("failed load stored: %v", got)
 	}
+	if _, err := pool.GetCacheForDatabase(context.Background(), "db1"); err == nil || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("lookup during backoff: err = %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("loads during backoff = %d, want 1", calls.Load())
+	}
+	time.Sleep(60 * time.Millisecond)
 	if _, err := pool.GetCacheForDatabase(context.Background(), "db1"); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
@@ -137,9 +146,11 @@ func TestCachePool_LoadFailureIsNotCached(t *testing.T) {
 	}
 }
 
-// Evicting a database closes its connection pool.
+// Evicting a database closes its connection pool, after a delay: analyses
+// that started before the eviction still hold the cache and use its pool.
 func TestCachePool_EvictionClosesConnection(t *testing.T) {
 	pool := NewCachePool("postgres://u:p@localhost:5432/x", &PoolOptions{MaxDatabases: 1})
+	pool.retireAfter = 100 * time.Millisecond
 	pool.load = func(ctx context.Context, db string) (*Cache, error) { return fakeCache(), nil }
 	ctx := context.Background()
 	if _, err := pool.GetCacheForDatabase(ctx, "a"); err != nil {
@@ -158,6 +169,9 @@ func TestCachePool_EvictionClosesConnection(t *testing.T) {
 	pool.mu.RUnlock()
 	if kept {
 		t.Error("evicted database kept its connection")
+	}
+	if err := conn.PingContext(ctx); err != nil {
+		t.Errorf("evicted pool closed under analyses still using it: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for conn.PingContext(ctx) == nil {
@@ -270,6 +284,7 @@ func TestCachePool_DeadConnectionIsReplaced(t *testing.T) {
 	d := &pathDB{pingErr: errors.New("broken pipe")}
 	dead := newPathDB(t, d)
 	pool := NewCachePool("postgres://u:p@127.0.0.1:1/x?connect_timeout=1", nil)
+	pool.retireAfter = time.Millisecond
 	pool.connections["appdb"] = dead
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -284,8 +299,12 @@ func TestCachePool_DeadConnectionIsReplaced(t *testing.T) {
 	if kept {
 		t.Error("dead connection kept")
 	}
-	if dead.PingContext(ctx) == nil || !strings.Contains(dead.PingContext(ctx).Error(), "closed") {
-		t.Error("dead connection pool not closed")
+	deadline := time.Now().Add(2 * time.Second)
+	for err := dead.PingContext(ctx); err == nil || !strings.Contains(err.Error(), "closed"); err = dead.PingContext(ctx) {
+		if time.Now().After(deadline) {
+			t.Fatal("dead connection pool not closed")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
