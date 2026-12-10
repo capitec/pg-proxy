@@ -2378,6 +2378,8 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 		})
 	}
 	var wg sync.WaitGroup
+	// What each node owes the client; see shuntRouter.
+	replies := [2]*nodeReplies{newNodeReplies(), newNodeReplies()}
 
 	// Shunt connection (lazy initialized)
 	var shuntConn net.Conn
@@ -2449,24 +2451,19 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 					}
 					shuntMu.Unlock()
 					_ = conn.Close()
+					// Replies the client is waiting for will not come.
+					if replies[slowNode].busy() {
+						closeDone("shunt server read error")
+					}
 					return
 				}
 				slog.Debug("shunt server message", "type", fmt.Sprintf("%T", msg))
-
-				// Check if this is an error response - enhance it
-				if errResp, ok := msg.(*pgproto3.ErrorResponse); ok {
-					select {
-					case clientWrites <- createShuntedQueryError(errResp):
-					case <-done:
-						return
-					}
-					continue
+				out, err := shuntReaderMessage(replies[slowNode], msg, createShuntedQueryError)
+				if err != nil {
+					slog.Debug("dropping shunt server message", "error", err)
 				}
-
-				if encoded, err := msg.Encode(nil); err == nil {
-					select {
-					case clientWrites <- encoded:
-					case <-done:
+				for _, b := range out {
+					if !sendToClient(clientWrites, done, b) {
 						return
 					}
 				}
@@ -2484,12 +2481,6 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 		runClientWriter(clientConn, clientWrites, done, closeDone)
 	}()
 	p.startSessionExpiry(clientConn, clientWrites, done, closeDone, &wg)
-
-	// Fast backend transaction status from its last ReadyForQuery.
-	var txStatus atomic.Uint32
-	txStatus.Store('I')
-	// Keeps refusals in order with the backend's replies to pipelined messages.
-	var order replyOrder
 
 	// Fast server -> Client forwarding
 	wg.Add(1)
@@ -2509,19 +2500,13 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				}
 				return
 			}
-			if rfq, ok := msg.(*pgproto3.ReadyForQuery); ok {
-				txStatus.Store(uint32(rfq.TxStatus))
-			}
 			logServerMessage(msg)
-			if refusal := order.beforeBackendMessage(msg); refusal != nil {
-				if !sendToClient(clientWrites, done, refusal) {
-					return
-				}
+			out, err := shuntReaderMessage(replies[fastNode], msg, nil)
+			if err != nil {
+				slog.Debug("dropping fast server message", "error", err)
 			}
-			if encoded, err := msg.Encode(nil); err == nil {
-				select {
-				case clientWrites <- encoded:
-				case <-done:
+			for _, b := range out {
+				if !sendToClient(clientWrites, done, b) {
 					return
 				}
 			}
@@ -2533,27 +2518,17 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	go func() {
 		defer wg.Done()
 		defer recoverSession("client reader", closeDone)
-		// See proxyQueryPhase: after a refused Parse, discard until Sync.
-		skipUntilSync := false
-		var syncRefusal []byte // refusal to deliver with the client's next Sync
-		// refuse answers msg with errResp, in its place among the backend's
-		// replies (see replyOrder).
-		refuse := func(msg pgproto3.FrontendMessage, errResp []byte) bool {
-			if _, isParse := msg.(*pgproto3.Parse); isParse {
-				// The client's Sync ends the cycle; the backend's
-				// ReadyForQuery for it carries the refusal.
-				if syncRefusal == nil {
-					syncRefusal = errResp
-				}
-				skipUntilSync = true
-				return true
-			}
-			order.expect(errResp)
-			if _, err := fastConn.Write(syncMessage); err != nil {
-				closeDone("server write error: " + err.Error())
-				return false
-			}
-			return true
+		r := &shuntRouter{
+			p: p, database: database, clientIP: clientIP, username: username, analysisRole: analysisRole,
+			fastConn: fastConn,
+			getShunt: func() (net.Conn, error) {
+				c, _, err := getShuntConn()
+				return c, err
+			},
+			replies:   replies,
+			done:      done,
+			closeDone: closeDone,
+			stmts:     map[string]*shuntStatement{},
 		}
 		for {
 			msg, err := client.Receive()
@@ -2569,132 +2544,32 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				return
 			}
 
-			if skipUntilSync {
-				switch msg.(type) {
-				case *pgproto3.Sync:
-					skipUntilSync = false // forward it to the fast node, which answers with ReadyForQuery
-				case *pgproto3.Terminate:
-				default:
-					continue
-				}
-			}
-
-			if errResp := p.sessionPolicyRefusal(msg); errResp != nil {
-				slog.Warn("refusing client message by session policy (shunt)", "type", fmt.Sprintf("%T", msg))
-				if !refuse(msg, errResp) {
-					return
-				}
-				continue
-			}
-
-			var query string
-			switch m := msg.(type) {
-			case *pgproto3.Query:
-				slog.Debug("client query (shunt mode)", "query", m.String)
-				query = m.String
-			case *pgproto3.Parse:
-				slog.Debug("client parse (shunt mode)", "name", m.Name, "query", m.Query)
-				query = m.Query
-			case *pgproto3.Terminate:
+			if _, ok := msg.(*pgproto3.Terminate); ok {
 				if encoded, err := msg.Encode(nil); err == nil {
 					_, _ = fastConn.Write(encoded)
 				}
 				closeDone("client sent Terminate")
 				return
-			default:
-				logClientMessageType(msg)
 			}
 
-			// If we have a query, check for blocked operations and analyze
-			if query != "" {
-				// Block write queries in shunt mode
-				if isWriteQuery(query) {
-					slog.Warn("blocking write query in shunt mode", "fingerprint", fingerprintQuery(query))
-					slog.Debug("blocked query text", "query", query)
-					if !refuse(msg, createShuntBlockedError("write operations not allowed")) {
-						return
-					}
+			// See proxyQueryPhase: after a refusal, discard until Sync.
+			if r.skipUntilSync {
+				if _, ok := msg.(*pgproto3.Sync); !ok {
 					continue
 				}
-
-				// Block transactions in shunt mode
-				if isTransactionQuery(query) {
-					slog.Warn("blocking transaction in shunt mode", "fingerprint", fingerprintQuery(query))
-					if !refuse(msg, createShuntBlockedError("transactions not allowed")) {
-						return
-					}
-					continue
-				}
-
-				// Analyze the query to determine routing
-				approved, shunted, reason := p.analyzeQueryShunt(database, query, clientIP, username, analysisRole)
-
-				// Masking applies whichever node the query goes to.
-				masked, maskErr := p.maskMessage(msg, query)
-				if maskErr != nil {
-					if !refuse(msg, maskingErrorResponse(maskErr)) {
-						return
-					}
-					continue
-				}
-				msg = masked
-
-				if shunted {
-					// Route to shunt node
-					slog.Info("routing query to shunt node", "fingerprint", fingerprintQuery(query), "reason", reason)
-					sc, ss, err := getShuntConn()
-					if err != nil {
-						// The error names the shunt address and its auth outcome: log only.
-						errID := newErrorID()
-						slog.Error("failed to get shunt connection, blocking query", "error", err, "error_id", errID)
-						if !refuse(msg, createErrorResponse("shunt node unavailable", errorReference(errID), "")) {
-							return
-						}
-						continue
-					}
-
-					// Forward to shunt server
-					if encoded, err := msg.Encode(nil); err == nil {
-						if _, err := sc.Write(encoded); err != nil {
-							errID := newErrorID()
-							slog.Error("error writing to shunt server", "error", err, "error_id", errID)
-							// Don't close done here, just report error to client
-							if !refuse(msg, createErrorResponse("shunt node error", errorReference(errID), "")) {
-								return
-							}
-							continue
-						}
-					}
-					_ = ss // shuntServer is used in goroutine
-					continue
-				}
-
-				// Approved query - route to fast node
-				if !approved {
-					// This shouldn't happen in shunt mode (rejected = shunted), but handle it
-					slog.Warn("query rejected but not shunted, blocking", "fingerprint", fingerprintQuery(query), "reason", reason)
-					if !refuse(msg, createErrorResponse(reason, "", "")) {
-						return
-					}
-					continue
-				}
-
-				slog.Debug("routing query to fast node", "query", query)
+				r.skipUntilSync = false
 			}
 
-			// Forward to fast server (default path for approved queries and non-query messages)
-			if producesReadyForQuery(msg) {
-				order.expect(syncRefusal)
-				syncRefusal = nil
-			}
-			if encoded, err := msg.Encode(nil); err == nil {
-				if _, err := fastConn.Write(encoded); err != nil {
-					if err != io.EOF {
-						slog.Error("error writing to fast server", "error", err)
-					}
-					closeDone("server write error: " + err.Error())
+			if errResp := p.sessionPolicyRefusal(msg); errResp != nil {
+				slog.Warn("refusing client message by session policy (shunt)", "type", fmt.Sprintf("%T", msg))
+				if !r.refuse(msg, errResp) {
 					return
 				}
+				continue
+			}
+
+			if !r.handle(msg) {
+				return
 			}
 		}
 	}()
@@ -2867,6 +2742,12 @@ func cachedReasonFor(cached *cache.ApprovedQuery, analysisRole string) string {
 // In shunt mode: approved queries go to fast node, rejected queries are shunted.
 // database is the client's connected database for accurate metadata lookup.
 func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username, analysisRole string) (approved bool, shunted bool, reason string) {
+	return p.analyzeQueryShuntUsing(p.cache, database, query, clientIP, username, analysisRole)
+}
+
+// analyzeQueryShuntUsing is analyzeQueryShunt with the approval cache to read
+// and write; nil analyses without one.
+func (p *Proxy) analyzeQueryShuntUsing(approvals cache.ApprovalCache, database, query, clientIP, username, analysisRole string) (approved bool, shunted bool, reason string) {
 	if p.analyzer == nil {
 		// No agent configured - all queries go to fast node
 		return true, false, "passthrough mode"
@@ -2889,8 +2770,8 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username, analysisR
 	cacheKey := approvalCacheKey(database, query)
 
 	// Check cache first
-	if p.cache != nil {
-		cached, err := p.cache.Get(ctx, cacheKey)
+	if approvals != nil {
+		cached, err := approvals.Get(ctx, cacheKey)
 		if err != nil {
 			slog.Error("cache error", "error", err)
 		} else if cached != nil {
@@ -2934,7 +2815,7 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username, analysisR
 	}
 
 	// Cache the decision
-	if p.cache != nil {
+	if approvals != nil {
 		status := cache.StatusApproved
 		shuntedFlag := false
 		if !decision.Approved {
@@ -2951,7 +2832,7 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username, analysisR
 			Shunted:     shuntedFlag,
 			AnalyzedFor: roleTag(analysisRole),
 		}
-		if err := p.cache.Set(ctx, cacheKey, approval, approvalCacheTTL); err != nil {
+		if err := approvals.Set(ctx, cacheKey, approval, approvalCacheTTL); err != nil {
 			slog.Error("cache set error", "error", err)
 		} else {
 			slog.Debug("cache set (shunt)", "fingerprint", fingerprint[:8], "status", status, "shunted", shuntedFlag)
