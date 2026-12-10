@@ -272,6 +272,44 @@ func TestInitCache_ValkeyStoreOptions(t *testing.T) {
 	}
 }
 
+// Previous HMAC keys from config reach the shared store: a value signed
+// with the previous key is read, and new values are signed with the current
+// key only.
+func TestInitCache_ValkeyHMACPreviousKeys(t *testing.T) {
+	mr := miniredis.RunT(t)
+	cur := []byte("0123456789abcdef0123456789abcdef")
+	old := []byte("ffffffffffffffffffffffffffffffff")
+	ctx := context.Background()
+
+	// A proxy still on the old key writes an approval.
+	before, _, _, _ := initCache(ctx, &config.Config{ValkeyURL: "redis://" + mr.Addr(), ValkeyKeyPrefix: "t:", ValkeyHMACKey: old})
+	if err := before.Set(ctx, "k", &cache.ApprovedQuery{Fingerprint: "f", Status: cache.StatusApproved}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	_ = before.Close()
+
+	approvals, _, _, store := initCache(ctx, &config.Config{
+		ValkeyURL:              "redis://" + mr.Addr(),
+		ValkeyKeyPrefix:        "t:",
+		ValkeyHMACKey:          cur,
+		ValkeyHMACPreviousKeys: [][]byte{old},
+	})
+	t.Cleanup(func() { _ = approvals.Close() })
+	if store.PreviousKeyCount() != 1 {
+		t.Fatalf("PreviousKeyCount() = %d, want 1", store.PreviousKeyCount())
+	}
+	if got, err := approvals.Get(ctx, "k"); err != nil || got == nil || got.Status != cache.StatusApproved {
+		t.Fatalf("value signed with the previous key not read: %+v, %v", got, err)
+	}
+
+	// A proxy that has dropped the old key treats it as a miss, not an error.
+	after, _, _, _ := initCache(ctx, &config.Config{ValkeyURL: "redis://" + mr.Addr(), ValkeyKeyPrefix: "t:", ValkeyHMACKey: cur})
+	t.Cleanup(func() { _ = after.Close() })
+	if got, err := after.Get(ctx, "k"); err != nil || got != nil {
+		t.Fatalf("retired-key value: got %+v, err %v; want a miss", got, err)
+	}
+}
+
 func TestInitCache_UnsignedValkeyWarns(t *testing.T) {
 	mr := miniredis.RunT(t)
 	logs := captureSlog(t)
