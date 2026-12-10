@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"pgproxy/internal/agent"
@@ -17,11 +18,18 @@ type Generator struct {
 	db      *sql.DB
 	llm     agent.Converser
 	schemas []string // nil means all schemas
+	// allowSampleData reads one row per table and puts its values in the
+	// LLM prompt. Off by default: only schema information is sent.
+	allowSampleData bool
 }
 
 // GeneratorConfig holds configuration for the generator
 type GeneratorConfig struct {
 	Schemas []string // schemas to scan, nil/empty = all user schemas
+	// AllowSampleData sends one row of real data per table to the LLM
+	// (CONFIG_GENERATOR_ALLOW_SAMPLE_DATA). Off by default, because those
+	// values are customer data and usually PII.
+	AllowSampleData bool
 }
 
 // NewGenerator creates a new config generator
@@ -32,9 +40,10 @@ func NewGenerator(ctx context.Context, db *sql.DB, cfg GeneratorConfig, proxyCfg
 	}
 
 	return &Generator{
-		db:      db,
-		llm:     client,
-		schemas: cfg.Schemas,
+		db:              db,
+		llm:             client,
+		schemas:         cfg.Schemas,
+		allowSampleData: cfg.AllowSampleData,
 	}, nil
 }
 
@@ -44,14 +53,15 @@ type TableInfo struct {
 	Name    string
 	IsView  bool
 	Columns []ColumnInfo
-	Sample  map[string]any // sample row data, nil if table is empty
+	Sample  map[string]any // sample row data, nil if not read or table is empty
 }
 
 // ColumnInfo holds column metadata
 type ColumnInfo struct {
-	Name     string
-	DataType string
-	Nullable bool
+	Name        string
+	DataType    string
+	Nullable    bool
+	Constraints []string // PRIMARY KEY, UNIQUE, FOREIGN KEY
 }
 
 // GeneratedConfig is the output of the generator
@@ -88,7 +98,12 @@ func (g *Generator) Generate(ctx context.Context) (*GeneratedConfig, error) {
 		return nil, fmt.Errorf("failed to get tables: %w", err)
 	}
 
-	slog.Info("starting config generation", "tables", len(tables))
+	slog.Info("starting config generation", "tables", len(tables), "sample_data", g.allowSampleData)
+	if g.allowSampleData {
+		slog.Warn("CONFIG_GENERATOR_ALLOW_SAMPLE_DATA is enabled: one row of real data from every scanned table is sent to the LLM; these values may contain customer PII",
+			"tables", len(tables),
+		)
+	}
 
 	config := &GeneratedConfig{
 		Tables:            make([]GeneratedTableConfig, 0, len(tables)),
@@ -174,12 +189,21 @@ func (g *Generator) getTables(ctx context.Context) ([]TableInfo, error) {
 		}
 		t.Columns = cols
 
-		// Get sample row
-		sample, err := g.getSampleRow(ctx, t.Schema, t.Name)
-		if err != nil {
-			slog.Warn("failed to get sample row", "table", t.Name, "error", err)
+		// Key constraints help a schema-only analysis; without them the
+		// table is still analyzed from names and types.
+		if err := g.addConstraints(ctx, t.Schema, t.Name, t.Columns); err != nil {
+			slog.Warn("failed to get constraints", "table", t.Name, "error", err)
 		}
-		t.Sample = sample
+
+		// Row values are read only on explicit opt-in: they are customer
+		// data and would be sent to the LLM.
+		if g.allowSampleData {
+			sample, err := g.getSampleRow(ctx, t.Schema, t.Name)
+			if err != nil {
+				slog.Warn("failed to get sample row", "table", t.Name, "error", err)
+			}
+			t.Sample = sample
+		}
 
 		tables = append(tables, t)
 	}
@@ -215,6 +239,46 @@ func (g *Generator) getColumns(ctx context.Context, schema, table string) ([]Col
 	}
 
 	return cols, rows.Err()
+}
+
+// addConstraints records the primary key, unique and foreign key
+// constraints each column takes part in. Catalog data only.
+func (g *Generator) addConstraints(ctx context.Context, schema, table string, cols []ColumnInfo) error {
+	query := `
+		SELECT
+			kcu.column_name,
+			tc.constraint_type
+		FROM information_schema.table_constraints tc
+		JOIN information_schema.key_column_usage kcu
+		  ON kcu.constraint_schema = tc.constraint_schema
+		 AND kcu.constraint_name = tc.constraint_name
+		 AND kcu.table_schema = tc.table_schema
+		 AND kcu.table_name = tc.table_name
+		WHERE tc.table_schema = $1 AND tc.table_name = $2
+		  AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
+		ORDER BY kcu.column_name, tc.constraint_type
+	`
+
+	rows, err := g.db.QueryContext(ctx, query, schema, table)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	idx := make(map[string]int, len(cols))
+	for i, c := range cols {
+		idx[c.Name] = i
+	}
+	for rows.Next() {
+		var col, kind string
+		if err := rows.Scan(&col, &kind); err != nil {
+			return err
+		}
+		if i, ok := idx[col]; ok && !slices.Contains(cols[i].Constraints, kind) {
+			cols[i].Constraints = append(cols[i].Constraints, kind)
+		}
+	}
+	return rows.Err()
 }
 
 // sampleRowQuery builds the query that reads one sample row. Schema and
@@ -300,16 +364,23 @@ func (g *Generator) buildAnalysisPrompt(table TableInfo) string {
 		if col.Nullable {
 			nullable = " (nullable)"
 		}
-		fmt.Fprintf(&sb, "  - %s: %s%s\n", col.Name, col.DataType, nullable)
+		constraints := ""
+		if len(col.Constraints) > 0 {
+			constraints = " [" + strings.Join(col.Constraints, ", ") + "]"
+		}
+		fmt.Fprintf(&sb, "  - %s: %s%s%s\n", col.Name, col.DataType, nullable, constraints)
 	}
 
-	if table.Sample != nil {
+	switch {
+	case !g.allowSampleData:
+		sb.WriteString("\n(No sample data is provided - decide from the schema only)\n")
+	case table.Sample != nil:
 		sb.WriteString("\nSample row:\n")
 		for _, col := range table.Columns {
 			val := table.Sample[col.Name]
 			fmt.Fprintf(&sb, "  - %s: %v\n", col.Name, formatSampleValue(val))
 		}
-	} else {
+	default:
 		sb.WriteString("\n(Table is empty - no sample data available)\n")
 	}
 
@@ -414,7 +485,10 @@ func (g *Generator) parseAnalysisResponse(table TableInfo, response string) (*Ge
 		config.Comments = append(config.Comments, singleLine(analysis.TableComment, 200))
 	}
 
-	if table.Sample == nil {
+	switch {
+	case !g.allowSampleData:
+		config.Comments = append(config.Comments, "REVIEW - Analysis based on schema only (no sample data sent to the LLM)")
+	case table.Sample == nil:
 		config.Comments = append(config.Comments, "REVIEW - No sample data available, analysis based on schema only")
 	}
 

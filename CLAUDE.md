@@ -205,6 +205,8 @@ Generate config automatically:
 ```bash
 export CONFIG_GENERATOR_MODE=true
 export CONFIG_GENERATOR_SCHEMAS=public
+# Schema only by default; CONFIG_GENERATOR_ALLOW_SAMPLE_DATA=true also sends
+# one row of real data per table to the LLM (logs a warning)
 ./pgproxy
 ```
 
