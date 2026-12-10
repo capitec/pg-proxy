@@ -528,6 +528,46 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		return "", fmt.Errorf("database connection not available")
 	}
 
+	// The statement to explain. The LLM usually knows only the normalized
+	// query, with $n placeholders; when it asks about the query under
+	// review, the original is explained instead, so the plan reflects the
+	// real constants (redacted from the plan below). A query with $n
+	// parameters, which the original itself has when it came through the
+	// extended protocol, is explained as a generic plan.
+	maxParam, err := parseSingleStatement(query)
+	if err != nil {
+		return "", fmt.Errorf("explain: %w", err)
+	}
+	target, targetMax := query, maxParam
+	if t.redact && t.original != "" && sameQueryShape(query, t.original) {
+		if targetMax, err = parseSingleStatement(t.original); err != nil {
+			return "", fmt.Errorf("explain: %w", err)
+		}
+		target = t.original
+	}
+
+	// Checks run before a connection is taken for EXPLAIN: they need a
+	// connection of their own, and the per-database pool is small, so
+	// holding one while waiting for another deadlocks concurrent analyses.
+	if t.access != nil {
+		// EXPLAIN only what the client's role could read itself, and only
+		// when planning it runs no code the client could have written.
+		// The original query is checked too, since it may be explained
+		// instead.
+		checks := []string{query}
+		if t.original != "" && t.original != query && sameQueryShape(query, t.original) {
+			checks = append(checks, t.original)
+		}
+		for _, q := range checks {
+			if err = t.access.queryVisible(ctx, q); err != nil {
+				return "", fmt.Errorf("explain: %w", err)
+			}
+			if err = t.access.codeTrusted(ctx, q); err != nil {
+				return "", fmt.Errorf("explain: %w", err)
+			}
+		}
+	}
+
 	// A connection of its own, so that one left with session state it should
 	// not keep (see explainGeneric) can be dropped instead of pooled.
 	conn, err := t.db.Conn(ctx)
@@ -556,54 +596,21 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		}
 	}()
 
-	if t.access != nil {
-		// EXPLAIN only what the client's role could read itself. The
-		// original query is checked too, since it may be explained instead.
-		if err = t.access.queryVisible(ctx, query); err != nil {
-			return "", fmt.Errorf("explain: %w", err)
-		}
-		if t.original != "" && sameQueryShape(query, t.original) {
-			if err = t.access.queryVisible(ctx, t.original); err != nil {
-				return "", fmt.Errorf("explain: %w", err)
-			}
-		}
-	}
-
 	if _, err = tx.ExecContext(ctx, "SET LOCAL statement_timeout = '5s'"); err != nil {
 		return "", fmt.Errorf("explain: set timeout failed: %w", err)
 	}
 
-	if !t.redact {
-		var planJSON string
-		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query).Scan(&planJSON)
-		if err != nil {
-			return "", fmt.Errorf("explain failed: %w", err)
-		}
-		return planJSON, nil
-	}
-
-	// Redacting mode. The LLM only knows the normalized query, so the
-	// query it asks about is usually that one, with $n placeholders.
-	maxParam, err := parseSingleStatement(query)
-	if err != nil {
-		return "", fmt.Errorf("explain: %w", err)
-	}
 	var planJSON string
-	switch {
-	case t.original != "" && sameQueryShape(query, t.original):
-		// Same query as the one under review: explain the real one, so the
-		// plan reflects the real constants, then redact them from the plan.
-		if _, err = parseSingleStatement(t.original); err != nil {
-			return "", fmt.Errorf("explain: %w", err)
-		}
-		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+t.original).Scan(&planJSON) //nolint:gosec // G701: explaining the client's own query is the purpose; parsed as one statement above, in a read-only transaction that is rolled back
-	case maxParam > 0:
-		planJSON, dirty, err = explainGeneric(ctx, tx, query, maxParam)
-	default:
-		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query).Scan(&planJSON)
+	if targetMax > 0 {
+		planJSON, dirty, err = explainGeneric(ctx, tx, target, targetMax)
+	} else {
+		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+target).Scan(&planJSON) //nolint:gosec // G701: explaining the client's own query is the purpose; parsed as one statement above, in a read-only transaction that is rolled back
 	}
 	if err != nil {
 		return "", fmt.Errorf("explain failed: %w", err)
+	}
+	if !t.redact {
+		return planJSON, nil
 	}
 	return redactPlanJSON(planJSON), nil
 }

@@ -155,7 +155,7 @@ func TestRelationAccessAgainstPostgres(t *testing.T) {
 
 	for q, ok := range map[string]bool{
 		"SELECT * FROM pp_visible":  true,
-		"SELECT id FROM pp_partial": true,
+		"SELECT id FROM pp_partial": false, // column grants only: no EXPLAIN (row estimates are an oracle)
 		"SELECT * FROM pp_hidden":   false,
 		"SELECT * FROM pp_visible v WHERE EXISTS (SELECT 1 FROM pp_hidden)": false,
 		"WITH x AS (SELECT * FROM pp_visible) SELECT * FROM x":              true,
