@@ -238,6 +238,12 @@ type Config struct {
 	// ConfigGeneratorSchemas specifies which schemas to scan (comma-separated, empty = all)
 	ConfigGeneratorSchemas []string
 
+	// ConfigGeneratorAllowSampleData lets the config generator read one row
+	// from every scanned table and send its values to the LLM. Off by
+	// default: the LLM then sees only the schema (names, types, nullability,
+	// key constraints). Configured via CONFIG_GENERATOR_ALLOW_SAMPLE_DATA=true.
+	ConfigGeneratorAllowSampleData bool
+
 	// ShuntNodeURL is the PostgreSQL connection string for the shunt node (slow/bad query destination)
 	// Only used when Mode is "shunt". Uses same credentials as BackendURL.
 	ShuntNodeURL string
@@ -515,6 +521,7 @@ func LoadFromEnv() (*Config, error) {
 		MetadataCacheTTL:                env.duration("METADATA_CACHE_TTL", 1*time.Hour),
 		ConfigGeneratorMode:             env.boolean("CONFIG_GENERATOR_MODE", false),
 		ConfigGeneratorSchemas:          parseSchemaList(os.Getenv("CONFIG_GENERATOR_SCHEMAS")),
+		ConfigGeneratorAllowSampleData:  env.boolean("CONFIG_GENERATOR_ALLOW_SAMPLE_DATA", false),
 		ShuntNodeURL:                    shuntNodeURL,
 		// OIDC Authentication
 		AuthEnabled:            env.boolean("OIDC_AUTH", false),

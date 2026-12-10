@@ -55,3 +55,23 @@ func TestLoadFromEnv_AnalysisClientPrivilegesOptOut(t *testing.T) {
 		t.Error("ANALYSIS_CLIENT_PRIVILEGES=false not applied")
 	}
 }
+
+func TestLoadFromEnv_ConfigGeneratorSampleDataOptIn(t *testing.T) {
+	t.Setenv("PG_BACKEND_URL", testBackendURL)
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ConfigGeneratorAllowSampleData {
+		t.Error("CONFIG_GENERATOR_ALLOW_SAMPLE_DATA defaults to true")
+	}
+
+	t.Setenv("CONFIG_GENERATOR_ALLOW_SAMPLE_DATA", "true")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ConfigGeneratorAllowSampleData {
+		t.Error("CONFIG_GENERATOR_ALLOW_SAMPLE_DATA=true not applied")
+	}
+}
