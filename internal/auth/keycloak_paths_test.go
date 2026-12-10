@@ -51,8 +51,7 @@ func TestValidateToken_JWKSUnavailable(t *testing.T) {
 // check iss against: every token is refused.
 func TestValidateToken_NoExpectedIssuer(t *testing.T) {
 	idp := newTestIdP(t)
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/.well-known/openid-configuration" {
 			_ = json.NewEncoder(w).Encode(map[string]string{"jwks_uri": idp.srv.URL + "/certs"})
 			return

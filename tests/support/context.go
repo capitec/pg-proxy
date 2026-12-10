@@ -207,7 +207,7 @@ func (tc *TestContext) StartProxyExpectingFailure(timeout time.Duration) error {
 		return nil
 	case <-time.After(timeout):
 		_ = tc.proxyCmd.Process.Kill()
-		<-exited
+		<-exited //nolint:errcheck // the exit status after Kill is expected
 		tc.proxyCmd = nil
 		stdout, stderr := tc.GetProxyOutput()
 		return fmt.Errorf("proxy still running after %s, expected a startup failure\nstdout: %s\nstderr: %s", timeout, stdout, stderr)
@@ -399,12 +399,12 @@ func (tc *TestContext) StopProxy() error {
 		}()
 
 		select {
-		case <-done:
-			// Process exited cleanly
+		case err := <-done:
+			_ = err // an exit status after Terminate is not a failure
 		case <-time.After(3 * time.Second):
 			// Force kill if graceful shutdown takes too long
 			_ = tc.proxyCmd.Process.Kill()
-			<-done
+			<-done //nolint:errcheck // the exit status after Kill is expected
 		}
 	}
 	return nil

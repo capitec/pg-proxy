@@ -232,10 +232,6 @@ func paymentsInference() *InferredTableMasking {
 	}
 }
 
-func isCardNumber(fields []string, star bool) bool {
-	return !star && len(fields) > 0 && fields[len(fields)-1] == "card_number"
-}
-
 // cardExposed reports raw card_number in an output position of any SELECT
 // (the payments table is not users, so exposedRefs' users scoping is not used).
 func cardExposed(q string) bool {

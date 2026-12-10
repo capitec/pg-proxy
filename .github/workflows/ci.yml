@@ -10,7 +10,7 @@ on:
 env:
   # Keep in step with the toolchain directive in go.mod.
   GO_VERSION: "1.27.5"
-  LINT_VERSION: "2.11.4"
+  LINT_VERSION: "2.16.0"
   DOCKER_IMAGE: ${{ github.repository_owner }}/pgproxy
 
 # Least privilege for the GITHUB_TOKEN; no job here needs to write.

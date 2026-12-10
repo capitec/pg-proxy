@@ -182,7 +182,7 @@ func TestCachePool_GetStats(t *testing.T) {
 	pool.mu.Lock()
 	pool.caches["db1"] = &Cache{
 		Tables: map[string]*Table{
-			"public.users": {Schema: "public", Name: "users"},
+			"public.users":  {Schema: "public", Name: "users"},
 			"public.orders": {Schema: "public", Name: "orders"},
 		},
 		Indexes: map[string][]*Index{

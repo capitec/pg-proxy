@@ -18,7 +18,7 @@ import (
 // correct server signature it returns the authentication message to send.
 func fakeSCRAMServer(t *testing.T, conn net.Conn, password string, iter int, final func(sig []byte) []byte) {
 	t.Helper()
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	readMsg := func() []byte {
 		h := make([]byte, 5)
 		if _, err := io.ReadFull(conn, h); err != nil {
@@ -99,7 +99,7 @@ func TestSCRAMRequiresValidServerSignature(t *testing.T) {
 			client, server := net.Pipe()
 			go fakeSCRAMServer(t, server, "secret", 4096, tc.final)
 			err := (&Proxy{}).performSCRAMAuth(client, "svc", "secret")
-			client.Close()
+			_ = client.Close()
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -139,15 +139,15 @@ func TestReadBackendBodyRejectsBadLengths(t *testing.T) {
 		if _, err := p.readBackendBody(client, h); err == nil {
 			t.Errorf("length %d accepted", l)
 		}
-		client.Close()
-		server.Close()
+		_ = client.Close()
+		_ = server.Close()
 	}
 }
 
 func TestCleartextPasswordOnlyOverTLS(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = server.Close() }()
 	if (&Proxy{}).cleartextPasswordAllowed(client) {
 		t.Error("cleartext password allowed on a plain connection")
 	}
