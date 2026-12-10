@@ -214,3 +214,13 @@ func duplicateStatementError(name string) []byte {
 		Message: "prepared statement \"" + name + "\" already exists",
 	})
 }
+
+// onlyExecutes reports whether ops has EXECUTEs and nothing else.
+func onlyExecutes(ops []sqlStmtOp) bool {
+	for _, op := range ops {
+		if op.kind != sqlExecute {
+			return false
+		}
+	}
+	return len(ops) > 0
+}

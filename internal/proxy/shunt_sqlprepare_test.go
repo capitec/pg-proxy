@@ -92,3 +92,17 @@ func TestShuntSQLPrepare_DeallocateAll(t *testing.T) {
 		"*pgproto3.ParseComplete", "*pgproto3.BindComplete", "C:SHUNT:SELECT * FROM big", "Z:I")
 	s.end(t)
 }
+
+// An EXECUTE is analysed with its values. When that sends it to the node
+// that does not hold the statement, the statement's query with the values
+// runs there instead.
+func TestShuntSQLPrepare_ExecuteAnalysedWithValues(t *testing.T) {
+	s := startShuntSession(t, 0)
+	s.client.send(&pgproto3.Query{String: "PREPARE p2 AS SELECT * FROM t LIMIT $1"})
+	wantReplies(t, "prepare", s.client.until(), "C:FAST:PREPARE p2 AS SELECT * FROM t LIMIT $1", "Z:I")
+	s.client.send(&pgproto3.Query{String: "EXECUTE p2(5)"})
+	wantReplies(t, "small", s.client.until(), "C:FAST:SELECT * FROM t LIMIT $1", "Z:I")
+	s.client.send(&pgproto3.Query{String: "EXECUTE p2(1000000)"})
+	wantReplies(t, "large", s.client.until(), "C:SHUNT:SELECT * FROM t LIMIT 1000000", "Z:I")
+	s.end(t)
+}

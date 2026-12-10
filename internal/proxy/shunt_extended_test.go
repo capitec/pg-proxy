@@ -76,6 +76,7 @@ func (n *statefulNode) serve(conn net.Conn, startup bool) {
 				}
 				stmts[f[1]] = strings.Join(f[3:], " ")
 			case len(f) == 2 && f[0] == "EXECUTE":
+				f[1], _, _ = strings.Cut(f[1], "(")
 				q, ok := stmts[f[1]]
 				if !ok {
 					_, _ = conn.Write(append(regMsg(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "26000", Message: "prepared statement " + f[1] + " does not exist"}),
