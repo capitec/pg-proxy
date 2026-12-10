@@ -21,6 +21,9 @@ type RedshiftAgent struct {
 	// (LLM_SEND_RAW_QUERY=true). By default constants are stripped.
 	sendRawQuery bool
 
+	// storeRawQuery: see PostgreSQLAgent.
+	storeRawQuery bool
+
 	// clientPrivileges limits the tools to what the client's user may
 	// SELECT (ANALYSIS_CLIENT_PRIVILEGES). The user comes from
 	// WithClientRole on the analysis context.
@@ -41,6 +44,7 @@ func NewRedshiftAgent(ctx context.Context, db *sql.DB, cache *metadata.RedshiftC
 		cache:            cache,
 		tools:            NewRedshiftTools(db, cache),
 		sendRawQuery:     cfg.LLMSendRawQuery,
+		storeRawQuery:    cfg.StoreRawQuery,
 		clientPrivileges: cfg.AnalysisClientPrivileges,
 	}, nil
 }
@@ -168,7 +172,8 @@ func (s *RedshiftAgent) AnalyzeQuery(ctx context.Context, database string, query
 
 		// If no tool calls, we have the final response
 		if len(resp.ToolCalls) == 0 {
-			return parseDecisionRedshift(resp.TextContent)
+			d, err := parseDecisionRedshift(resp.TextContent)
+			return storableVerdict(d, err, query, s.sendRawQuery, s.storeRawQuery)
 		}
 
 		// Process tool calls

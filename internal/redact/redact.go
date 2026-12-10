@@ -5,6 +5,7 @@ package redact
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	pg_query "github.com/pganalyze/pg_query_go/v6"
@@ -194,4 +195,69 @@ func wordBefore(s string, end int) string {
 		k--
 	}
 	return s[k:end]
+}
+
+// minValueLen is the shortest query value Values replaces: shorter strings
+// ("a", "ok") are too likely to occur in prose by chance.
+const minValueLen = 3
+
+// QueryValues returns the string constants written in query, without their
+// quotes, of at least minValueLen characters. They are what an LLM that saw
+// the raw query may echo without quoting (an e-mail address in its prose),
+// which Literals cannot recognise. A query that does not scan has none.
+func QueryValues(query string) []string {
+	res, err := pg_query.Scan(query)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, tok := range res.Tokens {
+		if tok.Token != pg_query.Token_SCONST && tok.Token != pg_query.Token_USCONST {
+			continue
+		}
+		start, end := int(tok.Start), int(tok.End)
+		if start < 0 || end > len(query) || start >= end {
+			continue
+		}
+		v := unquoteConst(query[start:end])
+		if len(v) >= minValueLen && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// unquoteConst strips the quoting of a string constant token: '...',
+// E'...', U&'...', B'...', X'...' and $tag$...$tag$.
+func unquoteConst(t string) string {
+	if strings.HasPrefix(t, "$") {
+		if i := strings.IndexByte(t[1:], '$'); i >= 0 {
+			tag := t[:i+2]
+			if len(t) >= 2*len(tag) && strings.HasSuffix(t, tag) {
+				return t[len(tag) : len(t)-len(tag)]
+			}
+		}
+		return t
+	}
+	if i := strings.IndexByte(t, '\''); i >= 0 && len(t) >= i+2 && strings.HasSuffix(t, "'") {
+		return strings.ReplaceAll(t[i+1:len(t)-1], "''", "'")
+	}
+	return t
+}
+
+// Values replaces every occurrence of each value in s with ?, longest
+// value first.
+func Values(s string, values []string) string {
+	if len(values) == 0 || s == "" {
+		return s
+	}
+	sorted := append([]string(nil), values...)
+	sort.Slice(sorted, func(i, j int) bool { return len(sorted[i]) > len(sorted[j]) })
+	pairs := make([]string, 0, 2*len(sorted))
+	for _, v := range sorted {
+		pairs = append(pairs, v, "?")
+	}
+	return strings.NewReplacer(pairs...).Replace(s)
 }
