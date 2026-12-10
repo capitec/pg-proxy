@@ -20,7 +20,7 @@ func TestLoadFromValkeyBoundsDecompression(t *testing.T) {
 
 	mr := miniredis.RunT(t)
 	cl := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	defer cl.Close()
+	defer func() { _ = cl.Close() }()
 
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
