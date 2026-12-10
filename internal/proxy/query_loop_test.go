@@ -57,6 +57,11 @@ func serveRecordingBackend(conn net.Conn, status byte, tag string) *recordingBac
 				b.add("E")
 			case *pgproto3.FunctionCall:
 				b.add("F")
+			case *pgproto3.Describe:
+				// A sentinel (see replyOrder) is answered, not recorded.
+				if r := sentinelReply(v); r != nil {
+					_, _ = conn.Write(r)
+				}
 			case *pgproto3.Sync:
 				b.add("S")
 				_, _ = conn.Write(regMsg(&pgproto3.ReadyForQuery{TxStatus: status}))

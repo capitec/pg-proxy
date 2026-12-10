@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +13,8 @@ import (
 
 // answerSyncs plays a minimal backend: it reads frontend messages and answers
 // every Sync with ReadyForQuery, as Postgres does. A refusal is delivered with
-// the ReadyForQuery of a Sync, so fake backends must answer them.
+// the ReadyForQuery of a Sync, so fake backends must answer them, and in
+// place of a sentinel Describe (see replyOrder), which they must refuse.
 func answerSyncs(c net.Conn) {
 	be := pgproto3.NewBackend(c, c)
 	for {
@@ -20,10 +22,24 @@ func answerSyncs(c net.Conn) {
 		if err != nil {
 			return
 		}
-		if _, ok := m.(*pgproto3.Sync); ok {
+		switch v := m.(type) {
+		case *pgproto3.Sync:
 			_, _ = c.Write(regMsg(&pgproto3.ReadyForQuery{TxStatus: 'I'}))
+		case *pgproto3.Describe:
+			if b := sentinelReply(v); b != nil {
+				_, _ = c.Write(b)
+			}
 		}
 	}
+}
+
+// sentinelReply is a fake backend's answer to a Describe of a sentinel
+// portal: Postgres's "portal does not exist" error. Nil for other messages.
+func sentinelReply(d *pgproto3.Describe) []byte {
+	if d.ObjectType != 'P' || !strings.HasPrefix(d.Name, "pgproxy_refused_") {
+		return nil
+	}
+	return regMsg(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "34000", Message: "portal \"" + d.Name + "\" does not exist"})
 }
 
 func TestReplyOrderDefersRefusalToItsReadyForQuery(t *testing.T) {
@@ -31,16 +47,16 @@ func TestReplyOrderDefersRefusalToItsReadyForQuery(t *testing.T) {
 	refusal := []byte("E-refused")
 	o.expect(nil)     // client's first statement
 	o.expect(refusal) // refused second statement
-	if b := o.beforeBackendMessage(&pgproto3.DataRow{}); b != nil {
+	if b, _ := o.beforeBackendMessage(&pgproto3.DataRow{}); b != nil {
 		t.Fatal("refusal emitted before the earlier statement finished")
 	}
-	if b := o.beforeBackendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}); b != nil {
+	if b, _ := o.beforeBackendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}); b != nil {
 		t.Fatal("refusal attached to the wrong ReadyForQuery")
 	}
-	if b := o.beforeBackendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}); string(b) != "E-refused" {
+	if b, _ := o.beforeBackendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}); string(b) != "E-refused" {
 		t.Fatalf("refusal not delivered with its own ReadyForQuery: %q", b)
 	}
-	if b := o.beforeBackendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}); b != nil {
+	if b, _ := o.beforeBackendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}); b != nil {
 		t.Fatal("unexpected refusal for an untracked ReadyForQuery")
 	}
 }
@@ -49,7 +65,7 @@ func TestReplyOrderDropsRefusalAfterBackendError(t *testing.T) {
 	var o replyOrder
 	o.expect([]byte("E-refused"))
 	o.beforeBackendMessage(&pgproto3.ErrorResponse{Message: "earlier statement failed"})
-	if b := o.beforeBackendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}); b != nil {
+	if b, _ := o.beforeBackendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}); b != nil {
 		t.Fatal("client would see two errors in one cycle")
 	}
 }
@@ -70,7 +86,11 @@ func TestPipelinedRefusalKeepsReplyOrder(t *testing.T) {
 			if err != nil {
 				return
 			}
-			switch m.(type) {
+			switch v := m.(type) {
+			case *pgproto3.Describe:
+				if b := sentinelReply(v); b != nil {
+					_, _ = peerServer.Write(b)
+				}
 			case *pgproto3.Parse:
 				_, _ = peerServer.Write(regMsg(&pgproto3.ParseComplete{}))
 			case *pgproto3.Bind:

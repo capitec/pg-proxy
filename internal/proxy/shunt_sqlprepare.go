@@ -192,6 +192,28 @@ func (r *shuntRouter) dropAllStatements(n shuntNode) {
 // sqlStatementAt sends a Bind or Describe for an SQL-prepared statement to
 // the node holding it, refusing it in a batch already on the other node.
 func (r *shuntRouter) sqlStatementAt(msg pgproto3.FrontendMessage, sn shuntNode) bool {
+	// A Bind of a statement whose LIMIT, OFFSET or function arguments are
+	// parameters is analysed with its values, like one prepared with Parse.
+	// The statement cannot move, so a Bind the analysis sends to the shunt
+	// node is refused when the statement is on the fast node.
+	if b, ok := msg.(*pgproto3.Bind); ok {
+		if st := r.prepared.get(b.PreparedStatement); st != nil && st.bound != nil {
+			text, cacheable := boundAnalysisText(st.bound, b)
+			approvals := r.p.cache
+			if !cacheable {
+				approvals = nil
+			}
+			approved, shunted, reason := r.p.analyzeQueryShuntUsing(approvals, r.database, text, r.clientIP, r.username, r.analysisRole)
+			switch {
+			case !approved && !shunted:
+				return r.refuse(msg, createErrorResponse(reason, "", ""))
+			case shunted && sn == fastNode:
+				return r.refuse(msg, createErrorResponse("query needs the shunt node, but its statement is on the fast node",
+					"In shunt mode, a statement prepared with SQL PREPARE runs only on the node it was prepared on.",
+					"Prepare the statement with a Parse message, or run the query directly"))
+			}
+		}
+	}
 	if r.pinned && r.batchNode != sn {
 		slog.Warn("refusing SQL-prepared statement in a batch on the other node", "node", sn.String())
 		return r.refuse(msg, preparedElsewhereError())

@@ -55,6 +55,11 @@ type pendingReply struct {
 	refusal   []byte
 	dropParse int
 	dropClose int
+	// A refusal in the batch is sent to the node as a Describe of this
+	// sentinel portal; its ErrorResponse is replaced by sentinelRefusal
+	// (see replyOrder).
+	sentinel        string
+	sentinelRefusal []byte
 }
 
 // nodeReplies follows one node's reply stream.
@@ -100,9 +105,13 @@ func (r *nodeReplies) filter(msg pgproto3.BackendMessage) (before []byte, drop b
 	if len(r.pending) > 0 {
 		head = r.pending[0]
 	}
-	switch msg.(type) {
+	switch m := msg.(type) {
 	case *pgproto3.ErrorResponse:
 		r.sawErr = true
+		if head != nil && head.sentinel != "" && isSentinelError(m, head.sentinel) {
+			head.sentinel = ""
+			return head.sentinelRefusal, true
+		}
 	case *pgproto3.ParseComplete:
 		if head != nil && head.dropParse > 0 {
 			head.dropParse--
@@ -168,11 +177,12 @@ type shuntRouter struct {
 	p                                          *Proxy
 	database, clientIP, username, analysisRole string
 
-	fastConn  net.Conn
-	getShunt  func() (net.Conn, error)
-	replies   [2]*nodeReplies
-	done      <-chan struct{}
-	closeDone func(string)
+	fastConn   net.Conn
+	fastLedger *stmtLedger
+	getShunt   func() (net.Conn, *stmtLedger, error)
+	replies    [2]*nodeReplies
+	done       <-chan struct{}
+	closeDone  func(string)
 
 	stmts      map[string]*shuntStatement
 	sqlStmts   map[string]shuntNode // statements prepared with SQL PREPARE, by node
@@ -182,45 +192,82 @@ type shuntRouter struct {
 	batchEntry *pendingReply
 
 	skipUntilSync bool
-	syncRefusal   []byte
+	sentinelSeq   uint64
 
-	lazyClose [2][]string // proxy copies to close at the node's next batch
-	shuntConn net.Conn    // connection the shunt-node copies were made on
-	copySeq   int
+	lazyClose   [2][]string // proxy copies to close at the node's next batch
+	shuntConn   net.Conn    // connection the shunt-node copies were made on
+	shuntLedger *stmtLedger // that connection's ledger
+	copySeq     int
 }
 
 // conn returns the node's connection. A new shunt connection has none of
 // the statements the old one had.
-func (r *shuntRouter) conn(n shuntNode) (net.Conn, error) {
+func (r *shuntRouter) conn(n shuntNode) (net.Conn, *stmtLedger, error) {
 	if n == fastNode {
-		return r.fastConn, nil
+		return r.fastConn, r.fastLedger, nil
 	}
-	c, err := r.getShunt()
+	c, l, err := r.getShunt()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if c != r.shuntConn {
-		r.shuntConn = c
+		r.shuntConn, r.shuntLedger = c, l
 		r.lazyClose[slowNode] = nil
-		for _, st := range r.stmts {
+		for name, st := range r.stmts {
 			delete(st.local, slowNode)
+			if st.home == slowNode && len(st.local) == 0 {
+				// It existed only on the lost connection.
+				delete(r.stmts, name)
+				r.prepared.forget(name)
+			}
 		}
 		for name, sn := range r.sqlStmts {
 			if sn == slowNode {
 				delete(r.sqlStmts, name)
+				r.prepared.forget(name)
 			}
 		}
 	}
-	return c, nil
+	return c, l, nil
 }
 
-// write sends msg to the node. A failed write ends the session: the node
-// owes replies that will not come.
+// ledgers are the nodes' statement ledgers; the shunt node's is nil before
+// it is first used.
+func (r *shuntRouter) ledgers() []*stmtLedger {
+	if r.shuntLedger == nil {
+		return []*stmtLedger{r.fastLedger}
+	}
+	return []*stmtLedger{r.fastLedger, r.shuntLedger}
+}
+
+// settle brings the statement records up to date on both nodes before
+// names are used (see stmtLedger.settle).
+func (r *shuntRouter) settle(names []string) bool {
+	for _, l := range r.ledgers() {
+		if !l.settle(names, false, r.done) {
+			return false
+		}
+	}
+	return true
+}
+
+// write sends msg to the node, entering it in the node's ledger.
 func (r *shuntRouter) write(n shuntNode, msg pgproto3.FrontendMessage) bool {
-	c, err := r.conn(n)
+	return r.writeWith(n, msg, nil)
+}
+
+// writeWith is write with the ledger entries made by enter, when not nil.
+// A failed write ends the session: the node owes replies that will not come.
+func (r *shuntRouter) writeWith(n shuntNode, msg pgproto3.FrontendMessage, enter func(*stmtLedger)) bool {
+	c, l, err := r.conn(n)
 	if err == nil {
 		var b []byte
 		if b, err = msg.Encode(nil); err == nil {
+			if enter != nil {
+				enter(l)
+			} else {
+				l.enterMessage(msg)
+			}
 			_, err = c.Write(b)
 		}
 	}
@@ -241,7 +288,7 @@ func (r *shuntRouter) begin(n shuntNode) error {
 	if !r.replies[n.other()].waitIdle(r.done) {
 		return errors.New("session closed")
 	}
-	if _, err := r.conn(n); err != nil {
+	if _, _, err := r.conn(n); err != nil {
 		slog.Error("failed to get shunt connection", "error", err)
 		return errShuntUnavailable
 	}
@@ -276,24 +323,27 @@ func (r *shuntRouter) current() shuntNode {
 
 // refuse answers msg with errResp in its place among the replies. A Query
 // or FunctionCall is answered at once (a Sync the proxy sends gets the
-// ReadyForQuery); any other message's batch is discarded up to the client's
-// Sync, as Postgres does after an error. False means the session ended.
+// ReadyForQuery). Any other message is answered at once too, through a
+// sentinel Describe (see replyOrder), and its batch is discarded up to the
+// client's Sync, as Postgres does after an error. False means the session
+// ended.
 func (r *shuntRouter) refuse(msg pgproto3.FrontendMessage, errResp []byte) bool {
+	n := r.current()
+	if err := r.begin(n); err != nil {
+		r.closeDone("shunt refusal: " + err.Error())
+		return false
+	}
 	switch msg.(type) {
 	case *pgproto3.Query, *pgproto3.FunctionCall:
-		n := r.current()
-		if err := r.begin(n); err != nil {
-			r.closeDone("shunt refusal: " + err.Error())
-			return false
-		}
 		r.end(errResp)
 		return r.write(n, &pgproto3.Sync{})
 	}
-	if r.syncRefusal == nil {
-		r.syncRefusal = errResp
-	}
 	r.skipUntilSync = true
-	return true
+	r.sentinelSeq++
+	name := sentinelPortal(r.sentinelSeq)
+	e := r.batchEntry
+	r.replies[n].change(func() { e.sentinel, e.sentinelRefusal = name, errResp })
+	return r.write(n, &pgproto3.Describe{ObjectType: 'P', Name: name}) && r.write(n, &pgproto3.Flush{})
 }
 
 func mixedBatchError() []byte {
@@ -427,6 +477,10 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 	switch m := msg.(type) {
 	case *pgproto3.Query:
 		slog.Debug("client query (shunt mode)", "query", m.String)
+		changes := queryChanges(m.String, r.p.analyzer != nil)
+		if errResp := checkStatementChanges(msg, r.prepared, changes); errResp != nil {
+			return r.refuse(msg, errResp)
+		}
 		ops := sqlStatementOps(m.String)
 		// An EXECUTE is analysed as its statement's query with its values.
 		analysed, expanded, complete := r.prepared.expand(m.String)
@@ -468,13 +522,24 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 		}
 		// A simple Query destroys the unnamed statement.
 		r.forget("", fastNode, "")
+		r.prepared.forget("")
 		r.applySQLOps(ops, n)
-		r.prepared.applyQuery(m.String)
+		undos := r.applyPrepared(changes, n)
 		r.end(nil)
-		return r.write(n, fwd)
+		return r.writeWith(n, fwd, func(l *stmtLedger) {
+			if len(undos) > 0 {
+				for i, c := range changes {
+					l.enter(ledgerStatement, c.name, undos[i])
+				}
+			}
+			l.enter(ledgerEnd, "", nil)
+		})
 
 	case *pgproto3.Parse:
 		slog.Debug("client parse (shunt mode)", "name", m.Name, "query", m.Query)
+		if errResp := checkStatementChanges(msg, r.prepared, nil); errResp != nil {
+			return r.refuse(msg, errResp)
+		}
 		var bound *boundStatement
 		analyse := r.analyse(m.Query)
 		if r.p.analyzer != nil {
@@ -504,18 +569,26 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 			// so a later Parse would overwrite the statement held here.
 			parse = &pgproto3.Parse{Name: m.Name, Query: m.Query, ParameterOIDs: slices.Clone(m.ParameterOIDs)}
 		}
-		if !r.write(n, parse) {
-			return false
-		}
 		r.forget(m.Name, n, m.Name)
-		r.prepared.recordParse(m.Name, m.Query)
-		r.stmts[m.Name] = &shuntStatement{
+		name := m.Name
+		entry := parsedStatement(m.Query, bound)
+		r.prepared.put(name, entry)
+		st := &shuntStatement{
 			parse: parse,
 			bound: bound,
 			home:  n,
-			local: map[shuntNode]string{n: m.Name},
+			local: map[shuntNode]string{n: name},
 		}
-		return true
+		r.stmts[name] = st
+		// Undone if the node does not prepare it (see stmtLedger).
+		return r.writeWith(n, parse, func(l *stmtLedger) {
+			l.enter(ledgerParse, name, func() {
+				if r.stmts[name] == st {
+					delete(r.stmts, name)
+				}
+				r.prepared.forgetIf(name, entry)
+			})
+		})
 
 	case *pgproto3.Bind:
 		st := r.stmts[m.PreparedStatement]
@@ -526,7 +599,11 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 			if sn, held := r.sqlStmts[m.PreparedStatement]; held {
 				return r.sqlStatementAt(msg, sn)
 			}
-			// Unknown here: the node reports it does not exist.
+			if r.p.analyzer != nil {
+				// Not on either node, unless prepared a way the proxy does not
+				// follow: either way it cannot be analysed or routed.
+				return r.refuse(msg, statementMissingError(m.PreparedStatement))
+			}
 			return r.forward(msg)
 		}
 		want := st.home
@@ -625,9 +702,7 @@ func (r *shuntRouter) handle(msg pgproto3.FrontendMessage) bool {
 		if ok, _ := r.start(n, msg); !ok {
 			return false
 		}
-		refusal := r.syncRefusal
-		r.syncRefusal = nil
-		r.end(refusal)
+		r.end(nil)
 		return r.write(n, msg)
 
 	case *pgproto3.FunctionCall:
@@ -670,4 +745,30 @@ func shuntReaderMessage(rep *nodeReplies, msg pgproto3.BackendMessage, errorWrap
 		return out, fmt.Errorf("encode %T: %w", msg, err)
 	}
 	return append(out, b), nil
+}
+
+// applyPrepared applies a Query's statement changes (queryChanges) to the
+// records, and returns one undo per statement (nil when none adds a
+// statement): a PREPARE the node does not carry out is forgotten.
+func (r *shuntRouter) applyPrepared(changes []preparedChange, n shuntNode) []func() {
+	var undos []func()
+	for i, c := range changes {
+		r.prepared.applyChange(c)
+		if c.add == nil {
+			continue
+		}
+		if undos == nil {
+			undos = make([]func(), len(changes))
+		}
+		name, add := c.name, c.add
+		undos[i] = func() {
+			if r.prepared.get(name) == add {
+				r.prepared.forget(name)
+				if sn, ok := r.sqlStmts[name]; ok && sn == n {
+					delete(r.sqlStmts, name)
+				}
+			}
+		}
+	}
+	return undos
 }

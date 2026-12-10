@@ -112,6 +112,13 @@ func (n *statefulNode) serve(conn net.Conn, startup bool) {
 				fail("prepared statement " + v.Name + " already exists")
 				continue
 			}
+			if v.Query == "SELECT error" { // a statement the backend rejects
+				if v.Name == "" {
+					delete(stmts, "")
+				}
+				fail("syntax error")
+				continue
+			}
 			stmts[v.Name] = v.Query
 			_, _ = conn.Write(regMsg(&pgproto3.ParseComplete{}))
 		case *pgproto3.Bind:
@@ -124,6 +131,13 @@ func (n *statefulNode) serve(conn net.Conn, startup bool) {
 			portals[v.DestinationPortal] = q
 			_, _ = conn.Write(regMsg(&pgproto3.BindComplete{}))
 		case *pgproto3.Describe:
+			if r := sentinelReply(v); r != nil {
+				// A refusal's sentinel (see replyOrder): Postgres's answer.
+				n.add("D:refusal")
+				failed = true
+				_, _ = conn.Write(r)
+				continue
+			}
 			n.add("D:" + string(v.ObjectType) + v.Name)
 			if v.ObjectType == 'S' {
 				if _, ok := stmts[v.Name]; !ok {

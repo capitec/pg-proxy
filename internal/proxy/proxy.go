@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1909,6 +1910,8 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	txStatus.Store('I')
 	// Keeps refusals in order with the backend's replies to pipelined messages.
 	var order replyOrder
+	// Follows which statement changes the backend carried out.
+	ledger := newStmtLedger()
 
 	// Server -> Client (forwarding via channel and metrics tracking)
 	wg.Add(1)
@@ -1978,11 +1981,16 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			if rfq, ok := msg.(*pgproto3.ReadyForQuery); ok {
 				txStatus.Store(uint32(rfq.TxStatus))
 			}
+			ledger.observe(msg)
 			logServerMessage(msg)
-			if refusal := order.beforeBackendMessage(msg); refusal != nil {
-				if !sendToClient(clientWrites, done, refusal) {
+			before, drop := order.beforeBackendMessage(msg)
+			if before != nil {
+				if !sendToClient(clientWrites, done, before) {
 					return
 				}
+			}
+			if drop {
+				continue
 			}
 			if encoded, err := msg.Encode(nil); err == nil {
 				select {
@@ -1999,39 +2007,39 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 	go func() {
 		defer wg.Done()
 		defer recoverSession("client reader", closeDone)
-		// After a refused Parse, the client's following Bind/Describe/Execute
-		// belong to the refused statement. They are discarded until Sync, as
+		// After a refused Parse or Bind, the client's following messages
+		// belong to the refused batch. They are discarded until Sync, as
 		// Postgres itself does after an error; forwarding them would run a
 		// previously prepared unnamed statement with the new parameters.
-		// A refused Bind (see boundStatement) is handled the same way.
 		skipUntilSync := false
-		var syncRefusal []byte // refusal to deliver with the client's next Sync
-		// Statements on the backend that are analysed at Bind, by name ("" is
-		// the unnamed statement). Updated only when a Parse or Close reaches
-		// the backend, so it mirrors what a Bind will run.
-		bindAnalysed := map[string]*boundStatement{}
-		// Statements an SQL EXECUTE can name, so it is analysed as the
-		// statement's query with its values (see preparedSet).
+		// The statements on the backend, by name ("" is the unnamed
+		// statement), so a Bind is analysed as the statement it runs and an
+		// SQL EXECUTE as the statement's query with its values. Kept only
+		// when queries are analysed; see stmtLedger for how it stays true to
+		// the backend.
+		tracking := p.analyzer != nil
 		prepared := newPreparedSet()
-		// refuse answers msg with errResp, in its place among the backend's
-		// replies (see replyOrder).
-		refuse := func(msg pgproto3.FrontendMessage, errResp []byte) bool {
-			switch msg.(type) {
-			case *pgproto3.Parse, *pgproto3.Bind:
-				// The client's Sync ends the cycle; the backend's
-				// ReadyForQuery for it carries the refusal.
-				if syncRefusal == nil {
-					syncRefusal = errResp
+		writeServer := func(b []byte) bool {
+			if _, err := serverConn.Write(b); err != nil {
+				if err != io.EOF {
+					slog.Error("error writing to server", "error", err)
 				}
-				skipUntilSync = true
-				return true
-			}
-			order.expect(errResp)
-			if _, err := serverConn.Write(syncMessage); err != nil {
 				closeDone("server write error: " + err.Error())
 				return false
 			}
 			return true
+		}
+		// refuse answers msg with errResp, in its place among the backend's
+		// replies (see replyOrder).
+		refuse := func(msg pgproto3.FrontendMessage, errResp []byte) bool {
+			switch msg.(type) {
+			case *pgproto3.Query, *pgproto3.FunctionCall:
+				order.expect(errResp)
+				ledger.enter(ledgerEnd, "", nil)
+				return writeServer(syncMessage)
+			}
+			skipUntilSync = true
+			return writeServer(sentinelMessages(order.refuseInBatch(errResp)))
 		}
 		for {
 			msg, err := client.Receive()
@@ -2058,12 +2066,30 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				}
 			}
 
+			// Bring the statement records up to date before they are used.
+			if !ledger.settle(statementNames(msg), false, done) {
+				return
+			}
+
 			if errResp := p.sessionPolicyRefusal(msg); errResp != nil {
 				slog.Warn("refusing client message by session policy", "type", fmt.Sprintf("%T", msg))
 				if !refuse(msg, errResp) {
 					return
 				}
 				continue
+			}
+
+			var changes []preparedChange // a Query's PREPAREs and DEALLOCATEs
+			if q, ok := msg.(*pgproto3.Query); ok && tracking {
+				changes = queryChanges(q.String, true)
+			}
+			if tracking {
+				if errResp := p.statementRefusal(msg, prepared, changes); errResp != nil {
+					if !refuse(msg, errResp) {
+						return
+					}
+					continue
+				}
 			}
 
 			// Check if this is a query that needs analysis
@@ -2096,7 +2122,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				if p.analyzer != nil {
 					if params := approvalKeyParams(query); len(params) > 0 {
 						// Analysed at each Bind, with the bound values.
-						parsed = &boundStatement{query: query, paramOIDs: m.ParameterOIDs, params: params}
+						parsed = &boundStatement{query: query, paramOIDs: slices.Clone(m.ParameterOIDs), params: params}
 						break
 					}
 				}
@@ -2109,11 +2135,11 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 					hint = h
 				}
 			case *pgproto3.Bind:
-				st := bindAnalysed[m.PreparedStatement]
-				if st == nil {
+				st := prepared.get(m.PreparedStatement)
+				if st == nil || st.bound == nil {
 					break
 				}
-				text, cacheable := boundAnalysisText(st, m)
+				text, cacheable := boundAnalysisText(st.bound, m)
 				approvals := p.cache
 				if !cacheable {
 					approvals = nil
@@ -2122,7 +2148,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				llmLatency = llm
 				if !approved {
 					blocked = true
-					query = st.query // for the log and metrics; not forwarded
+					query = st.bound.query // for the log and metrics; not forwarded
 					reason = r
 					details = d
 					hint = h
@@ -2188,7 +2214,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			}
 
 			// Track query execution for metrics (only for actual queries, not other messages)
-			if query != "" {
+			if query != "" && p.metricsReporter != nil {
 				currentQueryMu.Lock()
 				fp := fingerprintQuery(query)
 				currentQuery = &queryExecution{
@@ -2202,34 +2228,20 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				currentQueryMu.Unlock()
 			}
 
-			switch m := msg.(type) {
-			case *pgproto3.Query:
-				prepared.applyQuery(m.String)
-			case *pgproto3.Parse:
-				if parsed != nil {
-					bindAnalysed[m.Name] = parsed
-				} else {
-					delete(bindAnalysed, m.Name)
-				}
-				prepared.recordParse(m.Name, m.Query)
-			case *pgproto3.Close:
-				if m.ObjectType == 'S' {
-					delete(bindAnalysed, m.Name)
-					prepared.forget(m.Name)
-				}
+			// Record what the message does to the statements, and enter it
+			// in the ledger, before it is written.
+			if tracking {
+				recordStatements(msg, prepared, ledger, changes, parsed)
+			} else {
+				ledger.enterMessage(msgToForward)
 			}
 
 			// Forward approved message to server
 			if producesReadyForQuery(msgToForward) {
-				order.expect(syncRefusal)
-				syncRefusal = nil
+				order.expect(nil)
 			}
 			if encoded, err := msgToForward.Encode(nil); err == nil {
-				if _, err := serverConn.Write(encoded); err != nil {
-					if err != io.EOF {
-						slog.Error("error writing to server", "error", err)
-					}
-					closeDone("server write error: " + err.Error())
+				if !writeServer(encoded) {
 					return
 				}
 			}
@@ -2396,13 +2408,18 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 	// What each node owes the client; see shuntRouter.
 	replies := [2]*nodeReplies{newNodeReplies(), newNodeReplies()}
 
+	// Statement ledgers (see stmtLedger): the fast node's, and one per
+	// shunt connection.
+	fastLedger := newStmtLedger()
+
 	// Shunt connection (lazy initialized)
 	var shuntConn net.Conn
 	var shuntServer *pgproto3.Frontend
+	var shuntLedger *stmtLedger
 	var shuntMu sync.Mutex // Protects shuntConn/shuntServer initialization
 
 	// Helper to get or create shunt connection
-	getShuntConn := func() (net.Conn, *pgproto3.Frontend, error) {
+	getShuntConn := func() (net.Conn, *stmtLedger, error) {
 		shuntMu.Lock()
 		defer shuntMu.Unlock()
 
@@ -2416,7 +2433,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 		}
 
 		if shuntConn != nil {
-			return shuntConn, shuntServer, nil
+			return shuntConn, shuntLedger, nil
 		}
 
 		slog.Info("establishing shunt connection", "addr", p.shuntAddr)
@@ -2444,7 +2461,8 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 
 		shuntConn = conn
 		shuntServer = pgproto3.NewFrontend(conn, conn)
-		reader := shuntServer
+		shuntLedger = newStmtLedger()
+		reader, ledger := shuntServer, shuntLedger
 
 		// Start shunt server -> client forwarding goroutine
 		wg.Add(1)
@@ -2473,6 +2491,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 					return
 				}
 				slog.Debug("shunt server message", "type", fmt.Sprintf("%T", msg))
+				ledger.observe(msg)
 				out, err := shuntReaderMessage(replies[slowNode], msg, createShuntedQueryError)
 				if err != nil {
 					slog.Debug("dropping shunt server message", "error", err)
@@ -2485,7 +2504,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 			}
 		}()
 
-		return shuntConn, shuntServer, nil
+		return shuntConn, shuntLedger, nil
 	}
 
 	// Client writer goroutine - sole owner of clientConn writes
@@ -2516,6 +2535,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				return
 			}
 			logServerMessage(msg)
+			fastLedger.observe(msg)
 			out, err := shuntReaderMessage(replies[fastNode], msg, nil)
 			if err != nil {
 				slog.Debug("dropping fast server message", "error", err)
@@ -2535,17 +2555,15 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 		defer recoverSession("client reader", closeDone)
 		r := &shuntRouter{
 			p: p, database: database, clientIP: clientIP, username: username, analysisRole: analysisRole,
-			fastConn: fastConn,
-			getShunt: func() (net.Conn, error) {
-				c, _, err := getShuntConn()
-				return c, err
-			},
-			replies:   replies,
-			done:      done,
-			closeDone: closeDone,
-			stmts:     map[string]*shuntStatement{},
-			sqlStmts:  map[string]shuntNode{},
-			prepared:  newPreparedSet(),
+			fastConn:   fastConn,
+			fastLedger: fastLedger,
+			getShunt:   getShuntConn,
+			replies:    replies,
+			done:       done,
+			closeDone:  closeDone,
+			stmts:      map[string]*shuntStatement{},
+			sqlStmts:   map[string]shuntNode{},
+			prepared:   newPreparedSet(),
 		}
 		for {
 			msg, err := client.Receive()
@@ -2575,6 +2593,11 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 					continue
 				}
 				r.skipUntilSync = false
+			}
+
+			// Bring the statement records up to date before they are used.
+			if !r.settle(statementNames(msg)) {
+				return
 			}
 
 			if errResp := p.sessionPolicyRefusal(msg); errResp != nil {

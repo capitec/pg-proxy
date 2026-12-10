@@ -423,13 +423,17 @@ func TestRefusedParseSkipsUntilSync(t *testing.T) {
 				close(got)
 				return
 			}
-			switch m.(type) {
+			switch v := m.(type) {
 			case *pgproto3.Parse:
 				got <- 'P'
 			case *pgproto3.Bind:
 				got <- 'B'
 			case *pgproto3.Execute:
 				got <- 'E'
+			case *pgproto3.Describe:
+				if b := sentinelReply(v); b != nil {
+					_, _ = peerServer.Write(b)
+				}
 			case *pgproto3.Sync:
 				got <- 'S'
 				_, _ = peerServer.Write(regMsg(&pgproto3.ReadyForQuery{TxStatus: 'T'}))

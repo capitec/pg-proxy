@@ -1,8 +1,6 @@
 package proxy
 
 import (
-	"log/slog"
-
 	pg_query "github.com/pganalyze/pg_query_go/v6"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -15,58 +13,193 @@ import (
 // values in place of its parameters: the same text a client sending the
 // query directly would have had analysed.
 
-// maxTrackedPrepared bounds the statements kept per session. Past it, a new
-// statement is not kept and its EXECUTE is analysed on its own text.
-const maxTrackedPrepared = 10000
+// Limits on the statements kept per session, by count and by total query
+// text. A Parse or PREPARE past them is refused: a statement the proxy does
+// not keep could not be analysed when it is bound, and keeping every one
+// let a client grow the proxy's memory while the backend's stayed flat.
+const (
+	maxTrackedPrepared      = 10000
+	maxTrackedPreparedBytes = 16 << 20
+)
 
 type preparedSQL struct {
-	query    *pg_query.Node   // the statement, with $n parameters
+	query    *pg_query.Node   // the statement, with $n parameters; nil if not one parseable statement
 	argTypes []*pg_query.Node // PREPARE name(types): TypeName nodes, if given
+	// bound is set when the statement is analysed at each Bind (see
+	// boundStatement), nil when it was analysed when prepared.
+	bound *boundStatement
+	// opaque: prepared by an SQL PREPARE sent in a Parse message, which
+	// runs at some later Execute. Its text is not followed, so a Bind of it
+	// is refused rather than run unanalysed.
+	opaque bool
+	size   int // bytes of query text, counted against maxTrackedPreparedBytes
 }
 
 type preparedSet struct {
-	m    map[string]*preparedSQL
-	full bool // a statement was not kept: logged once
+	m     map[string]*preparedSQL
+	bytes int
 }
 
 func newPreparedSet() *preparedSet { return &preparedSet{m: map[string]*preparedSQL{}} }
 
-func (s *preparedSet) add(name string, p *preparedSQL) {
-	if _, ok := s.m[name]; !ok && len(s.m) >= maxTrackedPrepared {
-		if !s.full {
-			s.full = true
-			slog.Warn("too many prepared statements in one session; EXECUTE of further ones is analysed on its own text",
-				"limit", maxTrackedPrepared)
-		}
-		return
+func (s *preparedSet) get(name string) *preparedSQL { return s.m[name] }
+
+// fits reports whether name can be set to a statement of size bytes
+// without passing the limits.
+func (s *preparedSet) fits(name string, size int) bool {
+	count, bytes := len(s.m), s.bytes+size
+	if old, ok := s.m[name]; ok {
+		count--
+		bytes -= old.size
 	}
+	return count < maxTrackedPrepared && bytes <= maxTrackedPreparedBytes
+}
+
+// put sets name, replacing any statement of that name.
+func (s *preparedSet) put(name string, p *preparedSQL) {
+	s.forget(name)
 	s.m[name] = p
+	s.bytes += p.size
 }
 
-// recordParse keeps a named statement prepared with a Parse message.
+func (s *preparedSet) forget(name string) {
+	if old, ok := s.m[name]; ok {
+		s.bytes -= old.size
+		delete(s.m, name)
+	}
+}
+
+// forgetIf forgets name only if it is still p (the undo of an addition).
+func (s *preparedSet) forgetIf(name string, p *preparedSQL) {
+	if s.m[name] == p {
+		s.forget(name)
+	}
+}
+
+func (s *preparedSet) clear() {
+	s.m = map[string]*preparedSQL{}
+	s.bytes = 0
+}
+
+// clearNamed forgets every named statement, as DEALLOCATE ALL does; the
+// unnamed statement is not one of them.
+func (s *preparedSet) clearNamed() {
+	unnamed, ok := s.m[""]
+	s.clear()
+	if ok {
+		s.put("", unnamed)
+	}
+}
+
+// parsedStatement is the record of a statement prepared with a Parse
+// message. bound is nil unless it is analysed at Bind.
+func parsedStatement(query string, bound *boundStatement) *preparedSQL {
+	p := &preparedSQL{bound: bound, size: len(query)}
+	if tree, err := pg_query.Parse(query); err == nil && len(tree.GetStmts()) == 1 {
+		p.query = tree.GetStmts()[0].GetStmt()
+	}
+	return p
+}
+
+// recordParse keeps a statement prepared with a Parse message.
 func (s *preparedSet) recordParse(name, query string) {
-	if name == "" {
-		return
-	}
-	delete(s.m, name)
-	tree, err := pg_query.Parse(query)
-	if err != nil || len(tree.GetStmts()) != 1 {
-		return
-	}
-	s.add(name, &preparedSQL{query: tree.GetStmts()[0].GetStmt()})
+	s.put(name, parsedStatement(query, nil))
 }
 
-func (s *preparedSet) forget(name string) { delete(s.m, name) }
+// sqlPrepared is the record of an SQL PREPARE. With analyseAtBind, a
+// statement whose LIMIT, OFFSET or function arguments are parameters is
+// analysed at each Bind of it, like one prepared with Parse.
+func sqlPrepared(ps *pg_query.PrepareStmt, analyseAtBind bool) *preparedSQL {
+	p := &preparedSQL{query: ps.GetQuery(), argTypes: ps.GetArgtypes()}
+	text, err := pg_query.Deparse(&pg_query.ParseResult{Stmts: []*pg_query.RawStmt{{Stmt: ps.GetQuery()}}})
+	if err != nil {
+		return p
+	}
+	p.size = len(text)
+	if analyseAtBind {
+		if params := approvalKeyParams(text); len(params) > 0 {
+			p.bound = &boundStatement{query: text, paramOIDs: argTypeOIDs(ps.GetArgtypes()), params: params}
+		}
+	}
+	return p
+}
+
+// argTypeOIDs maps PREPARE parameter types to the integer type OIDs a
+// binary Bind value is decoded by; other types are 0 (unspecified).
+func argTypeOIDs(types []*pg_query.Node) []uint32 {
+	oids := make([]uint32, len(types))
+	for i, t := range types {
+		names := t.GetTypeName().GetNames()
+		if len(names) == 0 || len(t.GetTypeName().GetArrayBounds()) > 0 {
+			continue
+		}
+		switch names[len(names)-1].GetString_().GetSval() {
+		case "int8":
+			oids[i] = int8OID
+		case "int4":
+			oids[i] = int4OID
+		case "int2":
+			oids[i] = int2OID
+		}
+	}
+	return oids
+}
+
+// preparedChange is what one statement of a simple Query does to the
+// session's prepared statements.
+type preparedChange struct {
+	add     *preparedSQL // PREPARE name: the statement
+	name    string       // PREPARE or DEALLOCATE name
+	drop    bool         // DEALLOCATE name
+	dropAll bool         // DEALLOCATE ALL, DISCARD ALL
+}
+
+// queryChanges returns one change per statement of query, in order; none
+// when query does not parse (Postgres then rejects it).
+func queryChanges(query string, analyseAtBind bool) []preparedChange {
+	tree, err := pg_query.Parse(query)
+	if err != nil {
+		return nil
+	}
+	var changes []preparedChange
+	for _, raw := range tree.GetStmts() {
+		var c preparedChange
+		n := raw.GetStmt()
+		switch {
+		case n.GetPrepareStmt() != nil:
+			c.name, c.add = n.GetPrepareStmt().GetName(), sqlPrepared(n.GetPrepareStmt(), analyseAtBind)
+		case n.GetDeallocateStmt() != nil:
+			if d := n.GetDeallocateStmt(); d.GetIsall() {
+				c.dropAll = true
+			} else {
+				c.name, c.drop = d.GetName(), true
+			}
+		case n.GetDiscardStmt() != nil:
+			c.dropAll = n.GetDiscardStmt().GetTarget() == pg_query.DiscardMode_DISCARD_ALL
+		}
+		changes = append(changes, c)
+	}
+	return changes
+}
+
+// applyChange applies c, without limits or undo.
+func (s *preparedSet) applyChange(c preparedChange) {
+	switch {
+	case c.add != nil:
+		s.put(c.name, c.add)
+	case c.drop:
+		s.forget(c.name)
+	case c.dropAll:
+		s.clear()
+	}
+}
 
 // applyQuery records what a Query sent to the server does to prepared
 // statements: PREPARE, DEALLOCATE, DEALLOCATE ALL and DISCARD ALL, in order.
 func (s *preparedSet) applyQuery(query string) {
-	tree, err := pg_query.Parse(query)
-	if err != nil {
-		return
-	}
-	for _, raw := range tree.GetStmts() {
-		s.apply(raw.GetStmt())
+	changes := queryChanges(query, false)
+	for _, c := range changes {
+		s.applyChange(c)
 	}
 }
 
@@ -74,16 +207,16 @@ func (s *preparedSet) apply(n *pg_query.Node) {
 	switch {
 	case n.GetPrepareStmt() != nil:
 		ps := n.GetPrepareStmt()
-		s.add(ps.GetName(), &preparedSQL{query: ps.GetQuery(), argTypes: ps.GetArgtypes()})
+		s.put(ps.GetName(), &preparedSQL{query: ps.GetQuery(), argTypes: ps.GetArgtypes()})
 	case n.GetDeallocateStmt() != nil:
 		if d := n.GetDeallocateStmt(); d.GetIsall() {
-			s.m = map[string]*preparedSQL{}
+			s.clear()
 		} else {
-			delete(s.m, d.GetName())
+			s.forget(d.GetName())
 		}
 	case n.GetDiscardStmt() != nil:
 		if n.GetDiscardStmt().GetTarget() == pg_query.DiscardMode_DISCARD_ALL {
-			s.m = map[string]*preparedSQL{}
+			s.clear()
 		}
 	}
 }
@@ -99,7 +232,7 @@ func (s *preparedSet) expand(query string) (text string, expanded, complete bool
 	if err != nil {
 		return query, false, true
 	}
-	cur := &preparedSet{m: make(map[string]*preparedSQL, len(s.m)), full: true}
+	cur := &preparedSet{m: make(map[string]*preparedSQL, len(s.m))}
 	for k, v := range s.m {
 		cur.m[k] = v
 	}
@@ -111,7 +244,7 @@ func (s *preparedSet) expand(query string) (text string, expanded, complete bool
 				return nil
 			}
 			p := cur.m[ex.GetName()]
-			if p == nil {
+			if p == nil || p.query == nil {
 				complete = false
 				return nil
 			}
