@@ -116,7 +116,7 @@ Key configuration options:
 | `MAX_SESSION_LIFETIME` | Close a JWT session after this long (e.g. `8h`), or at token expiry if sooner. `0` = at token expiry | `0` |
 | `MASKING_UNSAFE_MODE` | `allow`: forward a query masking cannot prove safe and log `masking_unverified`. `refuse`: reject it | `allow` |
 | `ANALYSIS_FAILURE_MODE` | `open`: allow a query when LLM analysis fails or times out. `closed`: refuse it | `open` |
-| `ANALYSIS_CLIENT_PRIVILEGES` | Limit the analysis tools (catalog lookups and EXPLAIN, run as the service account) to the tables and columns the client's own role may `SELECT`. Applies in password mode and to JWT users mapped to roles. A cached verdict's text is shown only to the role it was analysed for | `true` |
+| `ANALYSIS_CLIENT_PRIVILEGES` | Limit the analysis tools (catalog lookups and EXPLAIN, run as the service account) to the tables and columns the client's own role may `SELECT` (PostgreSQL and Redshift). Applies in password mode and to JWT users mapped to roles. A cached verdict's text is shown only to the role it was analysed for | `true` |
 | `LLM_SEND_RAW_QUERY` | Send query text to the LLM verbatim. Otherwise the LLM gets the query with literals replaced by `$n`, and EXPLAIN output and catalog details with literals redacted | `false` |
 | `PORTKEY_ALLOW_HTTP` | Accept a plain `http://` `PORTKEY_BASE_URL` (development only: the API key and every prompt cross it) | `false` |
 | `REPORTER_RETENTION_DAYS` | Delete reporter rows (`query_issues`, `query_metrics`) older than this many days, checked hourly. `0` keeps everything | `0` |

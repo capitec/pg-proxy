@@ -308,7 +308,7 @@ func TestAssessSkew(t *testing.T) {
 
 func TestRedshiftBuildSchemaContext_Metadata(t *testing.T) {
 	tools := NewRedshiftTools(nil, redshiftCache())
-	ctx := tools.BuildSchemaContext("SELECT * FROM events e JOIN public.events x ON true JOIN missing m ON true")
+	ctx := tools.BuildSchemaContext(context.Background(), "SELECT * FROM events e JOIN public.events x ON true JOIN missing m ON true")
 	if !strings.HasPrefix(ctx, "## Referenced Table Metadata") {
 		t.Fatalf("context = %q", ctx)
 	}
@@ -333,7 +333,7 @@ func TestRedshiftBuildSchemaContext_Metadata(t *testing.T) {
 	}
 	assertNoBreakout(t, ctx)
 
-	if got := tools.BuildSchemaContext("SELECT * FROM missing"); got != "" {
+	if got := tools.BuildSchemaContext(context.Background(), "SELECT * FROM missing"); got != "" {
 		t.Errorf("context for unknown tables = %q, want empty", got)
 	}
 }

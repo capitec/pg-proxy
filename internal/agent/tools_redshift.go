@@ -27,6 +27,11 @@ type RedshiftTools struct {
 	// copy made by forQuery.
 	redact   bool
 	original string
+
+	// access, when set, limits every tool to tables and columns the
+	// client's user may SELECT; see redshiftAccess. Set only on the
+	// per-query copy.
+	access *redshiftAccess
 }
 
 // forQuery returns a copy of the tools for analysing one query. The shared
@@ -36,6 +41,44 @@ func (t *RedshiftTools) forQuery(original string, redact bool) *RedshiftTools {
 	c.original = original
 	c.redact = redact
 	return &c
+}
+
+// tableVisible reports whether the client may read schema.table. With no
+// access check configured everything is visible; a table the metadata cache
+// does not know is not.
+func (t *RedshiftTools) tableVisible(ctx context.Context, schema, table string) bool {
+	if t.access == nil {
+		return true
+	}
+	return t.access.tableVisible(ctx, t.cache.GetTable(schema+"."+table))
+}
+
+// visibleColumns keeps the columns of schema.table the client may read.
+func (t *RedshiftTools) visibleColumns(ctx context.Context, schema, table string, cols []string) []string {
+	if t.access == nil {
+		return cols
+	}
+	out := make([]string, 0, len(cols))
+	for _, c := range cols {
+		if t.access.columnVisible(ctx, schema, table, c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// visibleTableColumns keeps tbl's columns the client may read.
+func (t *RedshiftTools) visibleTableColumns(ctx context.Context, tbl *metadata.RedshiftTable) []metadata.RedshiftColumn {
+	if t.access == nil {
+		return tbl.Columns
+	}
+	out := make([]metadata.RedshiftColumn, 0, len(tbl.Columns))
+	for _, c := range tbl.Columns {
+		if t.access.columnVisible(ctx, tbl.Schema, tbl.Name, c.Name) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // capList sorts items by their table key and keeps at most maxListedObjects.
@@ -132,19 +175,19 @@ func (t *RedshiftTools) CallTool(ctx context.Context, name string, args map[stri
 	switch name {
 	case "get_schema":
 		table, _ := args["table"].(string)
-		return t.getSchema(table)
+		return t.getSchema(ctx, table)
 	case "get_distribution_keys":
 		table, _ := args["table"].(string)
-		return t.getDistributionKeys(table)
+		return t.getDistributionKeys(ctx, table)
 	case "get_sort_keys":
 		table, _ := args["table"].(string)
-		return t.getSortKeys(table)
+		return t.getSortKeys(ctx, table)
 	case "get_table_skew":
 		table, _ := args["table"].(string)
-		return t.getTableSkew(table)
+		return t.getTableSkew(ctx, table)
 	case "get_table_stats":
 		table, _ := args["table"].(string)
-		return t.getTableStats(table)
+		return t.getTableStats(ctx, table)
 	case "explain_query":
 		query, _ := args["query"].(string)
 		return t.explainQuery(ctx, query)
@@ -167,7 +210,7 @@ func (t *RedshiftTools) normalizeTableKey(table string) string {
 // the in-memory cache, and returns a compact schema/dist/sort summary to embed
 // in the initial LLM message. This avoids a round-trip tool call for basic
 // metadata that is always needed.
-func (t *RedshiftTools) BuildSchemaContext(query string) string {
+func (t *RedshiftTools) BuildSchemaContext(ctx context.Context, query string) string {
 	matches := tableRefRe.FindAllStringSubmatch(query, -1)
 	if len(matches) == 0 {
 		return ""
@@ -187,7 +230,7 @@ func (t *RedshiftTools) BuildSchemaContext(query string) string {
 		seen[key] = true
 
 		tbl := t.cache.GetTable(key)
-		if tbl == nil {
+		if tbl == nil || !t.tableVisible(ctx, tbl.Schema, tbl.Name) {
 			continue
 		}
 
@@ -197,20 +240,23 @@ func (t *RedshiftTools) BuildSchemaContext(query string) string {
 		}
 		if dist := t.cache.GetDistributionInfo(key); dist != nil {
 			entry["dist_style"] = cleanText(dist.DistStyle)
-			if len(dist.DistKeyColumns) > 0 {
-				entry["dist_key_columns"] = catalogIdents(dist.DistKeyColumns)
+			if cols := t.visibleColumns(ctx, tbl.Schema, tbl.Name, dist.DistKeyColumns); len(cols) > 0 {
+				entry["dist_key_columns"] = catalogIdents(cols)
 			}
 		}
-		if sk := t.cache.GetSortKeyInfo(key); sk != nil && len(sk.SortColumns) > 0 {
-			entry["sort_style"] = cleanText(sk.SortStyle)
-			entry["sort_columns"] = catalogIdents(sk.SortColumns)
+		if sk := t.cache.GetSortKeyInfo(key); sk != nil {
+			if cols := t.visibleColumns(ctx, tbl.Schema, tbl.Name, sk.SortColumns); len(cols) > 0 {
+				entry["sort_style"] = cleanText(sk.SortStyle)
+				entry["sort_columns"] = catalogIdents(cols)
+			}
 		}
 		if stats := t.cache.GetTableStats(key); stats != nil && stats.RowCount > 0 {
 			entry["row_count"] = stats.RowCount
 			entry["size_mb"] = stats.SizeMB
 		}
-		cols := make([]map[string]any, 0, len(tbl.Columns))
-		for _, col := range tbl.Columns {
+		visible := t.visibleTableColumns(ctx, tbl)
+		cols := make([]map[string]any, 0, len(visible))
+		for _, col := range visible {
 			c := map[string]any{"name": catalogIdent(col.Name), "type": cleanText(col.DataType)}
 			if col.DistKey {
 				c["dist_key"] = true
@@ -234,15 +280,18 @@ func (t *RedshiftTools) BuildSchemaContext(query string) string {
 	return "## Referenced Table Metadata (JSON data from the catalog)\n" + string(body) + "\n"
 }
 
-func (t *RedshiftTools) getSchema(table string) (string, error) {
+func (t *RedshiftTools) getSchema(ctx context.Context, table string) (string, error) {
 	if table == "" {
 		// Table names only, capped: never the whole catalog.
 		result := make([]map[string]any, 0, len(t.cache.Tables))
 		for _, tbl := range t.cache.Tables {
+			if !t.tableVisible(ctx, tbl.Schema, tbl.Name) {
+				continue
+			}
 			result = append(result, map[string]any{
 				"schema":       catalogIdent(tbl.Schema),
 				"table":        catalogIdent(tbl.Name),
-				"column_count": len(tbl.Columns),
+				"column_count": len(t.visibleTableColumns(ctx, tbl)),
 			})
 		}
 		return capList(result)
@@ -250,16 +299,17 @@ func (t *RedshiftTools) getSchema(table string) (string, error) {
 
 	key := t.normalizeTableKey(table)
 	tbl := t.cache.GetTable(key)
-	if tbl == nil {
+	if tbl == nil || !t.tableVisible(ctx, tbl.Schema, tbl.Name) {
 		return "", fmt.Errorf("table not found: %s", table)
 	}
 
-	return toJSON(t.tableToMap(tbl))
+	return toJSON(t.tableToMap(ctx, tbl))
 }
 
-func (t *RedshiftTools) tableToMap(tbl *metadata.RedshiftTable) map[string]any {
-	cols := make([]map[string]any, len(tbl.Columns))
-	for i, col := range tbl.Columns {
+func (t *RedshiftTools) tableToMap(ctx context.Context, tbl *metadata.RedshiftTable) map[string]any {
+	visible := t.visibleTableColumns(ctx, tbl)
+	cols := make([]map[string]any, len(visible))
+	for i, col := range visible {
 		cols[i] = map[string]any{
 			"name":           catalogIdent(col.Name),
 			"type":           cleanText(col.DataType),
@@ -276,48 +326,50 @@ func (t *RedshiftTools) tableToMap(tbl *metadata.RedshiftTable) map[string]any {
 	}
 }
 
-func distToMap(dist *metadata.DistributionInfo) map[string]any {
+func distToMap(dist *metadata.DistributionInfo, cols []string) map[string]any {
 	return map[string]any{
 		"schema":           catalogIdent(dist.Schema),
 		"table":            catalogIdent(dist.Table),
 		"dist_style":       cleanText(dist.DistStyle),
-		"dist_key_columns": catalogIdents(dist.DistKeyColumns),
+		"dist_key_columns": catalogIdents(cols),
 	}
 }
 
-func (t *RedshiftTools) getDistributionKeys(table string) (string, error) {
+func (t *RedshiftTools) getDistributionKeys(ctx context.Context, table string) (string, error) {
 	if table == "" {
 		result := make([]map[string]any, 0)
 		for _, dist := range t.cache.DistributionKeys {
-			result = append(result, distToMap(dist))
+			if t.tableVisible(ctx, dist.Schema, dist.Table) {
+				result = append(result, distToMap(dist, t.visibleColumns(ctx, dist.Schema, dist.Table, dist.DistKeyColumns)))
+			}
 		}
 		return capList(result)
 	}
 
 	key := t.normalizeTableKey(table)
 	dist := t.cache.GetDistributionInfo(key)
-	if dist == nil {
+	if dist == nil || !t.tableVisible(ctx, dist.Schema, dist.Table) {
 		return "", fmt.Errorf("distribution info not found: %s", table)
 	}
 
-	return toJSON(distToMap(dist))
+	return toJSON(distToMap(dist, t.visibleColumns(ctx, dist.Schema, dist.Table, dist.DistKeyColumns)))
 }
 
-func sortKeyToMap(sk *metadata.SortKeyInfo) map[string]any {
+func sortKeyToMap(sk *metadata.SortKeyInfo, cols []string) map[string]any {
 	return map[string]any{
 		"schema":       catalogIdent(sk.Schema),
 		"table":        catalogIdent(sk.Table),
 		"sort_style":   cleanText(sk.SortStyle),
-		"sort_columns": catalogIdents(sk.SortColumns),
+		"sort_columns": catalogIdents(cols),
 	}
 }
 
-func (t *RedshiftTools) getSortKeys(table string) (string, error) {
+func (t *RedshiftTools) getSortKeys(ctx context.Context, table string) (string, error) {
 	if table == "" {
 		result := make([]map[string]any, 0)
 		for _, sk := range t.cache.SortKeys {
-			if len(sk.SortColumns) > 0 {
-				result = append(result, sortKeyToMap(sk))
+			if len(sk.SortColumns) > 0 && t.tableVisible(ctx, sk.Schema, sk.Table) {
+				result = append(result, sortKeyToMap(sk, t.visibleColumns(ctx, sk.Schema, sk.Table, sk.SortColumns)))
 			}
 		}
 		return capList(result)
@@ -325,11 +377,11 @@ func (t *RedshiftTools) getSortKeys(table string) (string, error) {
 
 	key := t.normalizeTableKey(table)
 	sk := t.cache.GetSortKeyInfo(key)
-	if sk == nil {
+	if sk == nil || !t.tableVisible(ctx, sk.Schema, sk.Table) {
 		return "", fmt.Errorf("sort key info not found: %s", table)
 	}
 
-	return toJSON(sortKeyToMap(sk))
+	return toJSON(sortKeyToMap(sk, t.visibleColumns(ctx, sk.Schema, sk.Table, sk.SortColumns)))
 }
 
 func skewToMap(skew *metadata.TableSkewInfo) map[string]any {
@@ -342,18 +394,20 @@ func skewToMap(skew *metadata.TableSkewInfo) map[string]any {
 	}
 }
 
-func (t *RedshiftTools) getTableSkew(table string) (string, error) {
+func (t *RedshiftTools) getTableSkew(ctx context.Context, table string) (string, error) {
 	if table == "" {
 		result := make([]map[string]any, 0)
 		for _, skew := range t.cache.TableSkew {
-			result = append(result, skewToMap(skew))
+			if t.tableVisible(ctx, skew.Schema, skew.Table) {
+				result = append(result, skewToMap(skew))
+			}
 		}
 		return capList(result)
 	}
 
 	key := t.normalizeTableKey(table)
 	skew := t.cache.GetTableSkew(key)
-	if skew == nil {
+	if skew == nil || !t.tableVisible(ctx, skew.Schema, skew.Table) {
 		return "", fmt.Errorf("table skew info not found: %s", table)
 	}
 
@@ -371,18 +425,20 @@ func assessSkew(ratio float64) string {
 	return "critical - severe data skew"
 }
 
-func (t *RedshiftTools) getTableStats(table string) (string, error) {
+func (t *RedshiftTools) getTableStats(ctx context.Context, table string) (string, error) {
 	if table == "" {
 		result := make([]map[string]any, 0, len(t.cache.TableStats))
 		for _, stats := range t.cache.TableStats {
-			result = append(result, rsStatsToMap(stats))
+			if t.tableVisible(ctx, stats.Schema, stats.Table) {
+				result = append(result, rsStatsToMap(stats))
+			}
 		}
 		return capList(result)
 	}
 
 	key := t.normalizeTableKey(table)
 	stats := t.cache.GetTableStats(key)
-	if stats == nil {
+	if stats == nil || !t.tableVisible(ctx, stats.Schema, stats.Table) {
 		return "", fmt.Errorf("table stats not found: %s", table)
 	}
 
@@ -400,7 +456,15 @@ func rsStatsToMap(stats *metadata.TableStatsInfo) map[string]any {
 }
 
 func (t *RedshiftTools) explainQuery(ctx context.Context, query string) (string, error) {
-	plan, err := t.runExplain(ctx, t.explainTarget(query))
+	target := t.explainTarget(query)
+	if t.access != nil {
+		// EXPLAIN only what the client's user could read itself, checking
+		// the query actually explained.
+		if err := t.access.queryVisible(ctx, target, t.cache); err != nil {
+			return "", fmt.Errorf("explain: %w", err)
+		}
+	}
+	plan, err := t.runExplain(ctx, target)
 	if err != nil {
 		return "", err
 	}
