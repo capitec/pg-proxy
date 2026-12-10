@@ -48,8 +48,9 @@ const (
 )
 
 // noDataStatements are statement types that cannot return table data.
+// ExplainStmt is handled in statement: plain EXPLAIN returns no data, but
+// EXPLAIN ANALYZE runs its statement.
 var noDataStatements = map[string]bool{
-	"ExplainStmt":      true,
 	"TransactionStmt":  true,
 	"VariableSetStmt":  true,
 	"VariableShowStmt": true,
@@ -185,6 +186,13 @@ func (rw *astRewrite) statement(stmt *pg_query.Node) {
 			return
 		}
 		rw.unverify(reasonUnsupportedStatement + ":DeclareCursorStmt")
+	case *pg_query.Node_ExplainStmt:
+		// EXPLAIN ANALYZE executes the statement: CREATE TABLE AS, INSERT
+		// or UPDATE copying sensitive values into a table read later
+		// unmasked. It is handled as the statement itself.
+		if explainAnalyzes(s.ExplainStmt) {
+			rw.statement(s.ExplainStmt.Query)
+		}
 	default:
 		name := nodeTypeName(stmt)
 		if noDataStatements[name] {
@@ -192,6 +200,35 @@ func (rw *astRewrite) statement(stmt *pg_query.Node) {
 		}
 		rw.unverify(reasonUnsupportedStatement + ":" + name)
 	}
+}
+
+// explainAnalyzes reports whether an EXPLAIN runs its statement: the
+// ANALYZE option given and not explicitly false.
+func explainAnalyzes(e *pg_query.ExplainStmt) bool {
+	for _, opt := range e.Options {
+		d := opt.GetDefElem()
+		if d == nil || !strings.EqualFold(d.Defname, "analyze") {
+			continue
+		}
+		if d.Arg == nil {
+			return true
+		}
+		switch v := d.Arg.Node.(type) {
+		case *pg_query.Node_Boolean:
+			return v.Boolean.Boolval
+		case *pg_query.Node_Integer:
+			return v.Integer.Ival != 0
+		case *pg_query.Node_String_:
+			switch strings.ToLower(v.String_.Sval) {
+			case "false", "off", "no", "0":
+				return false
+			}
+			return true
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // checkDynamicSQL flags calls to functions that execute SQL passed as text.
