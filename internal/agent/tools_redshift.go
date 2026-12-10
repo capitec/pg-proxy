@@ -426,7 +426,7 @@ func (t *RedshiftTools) explainTarget(query string) string {
 func (t *RedshiftTools) runExplain(ctx context.Context, query string) (string, error) {
 	// Redshift EXPLAIN never executes the query — no read-only transaction wrapper needed.
 	// Redshift does not support BEGIN READ ONLY.
-	explainSQL := "EXPLAIN " + query
+	explainSQL := "EXPLAIN " + query //nolint:gosec // G202: explaining the query under review is the purpose; EXPLAIN does not execute it on Redshift
 
 	rows, err := t.db.QueryContext(ctx, explainSQL)
 	if err != nil {

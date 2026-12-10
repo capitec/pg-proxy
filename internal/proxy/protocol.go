@@ -775,7 +775,7 @@ func buildStartupMessage(params StartupParams) []byte {
 
 	// Build message
 	msg := make([]byte, totalLen)
-	binary.BigEndian.PutUint32(msg[:4], uint32(totalLen))
+	binary.BigEndian.PutUint32(msg[:4], uint32(totalLen)) //nolint:gosec // G115: params come from a startup packet capped at maxStartupPacketLen
 	binary.BigEndian.PutUint32(msg[4:8], params.ProtocolVersion)
 	copy(msg[8:], paramBytes)
 

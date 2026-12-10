@@ -4,7 +4,7 @@ package proxy
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/md5"
+	"crypto/md5" //nolint:gosec // G501: MD5 password auth is a Postgres protocol requirement, gated by ALLOW_MD5_AUTH
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -976,7 +976,7 @@ func (p *Proxy) forwardStartupPhase(clientConn, serverConn net.Conn, lenBuf, sta
 
 					// Rebuild the AuthenticationSASL message with filtered mechanisms
 					body = rebuildAuthenticationSASL(filtered)
-					msgLen = uint32(len(body) + 4)
+					msgLen = uint32(len(body) + 4) //nolint:gosec // G115: the filtered list is shorter than the server message, whose length was a uint32
 
 					// Update header with new length
 					header[0] = 'R'
@@ -1268,7 +1268,7 @@ func (p *Proxy) proxyStartupPhaseWithAuth(clientConn, serverConn net.Conn, start
 
 	// Build new length prefix for modified startup message
 	newLen := make([]byte, 4)
-	binary.BigEndian.PutUint32(newLen, uint32(len(modifiedStartup)+4))
+	binary.BigEndian.PutUint32(newLen, uint32(len(modifiedStartup)+4)) //nolint:gosec // G115: a client startup packet (capped at maxStartupPacketLen) plus configured credentials
 
 	// Forward modified startup to server
 	if _, err := serverConn.Write(newLen); err != nil {
@@ -1697,10 +1697,10 @@ func (p *Proxy) sendSASLInitialResponse(conn net.Conn, mechanism string, data []
 	msgLen := 4 + len(mechanism) + 1 + 4 + len(data)
 	buf := make([]byte, 1+4+len(mechanism)+1+4+len(data))
 	buf[0] = 'p'
-	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen))
+	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen)) //nolint:gosec // G115: SCRAM messages and configured passwords are far below 4 GiB
 	copy(buf[5:], mechanism)
 	buf[5+len(mechanism)] = 0
-	binary.BigEndian.PutUint32(buf[6+len(mechanism):], uint32(len(data)))
+	binary.BigEndian.PutUint32(buf[6+len(mechanism):], uint32(len(data))) //nolint:gosec // G115: a SCRAM client-first message, far below 4 GiB
 	copy(buf[10+len(mechanism):], data)
 
 	_, err := conn.Write(buf)
@@ -1713,7 +1713,7 @@ func (p *Proxy) sendSASLResponse(conn net.Conn, data []byte) error {
 	msgLen := 4 + len(data)
 	buf := make([]byte, 1+4+len(data))
 	buf[0] = 'p'
-	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen))
+	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen)) //nolint:gosec // G115: SCRAM messages and configured passwords are far below 4 GiB
 	copy(buf[5:], data)
 
 	_, err := conn.Write(buf)
@@ -2818,7 +2818,7 @@ func (p *Proxy) sendPasswordMessage(conn net.Conn, password string) error {
 	msgLen := 4 + len(password) + 1
 	buf := make([]byte, 1+msgLen)
 	buf[0] = 'p'
-	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen))
+	binary.BigEndian.PutUint32(buf[1:5], uint32(msgLen)) //nolint:gosec // G115: SCRAM messages and configured passwords are far below 4 GiB
 	copy(buf[5:], password)
 	buf[5+len(password)] = 0
 
@@ -2829,9 +2829,9 @@ func (p *Proxy) sendPasswordMessage(conn net.Conn, password string) error {
 // sendMD5PasswordMessage sends an MD5-hashed password response to the server.
 func (p *Proxy) sendMD5PasswordMessage(conn net.Conn, user, password string, salt []byte) error {
 	// MD5 password: "md5" + md5(md5(password + user) + salt)
-	import_hash := md5.Sum([]byte(password + user))
+	import_hash := md5.Sum([]byte(password + user)) //nolint:gosec // G401: MD5 password auth as the Postgres protocol defines it, gated by ALLOW_MD5_AUTH
 	inner := hex.EncodeToString(import_hash[:])
-	outer_hash := md5.Sum([]byte(inner + string(salt)))
+	outer_hash := md5.Sum([]byte(inner + string(salt))) //nolint:gosec // G401: as above
 	md5pass := "md5" + hex.EncodeToString(outer_hash[:])
 
 	return p.sendPasswordMessage(conn, md5pass)
