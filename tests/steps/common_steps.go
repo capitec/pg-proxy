@@ -6,8 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cucumber/godog"
 	"pgproxy/tests/support"
+
+	"github.com/cucumber/godog"
 )
 
 var testCtx *support.TestContext

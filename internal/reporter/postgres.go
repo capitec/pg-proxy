@@ -7,8 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"pgproxy/internal/config"
+
+	"github.com/google/uuid"
 )
 
 // quoteIdentifier quotes a SQL identifier to prevent SQL injection.

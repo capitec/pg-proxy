@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/google/uuid"
 	"pgproxy/internal/config"
+
+	"github.com/google/uuid"
 )
 
 // PostgresMetricsReporter logs query metrics to a PostgreSQL database
