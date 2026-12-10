@@ -91,7 +91,7 @@ func (a *relationAccess) tablesVisible(ctx context.Context, rels []string) (map[
 		if err != nil {
 			return nil, fmt.Errorf("privilege check failed: %w", err)
 		}
-		defer rows.Close()
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var r string
 			var ok bool
@@ -139,7 +139,7 @@ func (a *relationAccess) columnsVisible(ctx context.Context, rel string, cols []
 		if err != nil {
 			return nil, fmt.Errorf("privilege check failed: %w", err)
 		}
-		defer rows.Close()
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var c string
 			var ok sql.NullBool
@@ -285,7 +285,7 @@ func (a *relationAccess) unresolved(ctx context.Context, rels []string) (map[str
 	if err != nil {
 		return nil, fmt.Errorf("privilege check failed: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := map[string]bool{}
 	for rows.Next() {
 		var r string
