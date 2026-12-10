@@ -133,13 +133,16 @@ func TestRedshiftPrivileges_Explain(t *testing.T) {
 	tools := analystTools(t, analystGrants(), d)
 	ctx := context.Background()
 	for q, ok := range map[string]bool{
-		"SELECT * FROM t00":                                  true,
-		"SELECT user_id FROM events":                         true, // column grant
-		"SELECT * FROM t00 JOIN t01 ON true":                 false,
-		"WITH cte_only AS (SELECT 1) SELECT * FROM cte_only": true,
-		"WITH t01 AS (SELECT 1) SELECT * FROM t01":           false, // also a real table
-		"SELECT * FROM nonexistent":                          false,
-		"not sql at all (":                                   false,
+		"SELECT * FROM t00":                                        true,
+		"SELECT user_id FROM events":                               true, // column grant
+		"SELECT * FROM t00 JOIN t01 ON true":                       false,
+		"WITH cte_only AS (SELECT 1) SELECT * FROM cte_only":       true,
+		"WITH t01 AS (SELECT 1) SELECT * FROM t01":                 false, // also a real table
+		"SELECT * FROM nonexistent":                                false,
+		"not sql at all (":                                         false,
+		"SELECT TOP 10 * FROM t00":                                 true,
+		"SELECT DISTINCT TOP 5 * FROM t01":                         false,
+		"SELECT * FROM t00 WHERE id IN (SELECT TOP 1 id FROM t01)": false,
 	} {
 		_, err := tools.explainQuery(ctx, q)
 		if (err == nil) != ok {
@@ -210,5 +213,19 @@ func TestRedshiftExplain_SingleStatement(t *testing.T) {
 	}
 	if strings.Contains(d.all(), "; DROP") {
 		t.Errorf("a second statement reached the database: %s", d.all())
+	}
+}
+
+func TestWithoutTop(t *testing.T) {
+	for in, want := range map[string]string{
+		"SELECT TOP 10 * FROM t":                  "SELECT  * FROM t",
+		"select distinct top 3 a FROM t":          "select distinct  a FROM t",
+		"SELECT top FROM t":                       "SELECT top FROM t",
+		"SELECT 'TOP 1' FROM t":                   "SELECT 'TOP 1' FROM t",
+		"SELECT a FROM (SELECT TOP 2 a FROM u) x": "SELECT a FROM (SELECT  a FROM u) x",
+	} {
+		if got := withoutTop(in); got != want {
+			t.Errorf("%q: got %q, want %q", in, got, want)
+		}
 	}
 }
