@@ -37,7 +37,7 @@ func TestDefaultValkeyKeyPrefix(t *testing.T) {
 func setValkeyTestEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("PG_BACKEND_URL", "postgres://u:p@db.example:5433/app")
-	for _, k := range []string{"VALKEY_KEY_PREFIX", "VALKEY_HMAC_KEY", "VALKEY_HMAC_KEY_FILE", "VALKEY_MAX_VALUE_BYTES", "REDSHIFT_SSLMODE"} {
+	for _, k := range []string{"VALKEY_KEY_PREFIX", "VALKEY_HMAC_KEY", "VALKEY_HMAC_KEY_FILE", "VALKEY_HMAC_PREVIOUS_KEYS", "VALKEY_HMAC_PREVIOUS_KEYS_FILE", "VALKEY_MAX_VALUE_BYTES", "REDSHIFT_SSLMODE"} {
 		t.Setenv(k, "")
 	}
 }
@@ -53,6 +53,9 @@ func TestLoadFromEnv_ValkeyDefaults(t *testing.T) {
 	}
 	if cfg.ValkeyHMACKey != nil {
 		t.Error("ValkeyHMACKey set by default")
+	}
+	if cfg.ValkeyHMACPreviousKeys != nil {
+		t.Error("ValkeyHMACPreviousKeys set by default")
 	}
 	if cfg.ValkeyMaxValueBytes != 64<<20 {
 		t.Errorf("ValkeyMaxValueBytes = %d", cfg.ValkeyMaxValueBytes)
@@ -132,6 +135,90 @@ func TestLoadFromEnv_ValkeySettings(t *testing.T) {
 				}
 				if strings.Contains(err.Error(), "kkkkkkkk") {
 					t.Fatalf("error leaks the key: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			tt.check(t, cfg)
+		})
+	}
+}
+
+func TestLoadFromEnv_ValkeyHMACPreviousKeys(t *testing.T) {
+	cur := strings.Repeat("k", 32)
+	old1 := strings.Repeat("o", 32)
+	old2 := strings.Repeat("p", 40)
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	prevFile := write("prev", old1+"\r\n\n  "+old2+"  \n")
+	emptyFile := write("empty", "\n\n")
+	shortFile := write("short", old1+"\nshort\n")
+	many := make([]string, MaxValkeyHMACPreviousKeys+1)
+	for i := range many {
+		many[i] = strings.Repeat(string(rune('a'+i)), 32)
+	}
+
+	wantKeys := func(want ...string) func(*testing.T, *Config) {
+		return func(t *testing.T, c *Config) {
+			if len(c.ValkeyHMACPreviousKeys) != len(want) {
+				t.Fatalf("got %d previous keys, want %d", len(c.ValkeyHMACPreviousKeys), len(want))
+			}
+			for i, w := range want {
+				if string(c.ValkeyHMACPreviousKeys[i]) != w {
+					t.Errorf("previous key %d wrong", i+1)
+				}
+			}
+			if string(c.ValkeyHMACKey) != cur {
+				t.Error("current key changed")
+			}
+		}
+	}
+
+	tests := []struct {
+		name    string
+		env     map[string]string
+		wantErr string
+		check   func(*testing.T, *Config)
+	}{
+		{name: "from env, comma separated", env: map[string]string{"VALKEY_HMAC_KEY": cur, "VALKEY_HMAC_PREVIOUS_KEYS": old1 + ", " + old2},
+			check: wantKeys(old1, old2)},
+		{name: "from file, one per line", env: map[string]string{"VALKEY_HMAC_KEY": cur, "VALKEY_HMAC_PREVIOUS_KEYS_FILE": prevFile},
+			check: wantKeys(old1, old2)},
+		{name: "unset is none", env: map[string]string{"VALKEY_HMAC_KEY": cur}, check: wantKeys()},
+		{name: "without a current key", env: map[string]string{"VALKEY_HMAC_PREVIOUS_KEYS": old1}, wantErr: "requires VALKEY_HMAC_KEY"},
+		{name: "both sources", env: map[string]string{"VALKEY_HMAC_KEY": cur, "VALKEY_HMAC_PREVIOUS_KEYS": old1, "VALKEY_HMAC_PREVIOUS_KEYS_FILE": prevFile}, wantErr: "only one"},
+		{name: "missing file", env: map[string]string{"VALKEY_HMAC_KEY": cur, "VALKEY_HMAC_PREVIOUS_KEYS_FILE": prevFile + ".missing"}, wantErr: "cannot read VALKEY_HMAC_PREVIOUS_KEYS_FILE"},
+		{name: "empty file", env: map[string]string{"VALKEY_HMAC_KEY": cur, "VALKEY_HMAC_PREVIOUS_KEYS_FILE": emptyFile}, wantErr: "VALKEY_HMAC_PREVIOUS_KEYS_FILE is empty"},
+		{name: "short key in env", env: map[string]string{"VALKEY_HMAC_KEY": cur, "VALKEY_HMAC_PREVIOUS_KEYS": old1 + ",too-short"}, wantErr: "entry 2 must be at least 32 bytes"},
+		{name: "short key in file", env: map[string]string{"VALKEY_HMAC_KEY": cur, "VALKEY_HMAC_PREVIOUS_KEYS_FILE": shortFile}, wantErr: "entry 2 must be at least 32 bytes"},
+		{name: "empty entry", env: map[string]string{"VALKEY_HMAC_KEY": cur, "VALKEY_HMAC_PREVIOUS_KEYS": old1 + ","}, wantErr: "entry 2 is empty"},
+		{name: "duplicate entry", env: map[string]string{"VALKEY_HMAC_KEY": cur, "VALKEY_HMAC_PREVIOUS_KEYS": old1 + "," + old1}, wantErr: "duplicate"},
+		{name: "current key listed as previous", env: map[string]string{"VALKEY_HMAC_KEY": cur, "VALKEY_HMAC_PREVIOUS_KEYS": old1 + "," + cur}, wantErr: "entry 2 is the current"},
+		{name: "too many", env: map[string]string{"VALKEY_HMAC_KEY": cur, "VALKEY_HMAC_PREVIOUS_KEYS": strings.Join(many, ",")}, wantErr: "at most 8"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValkeyTestEnv(t)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			cfg, err := LoadFromEnv()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
+				}
+				for _, secret := range []string{cur, old1, old2} {
+					if strings.Contains(err.Error(), secret[:8]+secret[:8]) {
+						t.Fatalf("error leaks a key: %v", err)
+					}
 				}
 				return
 			}

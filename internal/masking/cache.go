@@ -4,13 +4,8 @@ package masking
 import (
 	"container/list"
 	"context"
-	"encoding/json"
-	"fmt"
-	"log/slog"
 	"sync"
 	"time"
-
-	"github.com/redis/go-redis/v9"
 )
 
 // RewriteCache caches rewritten queries by fingerprint
@@ -32,87 +27,6 @@ type CachedRewrite struct {
 	WasRewritten   bool               `json:"was_rewritten"`
 	MaskedColumns  []MaskedColumnInfo `json:"masked_columns,omitempty"`
 	CachedAt       time.Time          `json:"cached_at"`
-}
-
-// RedisRewriteCache implements RewriteCache using Redis/Valkey
-type RedisRewriteCache struct {
-	client    *redis.Client
-	keyPrefix string
-}
-
-// NewRedisRewriteCache creates a new Redis-based rewrite cache
-func NewRedisRewriteCache(client *redis.Client, keyPrefix string) *RedisRewriteCache {
-	if keyPrefix == "" {
-		keyPrefix = "pgproxy:rewrite:"
-	}
-	return &RedisRewriteCache{
-		client:    client,
-		keyPrefix: keyPrefix,
-	}
-}
-
-func (c *RedisRewriteCache) key(fingerprint string) string {
-	return c.keyPrefix + fingerprint
-}
-
-func (c *RedisRewriteCache) Get(ctx context.Context, fingerprint string) (*CachedRewrite, error) {
-	data, err := c.client.Get(ctx, c.key(fingerprint)).Bytes()
-	if err == redis.Nil {
-		return nil, nil // Cache miss
-	}
-	if err != nil {
-		return nil, fmt.Errorf("redis get error: %w", err)
-	}
-
-	var cached CachedRewrite
-	if err := json.Unmarshal(data, &cached); err != nil {
-		return nil, fmt.Errorf("unmarshal error: %w", err)
-	}
-
-	return &cached, nil
-}
-
-func (c *RedisRewriteCache) Set(ctx context.Context, fingerprint string, result *CachedRewrite, ttl time.Duration) error {
-	data, err := json.Marshal(result)
-	if err != nil {
-		return fmt.Errorf("marshal error: %w", err)
-	}
-
-	if err := c.client.Set(ctx, c.key(fingerprint), data, ttl).Err(); err != nil {
-		return fmt.Errorf("redis set error: %w", err)
-	}
-
-	return nil
-}
-
-func (c *RedisRewriteCache) Delete(ctx context.Context, fingerprint string) error {
-	if err := c.client.Del(ctx, c.key(fingerprint)).Err(); err != nil {
-		return fmt.Errorf("redis del error: %w", err)
-	}
-	return nil
-}
-
-func (c *RedisRewriteCache) Clear(ctx context.Context) error {
-	// Use SCAN to find and delete all keys with our prefix
-	var cursor uint64
-	for {
-		keys, nextCursor, err := c.client.Scan(ctx, cursor, c.keyPrefix+"*", 100).Result()
-		if err != nil {
-			return fmt.Errorf("redis scan error: %w", err)
-		}
-
-		if len(keys) > 0 {
-			if err := c.client.Del(ctx, keys...).Err(); err != nil {
-				slog.Warn("failed to delete keys during clear", "error", err)
-			}
-		}
-
-		cursor = nextCursor
-		if cursor == 0 {
-			break
-		}
-	}
-	return nil
 }
 
 // DefaultMemoryRewriteCacheMaxEntries bounds the in-memory rewrite cache.

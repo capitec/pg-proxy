@@ -9,6 +9,11 @@
 //     with an HMAC-SHA256 tag over the full key and the value, and a value
 //     whose tag is missing or wrong is a cache miss. The key is part of the
 //     tag, so a signed value cannot be copied to another key either.
+//     Keys rotate: values are always signed with the current key, and a
+//     value signed with one of the previous keys (VALKEY_HMAC_PREVIOUS_KEYS)
+//     still verifies, so a rotation does not empty the cache. The stored
+//     format carries no key identifier, so values written before rotation
+//     support existed verify unchanged.
 //   - Size: a read returns at most MaxValueBytes; a larger value is a miss.
 //
 // A value that fails any of these checks is never an error: the caller
@@ -40,6 +45,10 @@ const (
 	// MinHMACKeyBytes is the shortest HMAC key accepted.
 	MinHMACKeyBytes = 32
 
+	// MaxPreviousHMACKeys bounds how many previous keys a read tries, so a
+	// value that fails verification costs a bounded number of HMACs.
+	MaxPreviousHMACKeys = 8
+
 	// signedMagic starts every signed value. JSON values start with '{',
 	// '[' or 'n', and gzip with 0x1f 0x8b, so it cannot be mistaken for an
 	// unsigned value.
@@ -60,6 +69,11 @@ type Options struct {
 	// HMACKey signs and verifies values. Empty disables signing: values
 	// are written as they are and trusted on read.
 	HMACKey []byte
+	// PreviousHMACKeys are keys that values may still be signed with from
+	// before a rotation. They verify values on read and never sign. They
+	// are ignored when HMACKey is empty, and at most MaxPreviousHMACKeys
+	// are used.
+	PreviousHMACKeys [][]byte
 	// MaxValueBytes caps the size of a value read. Zero or negative means
 	// DefaultMaxValueBytes.
 	MaxValueBytes int64
@@ -71,6 +85,7 @@ type Store struct {
 	client   redis.UniversalClient
 	prefix   string
 	hmacKey  []byte
+	prevKeys [][]byte
 	maxBytes int64
 
 	warnMu         sync.Mutex
@@ -90,13 +105,24 @@ func New(client redis.UniversalClient, opts Options) *Store {
 		maxBytes = DefaultMaxValueBytes
 	}
 	var key []byte
+	var prev [][]byte
 	if len(opts.HMACKey) > 0 {
 		key = append([]byte(nil), opts.HMACKey...)
+		for _, k := range opts.PreviousHMACKeys {
+			if len(prev) == MaxPreviousHMACKeys {
+				break
+			}
+			if len(k) == 0 || hmac.Equal(k, key) {
+				continue
+			}
+			prev = append(prev, append([]byte(nil), k...))
+		}
 	}
 	return &Store{
 		client:   client,
 		prefix:   prefix,
 		hmacKey:  key,
+		prevKeys: prev,
 		maxBytes: maxBytes,
 		now:      time.Now,
 	}
@@ -117,8 +143,11 @@ func (s *Store) Signed() bool { return len(s.hmacKey) > 0 }
 // MaxValueBytes returns the read size cap.
 func (s *Store) MaxValueBytes() int64 { return s.maxBytes }
 
-func (s *Store) mac(key string, value []byte) []byte {
-	m := hmac.New(sha256.New, s.hmacKey)
+// PreviousKeyCount returns how many previous keys are accepted on read.
+func (s *Store) PreviousKeyCount() int { return len(s.prevKeys) }
+
+func mac(hmacKey []byte, key string, value []byte) []byte {
+	m := hmac.New(sha256.New, hmacKey)
 	m.Write([]byte(macDomain))
 	var n [8]byte
 	binary.BigEndian.PutUint64(n[:], uint64(len(key)))
@@ -136,7 +165,7 @@ func (s *Store) Seal(key string, value []byte) []byte {
 	}
 	out := make([]byte, 0, headerLen+len(value))
 	out = append(out, signedMagic...)
-	out = append(out, s.mac(key, value)...)
+	out = append(out, mac(s.hmacKey, key, value)...)
 	out = append(out, value...)
 	return out
 }
@@ -167,11 +196,25 @@ func (s *Store) Open(key string, stored []byte) (value []byte, ok bool) {
 	}
 	tag := stored[len(signedMagic):headerLen]
 	value = stored[headerLen:]
-	if !hmac.Equal(tag, s.mac(key, value)) {
+	if !s.verify(key, tag, value) {
 		s.warn("valkey value failed integrity check; treating as a cache miss", "key", key)
 		return nil, false
 	}
 	return value, true
+}
+
+// verify reports whether tag is the tag of value under key with the current
+// key or any previous key. Every comparison is constant-time.
+func (s *Store) verify(key string, tag, value []byte) bool {
+	if hmac.Equal(tag, mac(s.hmacKey, key, value)) {
+		return true
+	}
+	for _, k := range s.prevKeys {
+		if hmac.Equal(tag, mac(k, key, value)) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetCmd queues a size-bounded read of key on pipe. Pass the result to

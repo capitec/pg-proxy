@@ -45,12 +45,19 @@ This creates a poor user experience for the first user to query each unknown tab
 ## Cache Keys
 
 ```
-pgproxy:masking-inference:{dbname}:{schema}.{table}
+{VALKEY_KEY_PREFIX}masking-inference:{dbname}:{schema}.{table}
 ```
 
-Examples:
-- `pgproxy:masking-inference:mydb:public.customers`
-- `pgproxy:masking-inference:analytics:staging.orders`
+`VALKEY_KEY_PREFIX` defaults to `pgproxy:` followed by the backend host and
+port from `PG_BACKEND_URL`, for example `pgproxy:db.prod.internal:5432:`.
+
+Examples, with that default prefix:
+- `pgproxy:db.prod.internal:5432:masking-inference:mydb:public.customers`
+- `pgproxy:db.prod.internal:5432:masking-inference:analytics:staging.orders`
+
+Values are signed and verified like every other Valkey value when
+`VALKEY_HMAC_KEY` is set (see the README's Valkey cache section); a value that
+fails verification is a cache miss and the table is inferred again.
 
 ## Cache Entry Structure
 
@@ -104,8 +111,14 @@ valkeyClient := redis.NewUniversalClient(&redis.UniversalOptions{
     Addrs: []string{"valkey:6379"},
 })
 
-// Create inference cache
-inferenceCache := masking.NewValkeyInferenceCache(valkeyClient, "pgproxy:masking-inference:")
+// Create inference cache. In the proxy, every Valkey user shares one
+// vstore.Store carrying VALKEY_KEY_PREFIX, the HMAC keys and the size cap.
+store := vstore.New(valkeyClient, vstore.Options{
+    Prefix:           "pgproxy:db.prod.internal:5432:", // VALKEY_KEY_PREFIX
+    HMACKey:          hmacKey,                          // VALKEY_HMAC_KEY
+    PreviousHMACKeys: previousHMACKeys,                 // VALKEY_HMAC_PREVIOUS_KEYS
+})
+inferenceCache := masking.NewValkeyInferenceCacheWithStore(store)
 
 // Configure masking service
 maskingService, err := masking.NewService(ctx, db, masking.ServiceConfig{

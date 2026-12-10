@@ -448,16 +448,17 @@ func initMetricsReporter(ctx context.Context, cfg *config.Config) reporter.Metri
 func initCache(ctx context.Context, cfg *config.Config) (cache.ApprovalCache, masking.MetadataCache, masking.InferredMaskingCache, *vstore.Store) {
 	if cfg.ValkeyURL != "" {
 		vc, err := cache.NewValkeyApprovalCache(ctx, cache.ValkeyConfig{
-			URL:           cfg.ValkeyURL,
-			KeyPrefix:     cfg.ValkeyKeyPrefix,
-			HMACKey:       cfg.ValkeyHMACKey,
-			MaxValueBytes: cfg.ValkeyMaxValueBytes,
-			ClusterMode:   cfg.ValkeyClusterMode,
-			IAMAuth:       cfg.ValkeyIAMAuth,
-			IAMUsername:   cfg.ValkeyIAMUsername,
-			CacheName:     cfg.ValkeyCacheName,
-			AWSConfig:     cfg,
-			TLSSkipVerify: cfg.ValkeyTLSSkipVerify,
+			URL:              cfg.ValkeyURL,
+			KeyPrefix:        cfg.ValkeyKeyPrefix,
+			HMACKey:          cfg.ValkeyHMACKey,
+			PreviousHMACKeys: cfg.ValkeyHMACPreviousKeys,
+			MaxValueBytes:    cfg.ValkeyMaxValueBytes,
+			ClusterMode:      cfg.ValkeyClusterMode,
+			IAMAuth:          cfg.ValkeyIAMAuth,
+			IAMUsername:      cfg.ValkeyIAMUsername,
+			CacheName:        cfg.ValkeyCacheName,
+			AWSConfig:        cfg,
+			TLSSkipVerify:    cfg.ValkeyTLSSkipVerify,
 		})
 		if err != nil {
 			slog.Warn("failed to connect to Valkey, falling back to in-memory cache",
