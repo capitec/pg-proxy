@@ -528,8 +528,10 @@ func (p *Proxy) handleSSLNegotiation(clientConn net.Conn) (net.Conn, error) {
 		}
 
 		// Upgrade the connection to TLS
+		// No request context exists yet: the handshake is bounded by the
+		// authentication deadline handleConnection set on clientConn.
 		tlsConn := tls.Server(clientConn, p.tlsConfig)
-		if err := tlsConn.Handshake(); err != nil {
+		if err := tlsConn.HandshakeContext(context.Background()); err != nil {
 			return nil, fmt.Errorf("TLS handshake failed: %w", err)
 		}
 
@@ -633,8 +635,10 @@ func (p *Proxy) connectBackend(addr, sslMode string, tlsConfig *tls.Config) (net
 		}
 	}
 
+	// Bounded by the startup deadline set on conn above; there is no
+	// request context to thread here.
 	tlsConn := tls.Client(conn, tlsConfig)
-	if err := tlsConn.Handshake(); err != nil {
+	if err := tlsConn.HandshakeContext(context.Background()); err != nil {
 		_ = conn.Close() // Best effort close in error path
 		return nil, fmt.Errorf("TLS handshake with backend failed: %w", err)
 	}

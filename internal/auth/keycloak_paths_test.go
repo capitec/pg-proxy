@@ -167,7 +167,7 @@ func TestURLAndRedirectChecks(t *testing.T) {
 	if err := validateJWKSURI("https://idp.example/x", "ftp://idp.example/certs"); err == nil || !strings.Contains(err.Error(), "unsupported scheme") {
 		t.Errorf("ftp jwks_uri: %v", err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "https://idp.example/x", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://idp.example/x", nil)
 	via := make([]*http.Request, 10)
 	for i := range via {
 		via[i] = req
