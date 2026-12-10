@@ -2002,12 +2002,18 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 		// belong to the refused statement. They are discarded until Sync, as
 		// Postgres itself does after an error; forwarding them would run a
 		// previously prepared unnamed statement with the new parameters.
+		// A refused Bind (see boundStatement) is handled the same way.
 		skipUntilSync := false
 		var syncRefusal []byte // refusal to deliver with the client's next Sync
+		// Statements on the backend that are analysed at Bind, by name ("" is
+		// the unnamed statement). Updated only when a Parse or Close reaches
+		// the backend, so it mirrors what a Bind will run.
+		bindAnalysed := map[string]*boundStatement{}
 		// refuse answers msg with errResp, in its place among the backend's
 		// replies (see replyOrder).
 		refuse := func(msg pgproto3.FrontendMessage, errResp []byte) bool {
-			if _, isParse := msg.(*pgproto3.Parse); isParse {
+			switch msg.(type) {
+			case *pgproto3.Parse, *pgproto3.Bind:
 				// The client's Sync ends the cycle; the backend's
 				// ReadyForQuery for it carries the refusal.
 				if syncRefusal == nil {
@@ -2061,6 +2067,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			var query string
 			var reason, details, hint string
 			var llmLatency *int
+			var parsed *boundStatement // a Parse to analyse at Bind instead
 			queryStart := time.Now()
 
 			switch m := msg.(type) {
@@ -2078,10 +2085,36 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			case *pgproto3.Parse:
 				slog.Debug("client parse", "database", database, "name", m.Name, "query", m.Query)
 				query = m.Query
+				if p.analyzer != nil {
+					if params := approvalKeyParams(query); len(params) > 0 {
+						// Analysed at each Bind, with the bound values.
+						parsed = &boundStatement{query: query, paramOIDs: m.ParameterOIDs, params: params}
+						break
+					}
+				}
 				approved, r, d, h, llm := p.analyzeQuery(database, query, clientIP, username, analysisRole)
 				llmLatency = llm
 				if !approved {
 					blocked = true
+					reason = r
+					details = d
+					hint = h
+				}
+			case *pgproto3.Bind:
+				st := bindAnalysed[m.PreparedStatement]
+				if st == nil {
+					break
+				}
+				text, cacheable := boundAnalysisText(st, m)
+				approvals := p.cache
+				if !cacheable {
+					approvals = nil
+				}
+				approved, r, d, h, llm := p.analyzeQueryUsing(approvals, database, text, clientIP, username, analysisRole)
+				llmLatency = llm
+				if !approved {
+					blocked = true
+					query = st.query // for the log and metrics; not forwarded
 					reason = r
 					details = d
 					hint = h
@@ -2159,6 +2192,19 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 					username:     username,
 				}
 				currentQueryMu.Unlock()
+			}
+
+			switch m := msg.(type) {
+			case *pgproto3.Parse:
+				if parsed != nil {
+					bindAnalysed[m.Name] = parsed
+				} else {
+					delete(bindAnalysed, m.Name)
+				}
+			case *pgproto3.Close:
+				if m.ObjectType == 'S' {
+					delete(bindAnalysed, m.Name)
+				}
 			}
 
 			// Forward approved message to server
@@ -2934,6 +2980,12 @@ func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username, analysisR
 // In non-blocking mode, issues are logged but queries are always approved.
 // database is the client's connected database for accurate metadata lookup.
 func (p *Proxy) analyzeQuery(database, query, clientIP, username, analysisRole string) (bool, string, string, string, *int) {
+	return p.analyzeQueryUsing(p.cache, database, query, clientIP, username, analysisRole)
+}
+
+// analyzeQueryUsing is analyzeQuery with the approval cache to read and write;
+// nil analyses without one.
+func (p *Proxy) analyzeQueryUsing(approvals cache.ApprovalCache, database, query, clientIP, username, analysisRole string) (bool, string, string, string, *int) {
 	if p.analyzer == nil {
 		// No agent configured - allow query through
 		return true, "passthrough mode", "", "", nil
@@ -2970,8 +3022,8 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username, analysisRole s
 	cacheKey := approvalCacheKey(database, query)
 
 	// Check cache first
-	if p.cache != nil {
-		cached, err := p.cache.Get(ctx, cacheKey)
+	if approvals != nil {
+		cached, err := approvals.Get(ctx, cacheKey)
 		if err != nil {
 			slog.Error("cache error", "error", err)
 		} else if cached != nil {
@@ -3016,7 +3068,7 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username, analysisRole s
 	}
 
 	// Cache the decision
-	if p.cache != nil {
+	if approvals != nil {
 		status := cache.StatusApproved
 		if !decision.Approved {
 			status = cache.StatusRejected
@@ -3030,7 +3082,7 @@ func (p *Proxy) analyzeQuery(database, query, clientIP, username, analysisRole s
 			DecidedAt:   time.Now(),
 			AnalyzedFor: roleTag(analysisRole),
 		}
-		if err := p.cache.Set(ctx, cacheKey, approval, approvalCacheTTL); err != nil {
+		if err := approvals.Set(ctx, cacheKey, approval, approvalCacheTTL); err != nil {
 			slog.Error("cache set error", "error", err)
 		} else {
 			slog.Debug("cache set", "fingerprint", fingerprint[:8], "status", status)
