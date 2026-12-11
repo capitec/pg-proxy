@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 
@@ -322,3 +323,86 @@ func scannedNames(query string) ([]scannedName, error) {
 	}
 	return out, nil
 }
+
+// maxCodeNames bounds the names codeTrusted puts in one catalog query. A
+// query with more is refused.
+const maxCodeNames = 200
+
+// codeTrusted is the Redshift counterpart of relationAccess.codeTrusted:
+// EXPLAIN may inline or fold a user-defined function (or one a view calls)
+// at plan time, as the proxy's service account. A statement naming a
+// function or view owned by anyone other than a superuser or the service
+// account itself is refused. Redshift has no user-defined operators,
+// domains or range types. Names are matched without their schema, and for a
+// query PostgreSQL's grammar cannot parse every scanned name counts as both
+// a function and a relation name, so the check can refuse a safe query,
+// never pass an unsafe one.
+func (a *redshiftAccess) codeTrusted(ctx context.Context, query string) error {
+	var funcs, rels []string
+	if refs, err := queryCodeRefs(withoutTop(query)); err == nil {
+		funcs = refs.funcs
+		refs, err := queryRelationRefs(withoutTop(query))
+		if err != nil {
+			return err
+		}
+		for _, r := range refs {
+			rels = append(rels, r.name)
+		}
+	} else {
+		names, err := scannedNames(query)
+		if err != nil {
+			return err
+		}
+		for _, n := range names {
+			last := n.part[len(n.part)-1]
+			funcs = append(funcs, last)
+			rels = append(rels, last)
+		}
+	}
+	if len(funcs)+len(rels) == 0 {
+		return nil
+	}
+	if len(funcs)+len(rels) > maxCodeNames {
+		return fmt.Errorf("query has too many names to check (%d)", len(funcs)+len(rels))
+	}
+	list := func(names []string) (string, bool) {
+		if len(names) == 0 {
+			return "NULL", true
+		}
+		quoted := make([]string, 0, len(names))
+		for _, n := range names {
+			lit, ok := rsLiteral(n)
+			if !ok {
+				return "", false
+			}
+			quoted = append(quoted, lit)
+		}
+		return strings.Join(quoted, ","), true
+	}
+	fl, ok1 := list(funcs)
+	rl, ok2 := list(rels)
+	if !ok1 || !ok2 {
+		return errUntrustedCode
+	}
+	q := fmt.Sprintf(redshiftUntrustedCodeSQL, fl, rl)
+	untrusted, err := a.ask(ctx, q)
+	if err != nil {
+		return fmt.Errorf("privilege check failed: %w", err)
+	}
+	if untrusted {
+		slog.Info("explain refused: statement uses untrusted code (redshift)")
+		return errUntrustedCode
+	}
+	return nil
+}
+
+// redshiftUntrustedCodeSQL reports whether any function (first list) or
+// view (second list) is owned by a user that is neither a superuser nor the
+// service account. An owner missing from pg_user counts as untrusted.
+const redshiftUntrustedCodeSQL = `SELECT EXISTS (
+  SELECT 1 FROM pg_proc p LEFT JOIN pg_user u ON u.usesysid = p.proowner
+  WHERE p.proname IN (%s) AND NOT COALESCE(u.usesuper, false) AND COALESCE(u.usename, '') <> current_user
+) OR EXISTS (
+  SELECT 1 FROM pg_class c LEFT JOIN pg_user u ON u.usesysid = c.relowner
+  WHERE c.relkind = 'v' AND c.relname IN (%s) AND NOT COALESCE(u.usesuper, false) AND COALESCE(u.usename, '') <> current_user
+)`

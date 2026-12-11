@@ -464,6 +464,9 @@ func (t *RedshiftTools) explainQuery(ctx context.Context, query string) (string,
 		if err := t.access.queryVisible(ctx, target, t.cache); err != nil {
 			return "", fmt.Errorf("explain: %w", err)
 		}
+		if err := t.access.codeTrusted(ctx, target); err != nil {
+			return "", fmt.Errorf("explain: %w", err)
+		}
 	}
 	plan, err := t.runExplain(ctx, target)
 	if err != nil {
