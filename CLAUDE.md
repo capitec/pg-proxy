@@ -335,10 +335,10 @@ PROXY_MODE=blocking
 PORTKEY_BASE_URL=https://ai.portky.prd-plspla.asgard.capi/   # the default
 PORTKEY_API_KEY=...
 PORTKEY_MODEL_ID=@plsear-prd/eu.anthropic.claude-sonnet-5-5  # no default; "@<config-slug>/<model>"
-PORTKEY_CA_CERT_PATH=/path/to/ca.pem                          # default: asgard.capi.pem
+PORTKEY_CA_CERT_PATH=/path/to/ca.pem                          # default: unset (system CA pool)
 ```
 
-- `PORTKEY_CA_CERT_PATH` is added to the system CA pool. The default, `asgard.capi.pem` (relative to the working directory), is not in the image. If the file is missing or unreadable, the Portkey client cannot be built and **analysis is switched off with only a warning** at startup.
+- `PORTKEY_CA_CERT_PATH` is added to the system CA pool. Unset means the system pool only; a gateway with an internal CA (such as the default `asgard.capi` one) needs it set. A path that does not exist stops startup. Before 1.7.0 the default was `asgard.capi.pem`; if that file is in the working directory and the variable is unset, a startup warning says so.
 - Optional: `PORTKEY_VIRTUAL_KEY`, `PORTKEY_USER` (default `pgproxy`), `PORTKEY_ALLOW_HTTP` (local development only).
 - AWS credentials are only needed for RDS, ElastiCache and Redshift IAM auth, not for analysis.
 

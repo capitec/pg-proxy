@@ -103,7 +103,7 @@ Key configuration options:
 | `PORTKEY_VIRTUAL_KEY` | Portkey virtual key | - |
 | `PORTKEY_MODEL_ID` | Model sent to the gateway, `@<config-slug>/<model>`, e.g. `@plsear-prd/eu.anthropic.claude-sonnet-5-5`. Must be set | - |
 | `PORTKEY_USER` | `_user` value in `x-portkey-metadata`, for cost attribution | `pgproxy` |
-| `PORTKEY_CA_CERT_PATH` | PEM CA added to the system pool for the gateway's TLS. **If the file is missing or unreadable, analysis is switched off with only a startup warning.** The default file is not in the image | `asgard.capi.pem` |
+| `PORTKEY_CA_CERT_PATH` | PEM CA added to the system pool for the gateway's TLS. Unset = system pool only; a gateway with an internal CA (such as the default) needs it. A path that does not exist stops startup | - |
 | `PG_BACKEND_CA_PATH` | PEM CA bundle for backend TLS verification (`verify-full`/`verify-ca`). Use AWS RDS CA bundle for RDS IAM deployments. | - |
 | `MAX_CONNS_PER_IP_PER_MIN` | Max new connections per source IP per minute (0 = disabled) | `60` |
 | `MAX_MESSAGE_SIZE_MB` | Max PostgreSQL protocol message size in MiB | `4` |

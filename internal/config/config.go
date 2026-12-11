@@ -603,7 +603,7 @@ func LoadFromEnv() (*Config, error) {
 		PortkeyVirtualKey:        os.Getenv("PORTKEY_VIRTUAL_KEY"),
 		PortkeyUser:              getEnvOrDefault("PORTKEY_USER", "pgproxy"),
 		PortkeyModelID:           getEnvOrDefault("PORTKEY_MODEL_ID", ""),
-		PortkeyCACertPath:        getEnvOrDefault("PORTKEY_CA_CERT_PATH", "asgard.capi.pem"),
+		PortkeyCACertPath:        strings.TrimSpace(os.Getenv("PORTKEY_CA_CERT_PATH")),
 		PortkeyAllowHTTP:         env.boolean("PORTKEY_ALLOW_HTTP", false),
 		LLMSendRawQuery:          env.boolean("LLM_SEND_RAW_QUERY", false),
 		AnalysisClientPrivileges: env.boolean("ANALYSIS_CLIENT_PRIVILEGES", true),
@@ -718,6 +718,12 @@ func LoadFromEnv() (*Config, error) {
 		}
 		if cfg.TLSKeyPath == "" {
 			return nil, fmt.Errorf("TLS_KEY_PATH is required when TLS_ENABLED is true")
+		}
+	}
+
+	if cfg.PortkeyCACertPath != "" {
+		if _, err := os.Stat(cfg.PortkeyCACertPath); err != nil {
+			return nil, fmt.Errorf("PORTKEY_CA_CERT_PATH: %w", err)
 		}
 	}
 

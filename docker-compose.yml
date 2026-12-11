@@ -95,9 +95,8 @@ services:
       VALKEY_URL: ${VALKEY_URL:-redis://:${VALKEY_PASSWORD:-pgproxy-dev}@valkey:6379}
       VALKEY_CLUSTER_MODE: ${VALKEY_CLUSTER_MODE:-false}
       # AI analysis via the Portkey gateway. PORTKEY_MODEL_ID has no default.
-      # PORTKEY_CA_CERT_PATH must name a PEM file inside the container (mount
-      # it): the default, asgard.capi.pem, is not in the image, and a missing
-      # file switches analysis off with only a startup warning.
+      # Unset PORTKEY_CA_CERT_PATH = system CA pool. If set, it must name a PEM
+      # file inside the container (mount it), or the proxy refuses to start.
       PORTKEY_BASE_URL: ${PORTKEY_BASE_URL:-}
       PORTKEY_API_KEY: ${PORTKEY_API_KEY:-}
       PORTKEY_VIRTUAL_KEY: ${PORTKEY_VIRTUAL_KEY:-}

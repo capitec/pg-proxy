@@ -292,6 +292,11 @@ func buildProxyConfig(cfg *config.Config, c proxyComponents) proxy.Config {
 // logSecurityWarnings logs the startup warnings for disabled or weakened
 // security settings, so operators notice misconfigurations.
 func logSecurityWarnings(cfg *config.Config, backendSSLMode string) {
+	if cfg.PortkeyCACertPath == "" {
+		if _, err := os.Stat("asgard.capi.pem"); err == nil {
+			slog.Warn("asgard.capi.pem is no longer used by default: Portkey uses the system CA pool. Set PORTKEY_CA_CERT_PATH=asgard.capi.pem to keep trusting it")
+		}
+	}
 	if !cfg.AuthEnabled {
 		slog.Warn("SECURITY: JWT/OIDC authentication is disabled — all clients are trusted")
 	}

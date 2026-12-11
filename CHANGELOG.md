@@ -34,6 +34,9 @@ Docker image tags take the form `VERSION-BUILDNUMBER` (e.g. `1.3.0-42`).
 - A custom `REPORTER_TABLE_NAME` is created (or startup fails clearly).
 - SQL `PREPARE` lost bind-time analysis under pg_query_go 6.2.5 (deparse needs the tree version).
 
+### Changed
+- `PORTKEY_CA_CERT_PATH` no longer defaults to `asgard.capi.pem` (which is not in the image, so analysis was silently switched off). Unset means the system CA pool; a path that is set must exist or startup fails. **Deployments that relied on `asgard.capi.pem` in the working directory must now set `PORTKEY_CA_CERT_PATH=asgard.capi.pem`**; a startup warning flags it.
+
 ### Performance and resources
 - Audit and metrics writes are queued and batched off the query path; the reporter pool is capped. Full queues drop and count.
 - Per-session statement records are capped by count and size, and failed Parses leave no record.
