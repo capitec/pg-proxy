@@ -36,7 +36,7 @@ type sqlStmtOp struct {
 // sqlStatementOps lists, in order, the prepared-statement operations in
 // query. A query that does not parse has none and is routed as before.
 func sqlStatementOps(query string) []sqlStmtOp {
-	raw, err := pg_query.ParseToJSON(query)
+	raw, err := pgParseToJSON(query)
 	if err != nil {
 		return nil
 	}
@@ -260,7 +260,7 @@ func (s *sessionSettings) note(query string) bool {
 	if !strings.Contains(q, "set") {
 		return false
 	}
-	tree, err := pg_query.Parse(query)
+	tree, err := pgParse(query)
 	if err != nil || len(tree.GetStmts()) == 0 {
 		return false
 	}

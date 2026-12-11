@@ -22,7 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgproto3"
 )
 
-func regTCPPair(t *testing.T) (net.Conn, net.Conn) {
+func regTCPPair(t testing.TB) (net.Conn, net.Conn) {
 	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {

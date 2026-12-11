@@ -95,7 +95,7 @@ func (s *preparedSet) clearNamed() {
 // message. bound is nil unless it is analysed at Bind.
 func parsedStatement(query string, bound *boundStatement) *preparedSQL {
 	p := &preparedSQL{bound: bound, size: len(query)}
-	if tree, err := pg_query.Parse(query); err == nil && len(tree.GetStmts()) == 1 {
+	if tree, err := pgParse(query); err == nil && len(tree.GetStmts()) == 1 {
 		p.query = tree.GetStmts()[0].GetStmt()
 	}
 	return p
@@ -109,7 +109,7 @@ func (s *preparedSet) recordParse(name, query string) {
 // pgQueryTreeVersion is the parse-tree version of the linked libpg_query.
 // Deparse refuses a tree built here without it (pg_query_go 6.2.5 and later).
 var pgQueryTreeVersion = func() int32 {
-	r, err := pg_query.Parse("SELECT 1")
+	r, err := pgParse("SELECT 1")
 	if err != nil {
 		return 0
 	}
@@ -167,7 +167,7 @@ type preparedChange struct {
 // queryChanges returns one change per statement of query, in order; none
 // when query does not parse (Postgres then rejects it).
 func queryChanges(query string, analyseAtBind bool) []preparedChange {
-	tree, err := pg_query.Parse(query)
+	tree, err := pgParse(query)
 	if err != nil {
 		return nil
 	}
@@ -238,7 +238,7 @@ func (s *preparedSet) apply(n *pg_query.Node) {
 // this session does not know. A statement prepared or deallocated earlier in
 // the same query counts from there on.
 func (s *preparedSet) expand(query string) (text string, expanded, complete bool) {
-	tree, err := pg_query.Parse(query)
+	tree, err := pgParse(query)
 	if err != nil {
 		return query, false, true
 	}

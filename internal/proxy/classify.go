@@ -3,8 +3,6 @@ package proxy
 import (
 	"encoding/json"
 	"strings"
-
-	pg_query "github.com/pganalyze/pg_query_go/v6"
 )
 
 // queryClass is what the proxy needs to know about a query before deciding
@@ -71,7 +69,7 @@ var systemSchemas = map[string]bool{
 // classifyQuery parses query and classifies it. ok is false when the query
 // cannot be parsed; callers then fall back to the conservative string checks.
 func classifyQuery(query string) (qc queryClass, ok bool) {
-	raw, err := pg_query.ParseToJSON(query)
+	raw, err := pgParseToJSON(query)
 	if err != nil {
 		return queryClass{}, false
 	}
@@ -239,7 +237,7 @@ func isServerActivityFunction(name string) bool {
 // carries. ok is false when the query cannot be parsed. Names are compared
 // after parsing, so schema qualification, quoting and case do not matter.
 func classifySessionRisks(query string) (r sessionRisks, ok bool) {
-	raw, err := pg_query.ParseToJSON(query)
+	raw, err := pgParseToJSON(query)
 	if err != nil {
 		return sessionRisks{}, false
 	}

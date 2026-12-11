@@ -13,7 +13,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgproto3"
-	pg_query "github.com/pganalyze/pg_query_go/v6"
 )
 
 // PostgreSQL protocol constants
@@ -102,7 +101,7 @@ func isTransactionQueryPrefix(query string) bool {
 // of whitespace differences or different literal values.
 func fingerprintQuery(query string) string {
 	// Try to normalize using pg_query_go for proper SQL parsing
-	normalized, err := pg_query.Normalize(query)
+	normalized, err := pgNormalize(query)
 	if err != nil {
 		// Fallback to simple regex-based normalization if parsing fails
 		// This handles cases where the query might be invalid SQL but still executable
@@ -147,7 +146,7 @@ func fingerprintQuery(query string) string {
 // the arguments of functions in the select list.
 func approvalCacheKey(database, query string) string {
 	material := strings.TrimSpace(query)
-	if normalized, err := pg_query.Normalize(query); err == nil {
+	if normalized, err := pgNormalize(query); err == nil {
 		material = normalizeInClauses(strings.TrimSpace(normalized))
 		if lits, err := approvalKeyLiterals(query); err == nil {
 			material += "\x00" + strings.Join(lits, "\x00")
@@ -203,7 +202,7 @@ type keyWalk struct {
 }
 
 func walkApprovalKey(query string) (*keyWalk, error) {
-	tree, err := pg_query.ParseToJSON(query)
+	tree, err := pgParseToJSON(query)
 	if err != nil {
 		return nil, err
 	}
