@@ -38,7 +38,7 @@ func redshiftLiveDB(t *testing.T) *sql.DB {
 	teardown := func() {
 		for _, s := range []string{
 			`DROP SCHEMA IF EXISTS pgproxy_it CASCADE`,
-			`DROP FUNCTION IF EXISTS pgproxy_it_f(int)`,
+			`DROP FUNCTION pgproxy_it_f(int)`,
 			`DROP USER IF EXISTS ` + rsAnalyst,
 		} {
 			_, _ = db.ExecContext(context.Background(), s)
@@ -116,7 +116,7 @@ func TestRedshiftLive_CodeTrusted(t *testing.T) {
 			t.Fatalf("%s: %v", s, err)
 		}
 	}
-	t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), `DROP FUNCTION IF EXISTS pgproxy_it_f(int)`) })
+	t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), `DROP FUNCTION pgproxy_it_f(int)`) })
 	a := newRedshiftAccess(db, rsAnalyst)
 	queries := []string{
 		"SELECT pgproxy_it_f(id) FROM pgproxy_it.t_open",
