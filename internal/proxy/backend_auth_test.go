@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgproto3"
 	"golang.org/x/crypto/pbkdf2"
 )
 
@@ -144,14 +146,90 @@ func TestReadBackendBodyRejectsBadLengths(t *testing.T) {
 	}
 }
 
-func TestCleartextPasswordOnlyOverTLS(t *testing.T) {
+// A stored password goes in cleartext only over TLS (or with the opt-in);
+// MD5 over plaintext and either over TLS that does not verify the
+// certificate are warned about, and refused with BACKEND_AUTH_STRICT.
+func TestPasswordTransportRules(t *testing.T) {
 	client, server := net.Pipe()
 	defer func() { _ = client.Close() }()
 	defer func() { _ = server.Close() }()
-	if (&Proxy{}).cleartextPasswordAllowed(client) {
-		t.Error("cleartext password allowed on a plain connection")
+	encryptOnly := &tls.Config{InsecureSkipVerify: true} //nolint:gosec // test of the encrypt-only case
+	verified := &tls.Config{ServerName: "db"}
+	tlsConn := tls.Client(client, encryptOnly)
+	for _, tt := range []struct {
+		name             string
+		p                *Proxy
+		conn             net.Conn
+		cfg              *tls.Config
+		plaintextRefused bool
+		wantErr          string
+	}{
+		{"cleartext over plaintext", &Proxy{}, client, nil, true, "non-TLS"},
+		{"cleartext over plaintext, opt-in", &Proxy{allowInsecureBackendPassword: true}, client, nil, true, ""},
+		{"MD5 over plaintext warns", &Proxy{}, client, nil, false, ""},
+		{"MD5 over plaintext, strict", &Proxy{backendAuthStrict: true}, client, nil, false, "non-TLS"},
+		{"unverified TLS warns", &Proxy{}, tlsConn, encryptOnly, true, ""},
+		{"unverified TLS, strict", &Proxy{backendAuthStrict: true}, tlsConn, encryptOnly, true, "not verified"},
+		{"connectBackend default TLS, strict", &Proxy{backendAuthStrict: true}, tlsConn, nil, true, "not verified"},
+		{"verified TLS, strict", &Proxy{backendAuthStrict: true}, tlsConn, verified, true, ""},
+	} {
+		err := tt.p.passwordTransportAllowed(tt.conn, tt.cfg, "a password", "backend", tt.plaintextRefused)
+		if (err == nil) != (tt.wantErr == "") || (err != nil && !strings.Contains(err.Error(), tt.wantErr)) {
+			t.Errorf("%s: err = %v, want %q", tt.name, err, tt.wantErr)
+		}
 	}
-	if !(&Proxy{allowInsecureBackendPassword: true}).cleartextPasswordAllowed(client) {
-		t.Error("explicit opt-in ignored")
+}
+
+// The JWT and shunt logins answer MD5 only with ALLOW_MD5_AUTH in strict
+// mode, and refuse a truncated MD5 request instead of waiting for ever.
+func TestAnswerBackendAuthMD5(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = server.Close() }()
+	go func() { _, _ = io.Copy(io.Discard, server) }()
+	md5Req := []byte{0, 0, 0, 5, 1, 2, 3, 4}
+	if err := (&Proxy{}).answerBackendAuth(client, nil, "u", "pw", md5Req[:6], "shunt node"); err == nil || !strings.Contains(err.Error(), "malformed MD5") {
+		t.Fatalf("short MD5 request: err = %v", err)
 	}
+	strict := &Proxy{backendAuthStrict: true, allowInsecureBackendPassword: true}
+	if err := strict.answerBackendAuth(client, nil, "u", "pw", md5Req, "backend"); err == nil || !strings.Contains(err.Error(), "ALLOW_MD5_AUTH") {
+		t.Fatalf("strict MD5 without ALLOW_MD5_AUTH: err = %v", err)
+	}
+	strict.allowMD5Auth = true
+	if err := strict.answerBackendAuth(client, nil, "u", "pw", md5Req, "backend"); err != nil {
+		t.Fatalf("strict MD5 with ALLOW_MD5_AUTH: %v", err)
+	}
+}
+
+// The shunt node login supports SCRAM-SHA-256, Postgres' default since 14:
+// it used to fail with "unsupported authentication type 10", so every
+// shunted query was refused.
+func TestShuntLoginWithSCRAM(t *testing.T) {
+	proxySide, node := net.Pipe()
+	defer func() { _ = proxySide.Close() }()
+	go func() {
+		be := pgproto3.NewBackend(node, node)
+		if _, err := be.ReceiveStartupMessage(); err != nil {
+			return
+		}
+		_, _ = node.Write(regMsg(&pgproto3.AuthenticationSASL{AuthMechanisms: []string{"SCRAM-SHA-256"}}))
+		fakeSCRAMServer(t, scramThenReady{node}, "shpw", 4096, func(sig []byte) []byte {
+			return saslFinal("v=" + base64.StdEncoding.EncodeToString(sig))
+		})
+	}()
+	p := New(Config{ShuntUser: "shunt_svc", ShuntPassword: "shpw", ShuntDatabase: "db"})
+	if err := p.proxyStartupPhaseForShunt(nil, proxySide); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// scramThenReady completes the login after fakeSCRAMServer's final message.
+type scramThenReady struct{ net.Conn }
+
+func (c scramThenReady) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if err == nil && len(b) > 8 && b[0] == 'R' && binary.BigEndian.Uint32(b[5:9]) == 12 {
+		_, err = c.Conn.Write(append(regMsg(&pgproto3.AuthenticationOk{}), regMsg(&pgproto3.ReadyForQuery{TxStatus: 'I'})...))
+	}
+	return n, err
 }

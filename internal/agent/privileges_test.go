@@ -52,18 +52,6 @@ func TestQueryRelations(t *testing.T) {
 	}
 }
 
-func TestKeyRelName(t *testing.T) {
-	if got := keyRelName("public.orders"); got != `"public"."orders"` {
-		t.Errorf("got %s", got)
-	}
-	if got := keyRelName("orders"); got != `"public"."orders"` {
-		t.Errorf("got %s", got)
-	}
-	if got := keyRelName(`we"ird.t`); got != `"we""ird"."t"` {
-		t.Errorf("got %s", got)
-	}
-}
-
 func TestClientRoleContext(t *testing.T) {
 	ctx := context.Background()
 	if WithClientRole(ctx, "") != ctx || ClientRole(ctx) != "" {
@@ -155,7 +143,7 @@ func TestRelationAccessAgainstPostgres(t *testing.T) {
 
 	for q, ok := range map[string]bool{
 		"SELECT * FROM pp_visible":  true,
-		"SELECT id FROM pp_partial": true,
+		"SELECT id FROM pp_partial": false, // column grants only: no EXPLAIN (row estimates are an oracle)
 		"SELECT * FROM pp_hidden":   false,
 		"SELECT * FROM pp_visible v WHERE EXISTS (SELECT 1 FROM pp_hidden)": false,
 		"WITH x AS (SELECT * FROM pp_visible) SELECT * FROM x":              true,

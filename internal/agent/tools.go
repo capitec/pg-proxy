@@ -198,33 +198,25 @@ func (t *PostgreSQLTools) normalizeTableKey(table string) string {
 	return table
 }
 
-// visibleKeys filters "schema.table" keys to those the client's role may read.
-// With no access check configured every key is visible.
-func (t *PostgreSQLTools) visibleKeys(ctx context.Context, keys []string) (map[string]bool, error) {
-	out := make(map[string]bool, len(keys))
+// visibleRels reports which relations (regclass text, see relName) the
+// client's role may read. Relations are named by the schema and table of the
+// cached object, never by its "schema.table" key: a key is ambiguous when a
+// name contains a dot, and the object shown must be the one checked. With no
+// access check configured every relation is visible.
+func (t *PostgreSQLTools) visibleRels(ctx context.Context, rels []string) (map[string]bool, error) {
 	if t.access == nil {
-		for _, k := range keys {
-			out[k] = true
+		out := make(map[string]bool, len(rels))
+		for _, r := range rels {
+			out[r] = true
 		}
 		return out, nil
 	}
-	rels := make([]string, len(keys))
-	for i, k := range keys {
-		rels[i] = keyRelName(k)
-	}
-	vis, err := t.access.tablesVisible(ctx, rels)
-	if err != nil {
-		return nil, err
-	}
-	for i, k := range keys {
-		out[k] = vis[rels[i]]
-	}
-	return out, nil
+	return t.access.tablesVisible(ctx, rels)
 }
 
-// keyVisible reports whether one table key is visible to the client's role.
-func (t *PostgreSQLTools) keyVisible(ctx context.Context, key string) bool {
-	return t.access == nil || t.access.tableVisible(ctx, keyRelName(key))
+// relVisible reports whether one relation is visible to the client's role.
+func (t *PostgreSQLTools) relVisible(ctx context.Context, schema, table string) bool {
+	return t.access == nil || t.access.tableVisible(ctx, relName(schema, table))
 }
 
 func (t *PostgreSQLTools) getSchema(ctx context.Context, table string) (string, error) {
@@ -239,9 +231,9 @@ func (t *PostgreSQLTools) getSchema(ctx context.Context, table string) (string, 
 		if t.access != nil {
 			keys := make([]string, len(tables))
 			for i, tbl := range tables {
-				keys[i] = tbl.Schema + "." + tbl.Name
+				keys[i] = relName(tbl.Schema, tbl.Name)
 			}
-			vis, err := t.visibleKeys(ctx, keys)
+			vis, err := t.visibleRels(ctx, keys)
 			if err != nil {
 				return "", err
 			}
@@ -269,7 +261,7 @@ func (t *PostgreSQLTools) getSchema(ctx context.Context, table string) (string, 
 
 	key := t.normalizeTableKey(table)
 	tbl := t.cache.GetTable(key)
-	if tbl == nil || !t.keyVisible(ctx, key) {
+	if tbl == nil || !t.relVisible(ctx, tbl.Schema, tbl.Name) {
 		return "", fmt.Errorf("table not found: %s", table)
 	}
 
@@ -280,7 +272,7 @@ func (t *PostgreSQLTools) getSchema(ctx context.Context, table string) (string, 
 		for i, c := range tbl.Columns {
 			names[i] = c.Name
 		}
-		vis, err := t.access.columnsVisible(ctx, keyRelName(key), names)
+		vis, err := t.access.columnsVisible(ctx, relName(tbl.Schema, tbl.Name), names)
 		if err != nil {
 			return "", err
 		}
@@ -340,9 +332,9 @@ func (t *PostgreSQLTools) getIndexes(ctx context.Context, table string) (string,
 		if t.access != nil {
 			keys := make([]string, len(all))
 			for i, idx := range all {
-				keys[i] = idx.Schema + "." + idx.Table
+				keys[i] = relName(idx.Schema, idx.Table)
 			}
-			vis, err := t.visibleKeys(ctx, keys)
+			vis, err := t.visibleRels(ctx, keys)
 			if err != nil {
 				return "", err
 			}
@@ -366,7 +358,7 @@ func (t *PostgreSQLTools) getIndexes(ctx context.Context, table string) (string,
 
 	key := t.normalizeTableKey(table)
 	indexes := t.cache.GetIndexes(key)
-	if indexes == nil || !t.keyVisible(ctx, key) {
+	if len(indexes) == 0 || !t.relVisible(ctx, indexes[0].Schema, indexes[0].Table) {
 		return "[]", nil
 	}
 
@@ -403,9 +395,9 @@ func (t *PostgreSQLTools) getTableStats(ctx context.Context, table string) (stri
 		if t.access != nil {
 			keys := make([]string, len(all))
 			for i, st := range all {
-				keys[i] = st.Schema + "." + st.Table
+				keys[i] = relName(st.Schema, st.Table)
 			}
-			vis, err := t.visibleKeys(ctx, keys)
+			vis, err := t.visibleRels(ctx, keys)
 			if err != nil {
 				return "", err
 			}
@@ -427,7 +419,7 @@ func (t *PostgreSQLTools) getTableStats(ctx context.Context, table string) (stri
 
 	key := t.normalizeTableKey(table)
 	stats := t.cache.GetTableStats(key)
-	if stats == nil || !t.keyVisible(ctx, key) {
+	if stats == nil || !t.relVisible(ctx, stats.Schema, stats.Table) {
 		return "", fmt.Errorf("table stats not found: %s", table)
 	}
 
@@ -457,39 +449,53 @@ func (t *PostgreSQLTools) getColumnStats(ctx context.Context, table, column stri
 		return "", fmt.Errorf("metadata cache not available")
 	}
 
+	// Name the table by its cached parts when it is known: the key is
+	// ambiguous when a name contains a dot.
 	key := t.normalizeTableKey(table)
-	if !t.keyVisible(ctx, key) {
+	schema, name, _ := strings.Cut(key, ".")
+	if tbl := t.cache.GetTable(key); tbl != nil {
+		schema, name = tbl.Schema, tbl.Name
+	}
+	if !t.relVisible(ctx, schema, name) {
 		return "", fmt.Errorf("column stats not found: %s", table)
 	}
 
-	if column == "" {
-		// Return all columns for this table
-		result := make([]map[string]any, 0)
-		prefix := key + "."
-		for colKey, stats := range t.cache.Snapshot().ColumnStats {
-			if strings.HasPrefix(colKey, prefix) {
-				if t.access != nil && !t.columnVisible(ctx, key, stats.Column) {
-					continue
-				}
-				result = append(result, t.colStatsToMap(stats))
+	var stats []*metadata.ColumnStats
+	for _, st := range t.cache.ColumnStatsForTable(schema, name) {
+		if column == "" || st.Column == column {
+			stats = append(stats, st)
+		}
+	}
+	if t.access != nil && len(stats) > 0 {
+		// One privilege query for all the columns, not one per column.
+		names := make([]string, len(stats))
+		for i, st := range stats {
+			names[i] = st.Column
+		}
+		vis, err := t.access.columnsVisible(ctx, relName(schema, name), names)
+		if err != nil {
+			return "", err
+		}
+		kept := stats[:0:0]
+		for _, st := range stats {
+			if vis[st.Column] {
+				kept = append(kept, st)
 			}
 		}
-		return toJSON(result)
+		stats = kept
 	}
 
-	colKey := key + "." + column
-	stats := t.cache.GetColumnStats(colKey)
-	if stats == nil || (t.access != nil && !t.columnVisible(ctx, key, column)) {
-		return "", fmt.Errorf("column stats not found: %s.%s", table, column)
+	if column != "" {
+		if len(stats) == 0 {
+			return "", fmt.Errorf("column stats not found: %s.%s", table, column)
+		}
+		return toJSON(t.colStatsToMap(stats[0]))
 	}
-
-	return toJSON(t.colStatsToMap(stats))
-}
-
-// columnVisible reports whether the client's role may read one column.
-func (t *PostgreSQLTools) columnVisible(ctx context.Context, key, column string) bool {
-	vis, err := t.access.columnsVisible(ctx, keyRelName(key), []string{column})
-	return err == nil && vis[column]
+	result := make([]map[string]any, 0, len(stats))
+	for _, st := range stats {
+		result = append(result, t.colStatsToMap(st))
+	}
+	return toJSON(result)
 }
 
 func (t *PostgreSQLTools) colStatsToMap(stats *metadata.ColumnStats) map[string]any {
@@ -528,6 +534,46 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		return "", fmt.Errorf("database connection not available")
 	}
 
+	// The statement to explain. The LLM usually knows only the normalized
+	// query, with $n placeholders; when it asks about the query under
+	// review, the original is explained instead, so the plan reflects the
+	// real constants (redacted from the plan below). A query with $n
+	// parameters, which the original itself has when it came through the
+	// extended protocol, is explained as a generic plan.
+	maxParam, err := parseSingleStatement(query)
+	if err != nil {
+		return "", fmt.Errorf("explain: %w", err)
+	}
+	target, targetMax := query, maxParam
+	if t.redact && t.original != "" && sameQueryShape(query, t.original) {
+		if targetMax, err = parseSingleStatement(t.original); err != nil {
+			return "", fmt.Errorf("explain: %w", err)
+		}
+		target = t.original
+	}
+
+	// Checks run before a connection is taken for EXPLAIN: they need a
+	// connection of their own, and the per-database pool is small, so
+	// holding one while waiting for another deadlocks concurrent analyses.
+	if t.access != nil {
+		// EXPLAIN only what the client's role could read itself, and only
+		// when planning it runs no code the client could have written.
+		// The original query is checked too, since it may be explained
+		// instead.
+		checks := []string{query}
+		if t.original != "" && t.original != query && sameQueryShape(query, t.original) {
+			checks = append(checks, t.original)
+		}
+		for _, q := range checks {
+			if err = t.access.queryVisible(ctx, q); err != nil {
+				return "", fmt.Errorf("explain: %w", err)
+			}
+			if err = t.access.codeTrusted(ctx, q); err != nil {
+				return "", fmt.Errorf("explain: %w", err)
+			}
+		}
+	}
+
 	// A connection of its own, so that one left with session state it should
 	// not keep (see explainGeneric) can be dropped instead of pooled.
 	conn, err := t.db.Conn(ctx)
@@ -556,54 +602,21 @@ func (t *PostgreSQLTools) explainQuery(ctx context.Context, query string) (strin
 		}
 	}()
 
-	if t.access != nil {
-		// EXPLAIN only what the client's role could read itself. The
-		// original query is checked too, since it may be explained instead.
-		if err = t.access.queryVisible(ctx, query); err != nil {
-			return "", fmt.Errorf("explain: %w", err)
-		}
-		if t.original != "" && sameQueryShape(query, t.original) {
-			if err = t.access.queryVisible(ctx, t.original); err != nil {
-				return "", fmt.Errorf("explain: %w", err)
-			}
-		}
-	}
-
 	if _, err = tx.ExecContext(ctx, "SET LOCAL statement_timeout = '5s'"); err != nil {
 		return "", fmt.Errorf("explain: set timeout failed: %w", err)
 	}
 
-	if !t.redact {
-		var planJSON string
-		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query).Scan(&planJSON)
-		if err != nil {
-			return "", fmt.Errorf("explain failed: %w", err)
-		}
-		return planJSON, nil
-	}
-
-	// Redacting mode. The LLM only knows the normalized query, so the
-	// query it asks about is usually that one, with $n placeholders.
-	maxParam, err := parseSingleStatement(query)
-	if err != nil {
-		return "", fmt.Errorf("explain: %w", err)
-	}
 	var planJSON string
-	switch {
-	case t.original != "" && sameQueryShape(query, t.original):
-		// Same query as the one under review: explain the real one, so the
-		// plan reflects the real constants, then redact them from the plan.
-		if _, err = parseSingleStatement(t.original); err != nil {
-			return "", fmt.Errorf("explain: %w", err)
-		}
-		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+t.original).Scan(&planJSON) //nolint:gosec // G701: explaining the client's own query is the purpose; parsed as one statement above, in a read-only transaction that is rolled back
-	case maxParam > 0:
-		planJSON, dirty, err = explainGeneric(ctx, tx, query, maxParam)
-	default:
-		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query).Scan(&planJSON)
+	if targetMax > 0 {
+		planJSON, dirty, err = explainGeneric(ctx, tx, target, targetMax)
+	} else {
+		err = tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+target).Scan(&planJSON) //nolint:gosec // G701: explaining the client's own query is the purpose; parsed as one statement above, in a read-only transaction that is rolled back
 	}
 	if err != nil {
 		return "", fmt.Errorf("explain failed: %w", err)
+	}
+	if !t.redact {
+		return planJSON, nil
 	}
 	return redactPlanJSON(planJSON), nil
 }
@@ -624,7 +637,7 @@ func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int)
 	if _, err = tx.ExecContext(ctx, "SAVEPOINT pgproxy_explain", simple); err != nil {
 		return "", false, err
 	}
-	err = tx.QueryRowContext(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+query, simple).Scan(&planJSON)
+	err = tx.QueryRowContext(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+query, simple).Scan(&planJSON) //nolint:gosec // G701: the client's own query, checked to be one statement, explained in a read-only transaction that is rolled back
 	if err == nil {
 		return planJSON, false, nil
 	}
@@ -638,7 +651,7 @@ func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int)
 	if _, err := tx.ExecContext(ctx, "SET LOCAL plan_cache_mode = force_generic_plan", simple); err != nil {
 		return "", false, err
 	}
-	if _, err := tx.ExecContext(ctx, "PREPARE "+name+" AS "+query, simple); err != nil {
+	if _, err := tx.ExecContext(ctx, "PREPARE "+name+" AS "+query, simple); err != nil { //nolint:gosec // G701: the client's own query, checked to be one statement, explained in a read-only transaction that is rolled back
 		// A PREPARE that failed (or whose outcome is unknown, e.g. on a
 		// timeout) may still have left the statement behind.
 		return "", true, err
@@ -660,7 +673,7 @@ func explainGeneric(ctx context.Context, tx *sql.Tx, query string, maxParam int)
 		}
 	}()
 	args := strings.TrimSuffix(strings.Repeat("NULL,", maxParam), ",")
-	if err := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) EXECUTE "+name+"("+args+")", simple).Scan(&planJSON); err != nil {
+	if err := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) EXECUTE "+name+"("+args+")", simple).Scan(&planJSON); err != nil { //nolint:gosec // G701: the client's own query, checked to be one statement, explained in a read-only transaction that is rolled back
 		return "", false, err
 	}
 	return planJSON, false, nil

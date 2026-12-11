@@ -175,6 +175,9 @@ type KeycloakAuth struct {
 	// Session cache - keyed by token hash
 	sessionCache   map[string]*cachedSession
 	sessionCacheMu sync.RWMutex
+	// nextSweep is the cache size at which cacheSession next drops expired
+	// entries (guarded by sessionCacheMu).
+	nextSweep int
 }
 
 // cachedSession wraps a session with its expiry time for cache eviction.
@@ -981,6 +984,18 @@ func (k *KeycloakAuth) cacheSession(tokenHash string, session *Session) {
 	k.sessionCacheMu.Lock()
 	defer k.sessionCacheMu.Unlock()
 
+	// An expired entry was only removed when its token came back, so every
+	// token refresh grew the cache for good. Expired entries are swept each
+	// time the cache doubles (amortised O(1)), and past a hard cap a
+	// session is not cached at all: it is then validated again next time.
+	if len(k.sessionCache) >= k.nextSweep {
+		k.dropExpiredLocked()
+		k.nextSweep = max(2*len(k.sessionCache), minSessionSweep)
+	}
+	if len(k.sessionCache) >= maxCachedSessions {
+		return
+	}
+
 	const maxCacheDuration = 5 * time.Minute
 	cacheExpiry := session.ExpiresAt
 	if cap := time.Now().Add(maxCacheDuration); cacheExpiry.After(cap) {
@@ -1007,7 +1022,17 @@ func (k *KeycloakAuth) InvalidateSession(tokenString string) {
 func (k *KeycloakAuth) CleanupExpiredSessions() int {
 	k.sessionCacheMu.Lock()
 	defer k.sessionCacheMu.Unlock()
+	return k.dropExpiredLocked()
+}
 
+// Session cache bounds: see cacheSession.
+const (
+	minSessionSweep   = 1024
+	maxCachedSessions = 100_000
+)
+
+// dropExpiredLocked removes expired sessions; sessionCacheMu must be held.
+func (k *KeycloakAuth) dropExpiredLocked() int {
 	now := time.Now()
 	cleaned := 0
 	for hash, cached := range k.sessionCache {

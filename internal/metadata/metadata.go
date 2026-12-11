@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,6 +89,9 @@ type Cache struct {
 	TableStats  map[string]*TableStats  // key: "schema.table"
 	ColumnStats map[string]*ColumnStats // key: "schema.table.column"
 	Settings    map[string]*PGSetting   // key: setting name
+
+	// colStatsByTable indexes ColumnStats by table, rebuilt on publish.
+	colStatsByTable map[tableRef][]*ColumnStats
 
 	// Valkey caching support
 	valkeyClient redis.UniversalClient
@@ -233,6 +237,7 @@ func (c *Cache) publish(s Snapshot, loadedAt time.Time) {
 	c.TableStats = s.TableStats
 	c.ColumnStats = s.ColumnStats
 	c.Settings = s.Settings
+	c.colStatsByTable = indexColumnStats(s.ColumnStats)
 	if !loadedAt.IsZero() {
 		c.loadedAt = loadedAt
 	}
@@ -476,8 +481,12 @@ func parseIndexColumns(indexDef string) []string {
 	return cols
 }
 
-func (c *Cache) loadTableStats(ctx context.Context) error {
-	query := `
+// tableStatsQuery reads row counts, vacuum times and sizes. Sizes are taken
+// by OID: a name built as schemaname || '.' || tablename is not quoted, so a
+// mixed-case or dotted name failed the regclass cast, and with it the rest
+// of the size scan. A relation dropped meanwhile has no size (NULL), not an
+// error.
+const tableStatsQuery = `
 		SELECT
 			schemaname,
 			relname,
@@ -486,11 +495,14 @@ func (c *Cache) loadTableStats(ctx context.Context) error {
 			last_vacuum::text,
 			last_analyze::text,
 			last_autovacuum::text,
-			last_autoanalyze::text
+			last_autoanalyze::text,
+			COALESCE(pg_total_relation_size(relid), 0),
+			COALESCE(pg_indexes_size(relid), 0)
 		FROM pg_stat_user_tables
 	`
 
-	rows, err := c.db.QueryContext(ctx, query)
+func (c *Cache) loadTableStats(ctx context.Context) error {
+	rows, err := c.db.QueryContext(ctx, tableStatsQuery)
 	if err != nil {
 		return err
 	}
@@ -511,11 +523,12 @@ func (c *Cache) loadTableStats(ctx context.Context) error {
 		}
 
 		var schema, tableName string
-		var liveTup, deadTup int64
+		var liveTup, deadTup, totalBytes, indexBytes int64
 		var lastVacuum, lastAnalyze, lastAutoVacuum, lastAutoAnalyze *string
 
 		if err = rows.Scan(&schema, &tableName, &liveTup, &deadTup,
-			&lastVacuum, &lastAnalyze, &lastAutoVacuum, &lastAutoAnalyze); err != nil {
+			&lastVacuum, &lastAnalyze, &lastAutoVacuum, &lastAutoAnalyze,
+			&totalBytes, &indexBytes); err != nil {
 			return err
 		}
 
@@ -524,56 +537,13 @@ func (c *Cache) loadTableStats(ctx context.Context) error {
 			Schema:          schema,
 			Table:           tableName,
 			RowEstimate:     liveTup,
+			TotalBytes:      totalBytes,
+			IndexBytes:      indexBytes,
 			DeadTuples:      deadTup,
 			LastVacuum:      lastVacuum,
 			LastAnalyze:     lastAnalyze,
 			LastAutoVacuum:  lastAutoVacuum,
 			LastAutoAnalyze: lastAutoAnalyze,
-		}
-	}
-
-	// Get table sizes
-	sizeQuery := `
-		SELECT
-			schemaname,
-			tablename,
-			pg_total_relation_size(schemaname || '.' || tablename) as total_bytes,
-			pg_indexes_size(schemaname || '.' || tablename) as index_bytes
-		FROM pg_tables
-		WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
-	`
-
-	sizeRows, err := c.db.QueryContext(ctx, sizeQuery)
-	if err != nil {
-		// Not fatal, just log
-		slog.Warn("could not load table sizes", "error", err)
-		return rows.Err()
-	}
-	defer func() {
-		if err := sizeRows.Close(); err != nil {
-			slog.Warn("failed to close size rows", "error", err)
-		}
-	}()
-
-	for sizeRows.Next() {
-		// Check for context cancellation during iteration
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		var schema, tableName string
-		var totalBytes, indexBytes int64
-
-		if err := sizeRows.Scan(&schema, &tableName, &totalBytes, &indexBytes); err != nil {
-			continue
-		}
-
-		key := schema + "." + tableName
-		if stats, ok := c.TableStats[key]; ok {
-			stats.TotalBytes = totalBytes
-			stats.IndexBytes = indexBytes
 		}
 	}
 
@@ -716,6 +686,36 @@ func (c *Cache) GetTableStats(tableKey string) *TableStats {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.TableStats[tableKey]
+}
+
+// tableRef names a table by its parts. "schema.table" keys are ambiguous
+// when a name contains a dot.
+type tableRef struct{ schema, table string }
+
+// indexColumnStats groups column statistics by table, each group sorted by
+// column name.
+func indexColumnStats(all map[string]*ColumnStats) map[tableRef][]*ColumnStats {
+	out := make(map[tableRef][]*ColumnStats)
+	for _, st := range all {
+		ref := tableRef{st.Schema, st.Table}
+		out[ref] = append(out[ref], st)
+	}
+	for _, cols := range out {
+		sort.Slice(cols, func(i, j int) bool { return cols[i].Column < cols[j].Column })
+	}
+	return out
+}
+
+// ColumnStatsForTable returns the statistics of every column of one table,
+// sorted by column name. The slice must not be modified.
+func (c *Cache) ColumnStatsForTable(schema, table string) []*ColumnStats {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.colStatsByTable == nil && len(c.ColumnStats) > 0 {
+		// A cache that was not published (built directly, as in tests).
+		return indexColumnStats(c.ColumnStats)[tableRef{schema, table}]
+	}
+	return c.colStatsByTable[tableRef{schema, table}]
 }
 
 // GetColumnStats returns stats for a column

@@ -301,7 +301,9 @@ func TestBindTimeAnalysisFollowsStatementNames(t *testing.T) {
 	s.client.send(&pgproto3.Parse{Name: "n", Query: "SELECT * FROM t LIMIT $1"},
 		&pgproto3.Close{ObjectType: 'S', Name: "n"},
 		textBind("n", "100000000"), &pgproto3.Execute{}, &pgproto3.Sync{})
-	if got := s.client.until(); !equalStrings(got, []string{"Z:I"}) {
+	// A closed statement is unknown: refused as Postgres would, never
+	// forwarded unanalysed.
+	if got := s.client.until(); !equalStrings(got, []string{"Error:prepared statement \"n\" does not exist", "Z:I"}) {
 		t.Fatalf("closed statement: client got %q", got)
 	}
 	if q := a.seen(); !equalStrings(q, []string{"SELECT * FROM t WHERE id = $1"}) {

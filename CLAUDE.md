@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-PGProxy is a PostgreSQL wire-protocol proxy that intercepts SQL queries and uses Claude (via AWS Bedrock) as an AI "SQL Engineer" to analyze query efficiency before execution. It supports three modes: blocking (reject bad queries), non-blocking (log issues), and shunt (route bad queries to slow node).
+PGProxy is a PostgreSQL wire-protocol proxy that intercepts SQL queries and uses Claude (via the Portkey AI gateway) as an AI "SQL Engineer" to analyze query efficiency before execution. It supports three modes: blocking (reject bad queries), non-blocking (log issues), and shunt (route bad queries to slow node).
 
 ## Essential Development Commands
 
@@ -40,7 +40,7 @@ make test-unit
 # Run only BDD integration tests (requires infrastructure)
 make test-bdd
 
-# Run ALL tests including real AWS Bedrock tests (requires AWS creds, costs money)
+# Run ALL tests including live-LLM tests (requires PORTKEY_* settings, costs money)
 make test-all
 
 # Generate combined test coverage report
@@ -68,7 +68,7 @@ INTEGRATION_TESTS=true GODOG_TAGS="@blocking" go test ./tests/... -v
 INTEGRATION_TESTS=true GODOG_TAGS="@shunt" go test ./tests/... -v
 INTEGRATION_TESTS=true GODOG_TAGS="@masking" go test ./tests/... -v
 
-# Real Bedrock tests (costs money)
+# Live-LLM tests, tagged @real-bedrock (need PORTKEY_* settings, cost money)
 INTEGRATION_TESTS=true GODOG_TAGS="@real-bedrock" go test ./tests/... -v
 ```
 
@@ -77,7 +77,8 @@ INTEGRATION_TESTS=true GODOG_TAGS="@real-bedrock" go test ./tests/... -v
 # Start databases and cache
 docker compose up -d postgres-fast postgres-shunt postgres-reporter valkey
 
-# Full environment with proxy
+# Full environment with proxy. The compose proxy has no PORTKEY_* settings,
+# so AI analysis is switched off (with a warning) unless you add them.
 docker compose up --build
 
 # Connect through proxy (port 5432) vs direct (port 5433)
@@ -89,7 +90,7 @@ PGPASSWORD=testpass psql -h localhost -p 5433 -U testuser -d testdb
 
 ### High-Level Flow
 ```
-Client → Proxy (5432) → AI Analysis (Claude via Bedrock) → PostgreSQL Backend(s)
+Client → Proxy (5432) → AI Analysis (Claude via Portkey) → PostgreSQL Backend(s)
          ↓
    Query Caching (Valkey/Redis)
          ↓
@@ -104,9 +105,9 @@ Client → Proxy (5432) → AI Analysis (Claude via Bedrock) → PostgreSQL Back
 ### Two-Phase Proxy Design
 
 **Phase 1: Startup/Authentication** (`proxyStartupPhase`)
-- Raw byte proxying to handle all PostgreSQL auth types (SCRAM-SHA-256, MD5, cleartext)
+- Raw byte proxying to handle PostgreSQL auth types (SCRAM-SHA-256, cleartext; MD5 only with `ALLOW_MD5_AUTH=true`)
 - Continues until `ReadyForQuery` message received
-- Supports JWT/OIDC authentication (validates client JWT, replaces client username/database with service account creds from PG_BACKEND_URL)
+- Supports JWT/OIDC authentication (validates client JWT, replaces the client username with the service account from PG_BACKEND_URL; the client's database is kept)
 
 **Phase 2: Query Interception** (`proxyQueryPhase`)
 - Uses pgproto3 for proper message parsing
@@ -123,22 +124,22 @@ Client → Proxy (5432) → AI Analysis (Claude via Bedrock) → PostgreSQL Back
 - Agentic loop calling Claude with tools until decision reached
 - Tools for schema/index/stats inspection and EXPLAIN analysis
 - Separate PostgreSQL (`agent.go`, `tools.go`) and Redshift (`agent_redshift.go`, `tools_redshift.go`) implementations
-- 30-second analysis timeout with fail-open design
+- 60-second analysis timeout; fail-open by default (`ANALYSIS_FAILURE_MODE=closed` refuses instead)
 
 **`internal/auth/`** - JWT/OIDC authentication
 - Validates client JWTs against Keycloak/OIDC providers (supports issuer override for EntraID)
 - Extracts user identity from `email`, `upn`, `preferred_username`, or `sub` claims
-- Replaces client username/database with backend service account credentials
+- Replaces the client username with the backend service account (the client's database is kept, limited by `OIDC_ALLOWED_DATABASES`)
 - Injects user email into `application_name` for audit trail
 
 **`internal/masking/`** - Data masking system
 - AST-based SQL query rewriting using pg_query_go
-- Configurable masking rules (full, partial, email, hash)
+- Configurable mask types: `full`, `first_n_chars`, `last_n_chars`, `email`, `phone`, `hash`
 - Auto-generation of masking config via AI schema analysis
 
 **`internal/cache/`** - Query approval cache
 - Redis/Valkey-compatible interface with TTL support
-- Fingerprint-based caching of query decisions
+- Decisions cached under `approvalCacheKey` (per database; see "Approval cache keys" below)
 
 **`internal/metadata/`** - PostgreSQL catalog cache
 - Pre-cached table/index/stats metadata for agent tools
@@ -171,10 +172,12 @@ PGProxy has specialized support for Amazon Redshift:
 - The agent automatically detects Redshift and uses appropriate tools
 
 ### Fail-Open Design Philosophy
-On analysis timeout/error, queries are **always allowed through** to prevent system outages. This is a critical safety design - never change this behavior.
+By default, on analysis timeout/error queries are **allowed through** to prevent outages. Keep this as the default.
+- `ANALYSIS_FAILURE_MODE=closed` refuses the query instead (opt-in).
+- Masking is different: a query that masking cannot parse is always refused, so unmasked data is never returned. `MASKING_UNSAFE_MODE` (`allow` default, or `refuse`) decides what happens to a query the masker cannot prove safe.
 
 ### Message Size and Connection Limits
-- Max message size: 100MB (PostgreSQL allows 1GB, but proxy is more conservative)
+- Max message size: 4 MiB by default, configurable 1-1024 via `MAX_MESSAGE_SIZE_MB` (PostgreSQL allows 1 GiB)
 - Max concurrent connections: 1000
 - Auth timeout: 30 seconds
 - Analysis timeout: 60 seconds
@@ -184,27 +187,35 @@ On analysis timeout/error, queries are **always allowed through** to prevent sys
 Uses AST-based query rewriting with configurable rules:
 
 ```yaml
-# masking_config.yaml
-version: "1.0"
-default_schema: public
+# masking_config.yaml (unknown keys are silently ignored, so match these exactly)
 tables:
   - schema: public
-    table: users
+    name: users
     columns:
       - name: email
-        mask_type: email        # j***@example.com
+        sensitive: true
+        mask_type: email          # john@example.com -> j***@e***.com
       - name: password_hash
-        mask_type: full         # ***MASKED***
+        sensitive: true
+        mask_type: full           # '***'
       - name: username
-        mask_type: partial      # joh*** (first 3 chars)
+        sensitive: true
+        mask_type: first_n_chars  # johnsmith -> joh***
         params:
-          visible_chars: 3
+          n: 3                    # 1-4
+      - name: id
+        sensitive: false
+settings:
+  unknown_table_behavior: llm_inference   # or block, passthrough
 ```
+
+Other types: `last_n_chars` (`params: {n: 3}`), `phone` (`params: {show_last: 4}`), `hash` (MD5, truncated to 8 characters).
 
 Generate config automatically:
 ```bash
 export CONFIG_GENERATOR_MODE=true
 export CONFIG_GENERATOR_SCHEMAS=public
+export MASKING_CONFIG_PATH=./masking_config.yaml   # required: the generated config is written here
 # Schema only by default; CONFIG_GENERATOR_ALLOW_SAMPLE_DATA=true also sends
 # one row of real data per table to the LLM (logs a warning)
 ./pgproxy
@@ -216,8 +227,8 @@ export CONFIG_GENERATOR_SCHEMAS=public
 Uses godog (Cucumber) for integration testing:
 - Spins up real proxy binary (NOT via Docker, tests start it directly)
 - Tests against live PostgreSQL databases
-- Covers all three proxy modes and JWT auth
-- Mock Bedrock service for cost-free testing (see `tests/support/context.go`)
+- Covers all three proxy modes, masking, config validation and security cases; the paths where the AI rejects a query only run under `@real-bedrock`
+- There is no LLM mock: scenarios not tagged `@real-bedrock` run the proxy with `ANALYSIS_ENABLED=false` (see `tests/support/context.go`)
 
 ### Mutation Testing
 Use [gremlins](https://github.com/go-gremlins/gremlins) to verify test quality:
@@ -250,22 +261,24 @@ The BDD feature files use tags to organize tests by category:
 - `@blocking` - Blocking mode tests (tests/features/analysis/blocking.feature)
 - `@non-blocking` - Non-blocking mode tests (tests/features/analysis/non_blocking.feature)
 - `@shunt` - Shunt mode tests (tests/features/analysis/shunt.feature)
-- `@cache` - Cache behavior tests (tests/features/analysis/cache_hits.feature)
+- `@cache` - Cache behavior tests (tests/features/analysis/cache_hits.feature; also tagged `@real-bedrock`)
 
 **Data Masking:**
 - `@masking` - Data masking tests (tests/features/masking/masking.feature)
-- `@masking-llm` - LLM-based masking tests (tests/features/masking/masking_llm.feature)
+- `@masking-llm` - LLM-based masking tests (tests/features/masking/masking_llm.feature; also tagged `@real-bedrock`)
 
 **Config Generation:**
 - `@config` - Config validation tests (tests/features/config_generation/config.feature)
-- `@generator` - Config generator tests (tests/features/config_generation/generator.feature)
+- `@config-generator` - Config generator tests (tests/features/config_generation/generator.feature; also tagged `@real-bedrock`)
 
-**AWS Integration:**
-- `@real-bedrock` - Real AWS Bedrock tests (costs money) (tests/features/analysis/real_bedrock.feature)
+**Security:**
+- `@security` - Wire-protocol and policy security cases (tests/features/security/security.feature)
+
+**Live LLM:**
+- `@real-bedrock` - Live LLM tests through Portkey (costs money; the tag name is historical). `make test` excludes them, and with them `@cache`, `@masking-llm` and `@config-generator`
 
 **Query Types:**
 - `@cartesian` - Cartesian product query tests
-- `@missing-index` - Missing index tests
 - `@select-star` - SELECT * query tests
 
 ### Test Infrastructure
@@ -279,17 +292,19 @@ The BDD feature files use tags to organize tests by category:
 ### Query Analysis Flow
 1. Intercept `Query`/`Parse` messages in query phase
 2. Skip system queries (SET, SHOW, pg_catalog, transactions)
-3. Generate fingerprint and check cache first
-4. Call agent analysis with 30s timeout
+3. Check the approval cache first (key from `approvalCacheKey`, not the fingerprint)
+4. Call agent analysis with a 60s timeout
 5. Cache decision and report to audit system
 6. Block/allow/route based on mode and decision
 
 ### Error Response Format
 Blocked queries return PostgreSQL ErrorResponse:
-- SQLState: `42501` (insufficient privilege)
+- SQLState: `P0001` (raise_exception)
 - Severity: `ERROR`
-- Message: Analysis reason
+- Message: `Query blocked by SQL Engineer: <reason>`
+- Detail: Technical explanation from the agent
 - Hint: Suggested fix from AI
+- Shunt mode refuses writes and transactions with the same `P0001` code
 
 ### Tool Development Pattern
 Agent tools in `internal/agent/tools.go`:
@@ -315,13 +330,17 @@ PG_BACKEND_URL=postgres://testuser:testpass@localhost:5433/testdb?sslmode=disabl
 PROXY_MODE=blocking
 ```
 
-### AWS Integration
+### AI Analysis (Portkey gateway)
 ```bash
-BEDROCK_AWS_REGION=eu-west-1
-AWS_ACCESS_KEY_ID=...
-AWS_SECRET_ACCESS_KEY=...
-BEDROCK_MODEL_ID=eu.anthropic.claude-sonnet-4-20250514-v1:0
+PORTKEY_BASE_URL=https://ai.portky.prd-plspla.asgard.capi/   # the default
+PORTKEY_API_KEY=...
+PORTKEY_MODEL_ID=@plsear-prd/eu.anthropic.claude-sonnet-5-5  # no default; "@<config-slug>/<model>"
+PORTKEY_CA_CERT_PATH=/path/to/ca.pem                          # default: unset (system CA pool)
 ```
+
+- `PORTKEY_CA_CERT_PATH` is added to the system CA pool. Unset means the system pool only; a gateway with an internal CA (such as the default `asgard.capi` one) needs it set. A path that does not exist stops startup. Before 1.7.0 the default was `asgard.capi.pem`; if that file is in the working directory and the variable is unset, a startup warning says so.
+- Optional: `PORTKEY_VIRTUAL_KEY`, `PORTKEY_USER` (default `pgproxy`), `PORTKEY_ALLOW_HTTP` (local development only).
+- AWS credentials are only needed for RDS, ElastiCache and Redshift IAM auth, not for analysis.
 
 ### JWT Authentication
 ```bash
@@ -333,16 +352,23 @@ OIDC_ISSUER_OVERRIDE=https://sts.windows.net/{tenant-id}/
 
 OIDC_AUDIENCE=my-app
 OIDC_ALLOWED_ROLES=db_reader,analyst
+# Databases JWT clients may ask for (unset logs a startup warning and allows any)
+OIDC_ALLOWED_DATABASES=civic_qa,reporting
+
+# A JWT is a bearer credential: startup fails without client TLS
+# (or ALLOW_JWT_WITHOUT_TLS=true when TLS is terminated in front of the proxy)
+TLS_ENABLED=true
+TLS_CERT_PATH=/path/to/server.crt
+TLS_KEY_PATH=/path/to/server.key
 
 # Service account credentials for backend (client credentials are replaced with these)
 # The database in this URL is used for the proxy's own metadata connection
-# JWT clients can access any database the service account has permissions for
-PG_BACKEND_URL=postgres://pgproxy_service:secret@backend:5433/postgres?sslmode=require
+PG_BACKEND_URL=postgres://pgproxy_service:secret@backend:5433/postgres?sslmode=verify-full
 ```
 
 **Key behavior (JWT auth)**:
 - Client **username** is replaced with service account from `PG_BACKEND_URL`
-- Client **database choice is preserved** - JWT users can access multiple databases
+- Client **database choice is preserved**, limited by `OIDC_ALLOWED_DATABASES`
 - Service account must have permissions on all databases clients need to access
 - Database in `PG_BACKEND_URL` is used for proxy's metadata connection, NOT to override clients
 - JWT user identity preserved in `application_name=jwt:user@example.com` for audit trail
@@ -361,7 +387,7 @@ Forwarded to backend: username=pgproxy_service, database=civic_qa ✅
 PG_IAM_AUTH=true
 PG_IAM_USERNAME=pgproxy_iam_user  # Database user with rds_iam role
 PG_AWS_REGION=eu-west-1  # Region where RDS/Aurora instance is deployed
-PG_BACKEND_URL=postgres://pgproxy_iam_user@mydb.123456.eu-west-1.rds.amazonaws.com:5432/mydb?sslmode=require
+PG_BACKEND_URL=postgres://pgproxy_iam_user@mydb.123456.eu-west-1.rds.amazonaws.com:5432/mydb?sslmode=verify-full
 
 # Cross-account role assumption (when RDS is in a different AWS account)
 PG_ASSUME_ROLE_ARN=arn:aws:iam::987654321098:role/RDSAccessRole
@@ -374,7 +400,7 @@ PG_ASSUME_ROLE_DURATION=3600
 - Uses AWS SDK RDS auth to generate authentication tokens
 - Tokens are valid for 15 minutes and automatically refreshed
 - Supports cross-account access via STS role assumption
-- Requires TLS connection to RDS/Aurora (sslmode=require or verify-full)
+- Requires verified TLS to RDS/Aurora: any `sslmode` other than `verify-ca`/`verify-full` (including `require` and unset) is upgraded to `verify-full`
 - Password in connection string is ignored and replaced with IAM token
 - Compatible with RDS PostgreSQL and Aurora PostgreSQL
 
@@ -390,6 +416,7 @@ PG_ASSUME_ROLE_DURATION=3600
 VALKEY_IAM_AUTH=true
 VALKEY_IAM_USERNAME=pgproxy-cache-user
 VALKEY_AWS_REGION=eu-west-1  # Region where ElastiCache cluster is deployed
+VALKEY_CACHE_NAME=my-cache   # Required: the ElastiCache cluster name signed into the IAM token
 VALKEY_URL=redis://your-elasticache-endpoint.cache.amazonaws.com:6379
 
 # Cross-account role assumption (when Valkey is in a different AWS account)
@@ -492,7 +519,6 @@ The proxy now supports **full multi-database caching**. Each database gets its o
 
 | Scenario | Behavior | Cache Accuracy |
 |----------|----------|----------------|
-| **JWT auth enabled** | Client DB may be overridden if `backendDatabase` configured | ✅ Cache matches actual DB used |
 | **Clients use different DBs** | Each DB gets its own cache and connection | ✅ Perfect (per-DB caching) |
 | **100 clients, 5 databases** | 5 caches created lazily, shared across clients | ✅ Perfect (efficient sharing) |
 
@@ -516,30 +542,30 @@ Enable debug logging to verify per-database caching:
 LOG_LEVEL=debug ./pgproxy
 ```
 
-Look for:
-- `"analyzing query for specific database"` - shows which database is being used per query
-- `"using existing metadata cache"` - cache hit for a database
-- `"creating new metadata cache for database"` - lazy loading new database
-- `"total_cached_databases"` - shows how many unique databases are cached
-- `"database"` field in all query analysis logs
+**Warning:** at debug level raw SQL text (including the unmasked original of masked queries) is written to the log, whatever `STORE_RAW_QUERY` says. Do not use debug level against production data.
 
-**Query fingerprinting improvements**:
-- Uses `pganalyze/pg_query_go` for proper SQL AST parsing
-- Normalizes constants: `WHERE id = 1` and `WHERE id = 999` produce same cache key
-- Normalizes whitespace: handles spaces, tabs, newlines
-- Normalizes SQL keyword case: `SELECT` and `select` match
-- Normalizes IN clauses: `IN (1,2,3)` and `IN (5,10)` match
-- Fallback to regex-based normalization for unparseable SQL
+Look for:
+- `"creating metadata cache for database"` (info) - lazy loading a new database
+- `"using existing metadata cache"` (debug) - cache hit for a database
+- `"total_cached_databases"` - shows how many unique databases are cached
+
+**Approval cache keys** (`approvalCacheKey`, `internal/proxy/protocol.go`):
+- Scoped per database, with a version prefix (`v4:`)
+- Built from the `pg_query_go`-normalized query with case and spacing kept; IN lists are collapsed
+- The literals that set how many rows a query produces (LIMIT, OFFSET, FETCH FIRST, arguments of set-returning functions) are part of the key, so `LIMIT 10` and `LIMIT 1000000000` do not share a decision; other literals (e.g. in WHERE) do
+- Queries that do not parse are keyed by their full text
+- `fingerprintQuery` (upper-cased, all constants normalized) is only for logs, reporting and grouping
 
 ## Protocol Implementation Details
 
 ### Authentication Support
-- Trust, cleartext password, MD5, SCRAM-SHA-256
+- Trust, cleartext password, SCRAM-SHA-256
+- MD5 is refused unless `ALLOW_MD5_AUTH=true`
 - JWT tokens sent as password in cleartext auth
 - Backend auth handled with configured credentials
 
 ### Wire Protocol Compliance
-- Proper StartupMessage handling with SSL denial
+- StartupMessage handling with SSL negotiation (accepted when `TLS_ENABLED=true`, otherwise denied)
 - Message length validation and DoS protection
 - ReadyForQuery state management
 - Concurrent goroutine design with proper cleanup
@@ -551,20 +577,16 @@ With JWT auth, user email is injected as `application_name=jwt:user@example.com`
 
 **Core Documentation:**
 - `ARCHITECTURE.md` - Detailed system architecture with Mermaid diagrams
-- `CODE_REVIEW.md` - Code review and quality analysis
 - `README.md` - Quick start guide and feature overview
 
 **Technical Design Docs:**
-- `docs/authentication.md` - JWT/OIDC authentication design
+- `docs/authentication.md` - Password and JWT/OIDC authentication
 - `docs/masking-design.md` - Data masking architecture
 - `docs/tls-design.md` - TLS implementation design
 - `docs/metrics-guide.md` - Query performance metrics and monitoring
 
 **Examples:**
 - `examples/masking_config.yaml` - Example masking configuration
-- `test_queries.sh` - Shell script for testing proxy behavior
-- `test_queries_v2.sh` - Enhanced query testing script
 
 **Configuration:**
 - `.env.example` - Example environment configuration
-- `.env.test` - Test environment configuration

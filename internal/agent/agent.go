@@ -20,6 +20,10 @@ type PostgreSQLAgent struct {
 	// (LLM_SEND_RAW_QUERY=true). By default constants are stripped.
 	sendRawQuery bool
 
+	// storeRawQuery (STORE_RAW_QUERY) allows the query's values in what is
+	// stored and logged; see storableVerdict.
+	storeRawQuery bool
+
 	// clientPrivileges limits the analysis tools to what the client's own
 	// database role may read (ANALYSIS_CLIENT_PRIVILEGES, on by default).
 	// The role comes from WithClientRole on the analysis context.
@@ -45,6 +49,7 @@ func NewPostgreSQLAgent(ctx context.Context, db *sql.DB, cachePool *metadata.Cac
 		db:               db,
 		cachePool:        cachePool,
 		sendRawQuery:     cfg.LLMSendRawQuery,
+		storeRawQuery:    cfg.StoreRawQuery,
 		clientPrivileges: cfg.AnalysisClientPrivileges,
 	}, nil
 }
@@ -237,7 +242,8 @@ func (s *PostgreSQLAgent) AnalyzeQuery(ctx context.Context, database string, que
 
 		// If no tool calls, we have the final response
 		if len(resp.ToolCalls) == 0 {
-			return parseDecision(resp.TextContent)
+			d, err := parseDecision(resp.TextContent)
+			return storableVerdict(d, err, query, s.sendRawQuery, s.storeRawQuery)
 		}
 
 		// Process tool calls

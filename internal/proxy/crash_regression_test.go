@@ -22,7 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgproto3"
 )
 
-func regTCPPair(t *testing.T) (net.Conn, net.Conn) {
+func regTCPPair(t testing.TB) (net.Conn, net.Conn) {
 	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -90,8 +90,9 @@ func TestSSLNegotiationFailureClosesSocket(t *testing.T) {
 	srv, cli := net.Pipe()
 	var closed atomic.Bool
 	go func() {
-		b := make([]byte, 4)
-		binary.BigEndian.PutUint32(b, 16) // not an SSLRequest
+		b := make([]byte, 8)
+		binary.BigEndian.PutUint32(b, 16) // not an SSLRequest (nor a CancelRequest)
+		binary.BigEndian.PutUint32(b[4:], 196608)
 		_, _ = cli.Write(b)
 	}()
 	p.handleConnection(&closeTrackConn{Conn: srv, closed: &closed})
@@ -423,13 +424,17 @@ func TestRefusedParseSkipsUntilSync(t *testing.T) {
 				close(got)
 				return
 			}
-			switch m.(type) {
+			switch v := m.(type) {
 			case *pgproto3.Parse:
 				got <- 'P'
 			case *pgproto3.Bind:
 				got <- 'B'
 			case *pgproto3.Execute:
 				got <- 'E'
+			case *pgproto3.Describe:
+				if b := sentinelReply(v); b != nil {
+					_, _ = peerServer.Write(b)
+				}
 			case *pgproto3.Sync:
 				got <- 'S'
 				_, _ = peerServer.Write(regMsg(&pgproto3.ReadyForQuery{TxStatus: 'T'}))

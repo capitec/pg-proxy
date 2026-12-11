@@ -1,8 +1,9 @@
 package proxy
 
 import (
-	"encoding/json"
 	"log/slog"
+	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 	pg_query "github.com/pganalyze/pg_query_go/v6"
@@ -34,12 +35,21 @@ type sqlStmtOp struct {
 // sqlStatementOps lists, in order, the prepared-statement operations in
 // query. A query that does not parse has none and is routed as before.
 func sqlStatementOps(query string) []sqlStmtOp {
-	raw, err := pg_query.ParseToJSON(query)
-	if err != nil {
-		return nil
+	return newParsedQuery(query).statementOps()
+}
+
+// statementOps is sqlStatementOps for pq.
+func (pq *parsedQuery) statementOps() []sqlStmtOp {
+	if !pq.opsDone {
+		pq.opsDone = true
+		pq.ops = statementOpsOf(pq.json())
 	}
-	var tree any
-	if json.Unmarshal([]byte(raw), &tree) != nil {
+	return pq.ops
+}
+
+// statementOpsOf lists the operations in a decoded JSON parse tree.
+func statementOpsOf(tree any, err error) []sqlStmtOp {
+	if err != nil {
 		return nil
 	}
 	var ops []sqlStmtOp
@@ -192,6 +202,28 @@ func (r *shuntRouter) dropAllStatements(n shuntNode) {
 // sqlStatementAt sends a Bind or Describe for an SQL-prepared statement to
 // the node holding it, refusing it in a batch already on the other node.
 func (r *shuntRouter) sqlStatementAt(msg pgproto3.FrontendMessage, sn shuntNode) bool {
+	// A Bind of a statement whose LIMIT, OFFSET or function arguments are
+	// parameters is analysed with its values, like one prepared with Parse.
+	// The statement cannot move, so a Bind the analysis sends to the shunt
+	// node is refused when the statement is on the fast node.
+	if b, ok := msg.(*pgproto3.Bind); ok {
+		if st := r.prepared.get(b.PreparedStatement); st != nil && st.bound != nil {
+			text, cacheable := boundAnalysisText(st.bound, b)
+			approvals := r.p.cache
+			if !cacheable {
+				approvals = nil
+			}
+			approved, shunted, reason := r.p.analyzeQueryShuntUsing(approvals, r.database, text, r.clientIP, r.username, r.analysisRole)
+			switch {
+			case !approved && !shunted:
+				return r.refuse(msg, createErrorResponse(reason, "", ""))
+			case shunted && sn == fastNode:
+				return r.refuse(msg, createErrorResponse("query needs the shunt node, but its statement is on the fast node",
+					"In shunt mode, a statement prepared with SQL PREPARE runs only on the node it was prepared on.",
+					"Prepare the statement with a Parse message, or run the query directly"))
+			}
+		}
+	}
 	if r.pinned && r.batchNode != sn {
 		slog.Warn("refusing SQL-prepared statement in a batch on the other node", "node", sn.String())
 		return r.refuse(msg, preparedElsewhereError())
@@ -213,6 +245,89 @@ func duplicateStatementError(name string) []byte {
 		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "42P05",
 		Message: "prepared statement \"" + name + "\" already exists",
 	})
+}
+
+// sessionSettings are a session's SET and RESET statements, one per
+// setting, in order.
+type sessionSettings struct {
+	list []sessionSetting
+	full bool
+}
+
+type sessionSetting struct{ name, text string }
+
+// maxSessionSettings bounds the settings replayed per session.
+const maxSessionSettings = 256
+
+// note records the settings in query, when every statement in it is a
+// session SET or RESET (not SET LOCAL, which ends with its transaction, nor
+// SET ROLE, whose shunt-node role is the proxy's). It reports whether
+// anything changed.
+func (s *sessionSettings) note(pq *parsedQuery) bool {
+	query := pq.sql
+	q := strings.ToLower(query)
+	if !strings.Contains(q, "set") {
+		return false
+	}
+	tree, err := pq.protoTree()
+	if err != nil || len(tree.GetStmts()) == 0 {
+		return false
+	}
+	var found []sessionSetting
+	for _, raw := range tree.GetStmts() {
+		vs := raw.GetStmt().GetVariableSetStmt()
+		if vs == nil || vs.GetIsLocal() {
+			return false
+		}
+		name := strings.ToLower(vs.GetName())
+		if name == "role" || name == "session_authorization" {
+			return false
+		}
+		if vs.GetKind() == pg_query.VariableSetKind_VAR_RESET_ALL {
+			name = "*"
+		}
+		// The statement's own text: deparsing would requote values.
+		start, end := int(raw.GetStmtLocation()), len(query)
+		if raw.GetStmtLen() > 0 {
+			end = start + int(raw.GetStmtLen())
+		}
+		if start < 0 || end > len(query) || start > end {
+			return false
+		}
+		found = append(found, sessionSetting{name: name, text: strings.TrimSpace(query[start:end])})
+	}
+	for _, f := range found {
+		if f.name == "*" {
+			s.list = s.list[:0]
+		}
+		s.list = slices.DeleteFunc(s.list, func(e sessionSetting) bool { return e.name == f.name })
+		if len(s.list) >= maxSessionSettings {
+			if !s.full {
+				s.full = true
+				slog.Warn("too many session settings to replay on the shunt node", "limit", maxSessionSettings)
+			}
+			continue
+		}
+		s.list = append(s.list, f)
+	}
+	return true
+}
+
+// text is the settings as one query ("" for none).
+func (s *sessionSettings) text() string {
+	parts := make([]string, len(s.list))
+	for i, e := range s.list {
+		parts[i] = e.text
+	}
+	return strings.Join(parts, "; ")
+}
+
+// noteSettings records a forwarded query's session settings, to be
+// replayed on the shunt connection.
+func (r *shuntRouter) noteSettings(pq *parsedQuery) {
+	if r.settings.note(pq) {
+		r.settingsStale = true
+	}
 }
 
 // onlyExecutes reports whether ops has EXECUTEs and nothing else.

@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
+	"pgproxy/internal/config"
 	"pgproxy/internal/masking"
 )
 
@@ -51,14 +51,45 @@ func (p *Proxy) maskingEnabled() bool { return p.masker != nil && p.masker.IsEna
 // perUserRoles reports whether each JWT session runs as its own Postgres role.
 func (p *Proxy) perUserRoles() bool { return p.jwtMode() && p.session.RoleClaim != "" }
 
+// shuntRole is the role a client's shunt session runs as ("" for the shunt
+// account itself): its per-user role in JWT mode, its own user in password
+// mode.
+func (p *Proxy) shuntRole(cc *connContext) string {
+	if cc.pgRole != "" || p.jwtMode() {
+		return cc.pgRole
+	}
+	if p.shuntAsServiceAccount {
+		return ""
+	}
+	return cc.username
+}
+
+// changesShuntRole reports whether query, about to run on the shunt node,
+// changes the session role there (RESET ROLE, DISCARD ALL, set_config) in
+// password mode, where the shunt session runs SET ROLE to the client's user:
+// the client would get the shunt account's privileges. On the fast node the
+// session is the client's own, so it may.
+func (p *Proxy) changesShuntRole(pq *parsedQuery) bool {
+	if p.jwtMode() || p.shuntAsServiceAccount {
+		return false // JWT sessions: sessionPolicyRefusal
+	}
+	r, ok := pq.sessionRisks()
+	return ok && r.changesRole
+}
+
+func shuntRoleChangeError() []byte {
+	return createErrorResponse("changing the session role is not allowed on the shunt node",
+		"In shunt mode, queries sent to the shunt node run as your role, which they cannot change.",
+		"Change the role in a separate, cheap query")
+}
+
 // jwtTransportAllowed reports whether a JWT may be requested over conn: only
 // over TLS, unless ALLOW_JWT_WITHOUT_TLS is set.
 func (p *Proxy) jwtTransportAllowed(conn net.Conn) bool {
 	if p.session.AllowJWTWithoutTLS {
 		return true
 	}
-	_, ok := conn.(*tls.Conn)
-	return ok
+	return isTLSConn(conn)
 }
 
 // errNoAllowedRole is returned when per-user roles are on and the token
@@ -223,12 +254,19 @@ func createSessionExpiredResponse() []byte {
 // sessionPolicyRefusal returns an ErrorResponse for a client message the
 // session policy forbids, or nil. It is checked before analysis and masking.
 func (p *Proxy) sessionPolicyRefusal(msg pgproto3.FrontendMessage) []byte {
+	return p.sessionPolicyRefusalParsed(msg, messageQuery(msg))
+}
+
+// sessionPolicyRefusalParsed is sessionPolicyRefusal with the message's
+// text already wrapped (messageQuery).
+func (p *Proxy) sessionPolicyRefusalParsed(msg pgproto3.FrontendMessage, pq *parsedQuery) []byte {
 	var query string
 	switch m := msg.(type) {
 	case *pgproto3.FunctionCall:
 		// FunctionCall runs a function by OID with no SQL text, so it can be
-		// neither analysed nor masked.
-		if p.jwtMode() || p.maskingEnabled() {
+		// neither analysed nor masked, and in shunt mode it would get round
+		// the block on writes. It is only forwarded by a passthrough proxy.
+		if p.jwtMode() || p.maskingEnabled() || p.analyzer != nil || p.mode == config.ModeShunt {
 			return createErrorResponse("function call messages are not allowed",
 				"The FunctionCall protocol message bypasses query analysis and masking.",
 				"Call the function from a SELECT statement instead.")
@@ -244,7 +282,7 @@ func (p *Proxy) sessionPolicyRefusal(msg pgproto3.FrontendMessage) []byte {
 	if !p.jwtMode() || query == "" {
 		return nil
 	}
-	r, ok := classifySessionRisks(query)
+	r, ok := pq.sessionRisks()
 	if !ok {
 		return nil // Postgres rejects what pg_query cannot parse
 	}

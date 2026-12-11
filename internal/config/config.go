@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -275,6 +276,12 @@ type Config struct {
 	// OIDCAllowedRoles is a list of roles required to authenticate (empty = no role check)
 	OIDCAllowedRoles []string
 
+	// OIDCRequireAllowlists (OIDC_REQUIRE_ALLOWLISTS) refuses to start with
+	// OIDC_AUTH=true unless OIDC_ALLOWED_ROLES and OIDC_ALLOWED_DATABASES are
+	// both set; "*" in either explicitly allows everything. Off by default,
+	// where an empty list allows everything with a startup warning.
+	OIDCRequireAllowlists bool
+
 	// OIDCAllowedDatabases is a list of databases JWT users can access (empty = allow all)
 	OIDCAllowedDatabases []string
 
@@ -343,6 +350,13 @@ type Config struct {
 	// 0 disables the limit. Configured via MAX_CONNS_PER_IP_PER_MIN (default: 60).
 	MaxConnsPerIPPerMin int
 
+	// MaxPreAuthConns (MAX_PREAUTH_CONNS) caps connections that have not
+	// finished authenticating (0: half of the 1000-connection limit).
+	MaxPreAuthConns int
+	// MaxConnsPerIP (MAX_CONNS_PER_IP) caps open connections from one client
+	// address, an IPv6 /64 counting as one (0: no limit, the default).
+	MaxConnsPerIP int
+
 	// BackendDialTimeout bounds the TCP connect to the backend or shunt node.
 	// Configured via BACKEND_DIAL_TIMEOUT (default: 10s).
 	BackendDialTimeout time.Duration
@@ -378,6 +392,19 @@ type Config struct {
 	// service-account password in cleartext over a connection without TLS.
 	// Off by default: the password is only sent in cleartext over TLS.
 	AllowInsecureBackendPassword bool
+	// ShuntAsServiceAccount (SHUNT_RUN_AS_SERVICE_ACCOUNT) keeps shunted
+	// queries running as the shunt account in password mode. By default the
+	// shunt session runs SET ROLE to the client's own user.
+	ShuntAsServiceAccount bool
+	// BackendAuthStrict (BACKEND_AUTH_STRICT) makes the proxy's own backend
+	// and shunt logins (JWT mode, shunt node) send a cleartext or MD5
+	// password only over TLS whose certificate is verified, and MD5 only with
+	// ALLOW_MD5_AUTH. Off by default: those cases are then logged as warnings.
+	BackendAuthStrict bool
+
+	// ShutdownDrainTimeout (SHUTDOWN_DRAIN_TIMEOUT) is how long SIGTERM waits
+	// for open sessions to end, after the listener is closed.
+	ShutdownDrainTimeout time.Duration
 
 	// ValkeyTLSSkipVerify disables TLS certificate verification for Valkey.
 	// Only for development. Configured via VALKEY_TLS_SKIP_VERIFY=true.
@@ -412,7 +439,7 @@ type Config struct {
 
 	// PortkeyModelID is the model identifier sent to the Portkey gateway.
 	// Use the Portkey virtual model alias format: "@<config-slug>/<model>"
-	// (e.g. "@plsear-prd/eu.anthropic.claude-sonnet-4-6")
+	// (e.g. "@plsear-prd/eu.anthropic.claude-sonnet-5-5")
 	PortkeyModelID string
 
 	// PortkeyCACertPath is the path to a custom CA certificate (PEM) used to verify
@@ -537,6 +564,7 @@ func LoadFromEnv() (*Config, error) {
 		OIDCIssuerOverride:     os.Getenv("OIDC_ISSUER_OVERRIDE"),
 		OIDCAudiences:          splitAndTrim(os.Getenv("OIDC_AUDIENCE")),
 		OIDCAllowedRoles:       splitAndTrim(os.Getenv("OIDC_ALLOWED_ROLES")),
+		OIDCRequireAllowlists:  env.boolean("OIDC_REQUIRE_ALLOWLISTS", false),
 		OIDCAllowedDatabases:   splitAndTrim(os.Getenv("OIDC_ALLOWED_DATABASES")),
 		OIDCCertPath:           os.Getenv("OIDC_CERT_PATH"),
 		OIDCClientID:           strings.TrimSpace(os.Getenv("OIDC_CLIENT_ID")),
@@ -553,6 +581,8 @@ func LoadFromEnv() (*Config, error) {
 		RequireBackendTLS:            env.boolean("REQUIRE_BACKEND_TLS", false),
 		BackendCAPath:                os.Getenv("PG_BACKEND_CA_PATH"),
 		MaxConnsPerIPPerMin:          env.integer("MAX_CONNS_PER_IP_PER_MIN", 60),
+		MaxPreAuthConns:              env.integer("MAX_PREAUTH_CONNS", 0),
+		MaxConnsPerIP:                env.integer("MAX_CONNS_PER_IP", 0),
 		BackendDialTimeout:           env.duration("BACKEND_DIAL_TIMEOUT", 10*time.Second),
 		MetadataMaxDatabases:         env.integer("METADATA_MAX_DATABASES", 1000),
 		BackendStartupTimeout:        env.duration("BACKEND_STARTUP_TIMEOUT", 30*time.Second),
@@ -560,6 +590,9 @@ func LoadFromEnv() (*Config, error) {
 		StoreRawQuery:                env.boolean("STORE_RAW_QUERY", false),
 		AllowMD5Auth:                 env.boolean("ALLOW_MD5_AUTH", false),
 		AllowInsecureBackendPassword: env.boolean("ALLOW_INSECURE_BACKEND_PASSWORD", false),
+		ShuntAsServiceAccount:        env.boolean("SHUNT_RUN_AS_SERVICE_ACCOUNT", false),
+		BackendAuthStrict:            env.boolean("BACKEND_AUTH_STRICT", false),
+		ShutdownDrainTimeout:         env.duration("SHUTDOWN_DRAIN_TIMEOUT", 25*time.Second),
 		ValkeyTLSSkipVerify:          env.boolean("VALKEY_TLS_SKIP_VERIFY", false),
 		RedshiftSSLMode:              strings.TrimSpace(os.Getenv("REDSHIFT_SSLMODE")),
 		// Query Filter
@@ -570,7 +603,7 @@ func LoadFromEnv() (*Config, error) {
 		PortkeyVirtualKey:        os.Getenv("PORTKEY_VIRTUAL_KEY"),
 		PortkeyUser:              getEnvOrDefault("PORTKEY_USER", "pgproxy"),
 		PortkeyModelID:           getEnvOrDefault("PORTKEY_MODEL_ID", ""),
-		PortkeyCACertPath:        getEnvOrDefault("PORTKEY_CA_CERT_PATH", "asgard.capi.pem"),
+		PortkeyCACertPath:        strings.TrimSpace(os.Getenv("PORTKEY_CA_CERT_PATH")),
 		PortkeyAllowHTTP:         env.boolean("PORTKEY_ALLOW_HTTP", false),
 		LLMSendRawQuery:          env.boolean("LLM_SEND_RAW_QUERY", false),
 		AnalysisClientPrivileges: env.boolean("ANALYSIS_CLIENT_PRIVILEGES", true),
@@ -686,6 +719,28 @@ func LoadFromEnv() (*Config, error) {
 		if cfg.TLSKeyPath == "" {
 			return nil, fmt.Errorf("TLS_KEY_PATH is required when TLS_ENABLED is true")
 		}
+	}
+
+	if cfg.PortkeyCACertPath != "" {
+		if _, err := os.Stat(cfg.PortkeyCACertPath); err != nil { //nolint:gosec // G703: the operator's own configured path, only checked for existence
+			return nil, fmt.Errorf("PORTKEY_CA_CERT_PATH: %w", err)
+		}
+	}
+
+	if cfg.AuthEnabled && cfg.OIDCRequireAllowlists {
+		if len(cfg.OIDCAllowedRoles) == 0 {
+			return nil, fmt.Errorf("OIDC_REQUIRE_ALLOWLISTS=true needs OIDC_ALLOWED_ROLES (use \"*\" to allow any role)")
+		}
+		if len(cfg.OIDCAllowedDatabases) == 0 {
+			return nil, fmt.Errorf("OIDC_REQUIRE_ALLOWLISTS=true needs OIDC_ALLOWED_DATABASES (use \"*\" to allow any database)")
+		}
+	}
+	// "*" is the explicit form of the empty list: allow everything.
+	if slices.Contains(cfg.OIDCAllowedRoles, "*") {
+		cfg.OIDCAllowedRoles = nil
+	}
+	if slices.Contains(cfg.OIDCAllowedDatabases, "*") {
+		cfg.OIDCAllowedDatabases = nil
 	}
 
 	// Validate RequireClientTLS requires TLSEnabled

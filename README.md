@@ -26,7 +26,7 @@ A PostgreSQL proxy with query analysis and data masking capabilities.
 - Go 1.26+
 - PostgreSQL database
 - Docker (for local development)
-- AWS credentials (for AI features)
+- Access to a Portkey AI gateway (for AI analysis); AWS credentials only for RDS, ElastiCache or Redshift IAM auth
 
 ## Quick Start
 
@@ -68,18 +68,20 @@ Key configuration options:
 | `LISTEN_ADDR` | Proxy listen address | `:5432` |
 | `HEALTH_CHECK_ADDR` | HTTP health check endpoint address | `:8080` |
 | `PG_BACKEND_URL` | Backend PostgreSQL URL | **required** |
-| `SHUNT_NODE_URL` | Slow node URL (required for shunt mode) | - |
+| `SHUNT_NODE_URL` | Slow node URL (required for shunt mode). The shunt session opens the client's database and runs `SET ROLE <client user>`, so the URL's role must be a member of each client role and the node must have the same database names | - |
+| `SHUNT_RUN_AS_SERVICE_ACCOUNT` | Run shunted queries as the `SHUNT_NODE_URL` role instead of the client's role (pre-1.7.0 behaviour; logs a warning) | `false` |
 | `PROXY_MODE` | `blocking`, `non-blocking`, or `shunt` | `blocking` |
 | `MASKING_ENABLED` | Enable data masking | `false` |
-| `MASKING_CONFIG_PATH` | Path to masking config | `./masking_config.yaml` |
-| `ANALYSIS_ENABLED` | Enable AI query analysis | `false` |
+| `MASKING_CONFIG_PATH` | Path to masking config. Empty = built-in defaults with no tables. Required by the config generator | - |
+| `ANALYSIS_ENABLED` | Enable AI query analysis | `true` |
 | `CONFIG_GENERATOR_MODE` | Run config generator instead of proxy | `false` |
 | `CONFIG_GENERATOR_ALLOW_SAMPLE_DATA` | Config generator sends one row of real data per table to the LLM (otherwise schema only) | `false` |
 | `OIDC_AUTH` | Enable JWT/OIDC authentication | `false` |
 | `OIDC_DISCOVERY_URL` | OIDC discovery endpoint URL | - |
 | `OIDC_ISSUER_OVERRIDE` | Override expected issuer claim (for EntraID) | - |
 | `OIDC_AUDIENCE` | Expected JWT audience (comma-separated). Required when `OIDC_AUTH=true` | - |
-| `OIDC_ALLOWED_ROLES` | Required roles (comma-separated, empty = no role check) | - |
+| `OIDC_ALLOWED_ROLES` | Required roles (comma-separated, empty = no role check, with a startup warning; `*` = any role) | - |
+| `OIDC_REQUIRE_ALLOWLISTS` | Refuse to start unless `OIDC_ALLOWED_ROLES` and `OIDC_ALLOWED_DATABASES` are set (use `*` to allow all explicitly) | `false` |
 | `OIDC_CERT_PATH` | Custom CA certificate for OIDC provider | - |
 | `TLS_ENABLED` | Enable TLS for client connections | `false` |
 | `TLS_CERT_PATH` | Path to TLS certificate | - |
@@ -96,15 +98,17 @@ Key configuration options:
 | `VALKEY_MAX_VALUE_BYTES` | Largest Valkey value read; larger values are a cache miss | `67108864` (64 MiB) |
 | `REDSHIFT_SSLMODE` | sslmode for Redshift IAM connections: `require`, `verify-ca` or `verify-full` | `verify-full` |
 | `METADATA_CACHE_TTL` | TTL for schema metadata cache | `1h` |
-| `PORTKEY_BASE_URL` | Portkey LLM gateway URL | - |
+| `PORTKEY_BASE_URL` | Portkey LLM gateway URL | `https://ai.portky.prd-plspla.asgard.capi/` |
 | `PORTKEY_API_KEY` | Portkey API key | - |
 | `PORTKEY_VIRTUAL_KEY` | Portkey virtual key | - |
-| `BEDROCK_MODEL_ID` | Claude model ID via Bedrock | `eu.anthropic.claude-sonnet-4-20250514-v1:0` |
+| `PORTKEY_MODEL_ID` | Model sent to the gateway, `@<config-slug>/<model>`, e.g. `@plsear-prd/eu.anthropic.claude-sonnet-5-5`. Must be set | - |
+| `PORTKEY_USER` | `_user` value in `x-portkey-metadata`, for cost attribution | `pgproxy` |
+| `PORTKEY_CA_CERT_PATH` | PEM CA added to the system pool for the gateway's TLS. Unset = system pool only; a gateway with an internal CA (such as the default) needs it. A path that does not exist stops startup | - |
 | `PG_BACKEND_CA_PATH` | PEM CA bundle for backend TLS verification (`verify-full`/`verify-ca`). Use AWS RDS CA bundle for RDS IAM deployments. | - |
 | `MAX_CONNS_PER_IP_PER_MIN` | Max new connections per source IP per minute (0 = disabled) | `60` |
 | `MAX_MESSAGE_SIZE_MB` | Max PostgreSQL protocol message size in MiB | `4` |
 | `ALLOW_MD5_AUTH` | Allow MD5 password authentication (deprecated since PostgreSQL 10) | `false` |
-| `STORE_RAW_QUERY` | Store raw SQL text in the reporter (default: fingerprint only) | `false` |
+| `STORE_RAW_QUERY` | Store raw SQL text in the reporter (otherwise the fingerprint). Debug-level logs contain raw SQL regardless | `false` |
 | `VALKEY_TLS_SKIP_VERIFY` | Disable Valkey TLS certificate verification (dev only) | `false` |
 | `OIDC_ALLOWED_DATABASES` | Comma-separated list of databases JWT users may access (empty = allow all — not recommended) | - |
 | `OIDC_CLIENT_ID` | This proxy's OIDC client ID. Client roles are read from `resource_access[OIDC_CLIENT_ID].roles`; a token's `azp`, when present, must match. When unset, client roles are read under the first `OIDC_AUDIENCE` and `azp` is not checked | first `OIDC_AUDIENCE` |
@@ -125,6 +129,24 @@ Key configuration options:
 | `BACKEND_STARTUP_TIMEOUT` | Limit on the whole backend startup (TLS, authentication, up to ReadyForQuery) | `30s` |
 | `PROXY_PROTOCOL_TRUSTED_CIDRS` | Load balancers (comma-separated CIDRs or IPs) whose PROXY protocol v1/v2 header gives the real client address. They must send it; nobody else's is read. Needed behind an AWS NLB with `target_type=ip` | - |
 | `METADATA_MAX_DATABASES` | Most databases whose metadata (each with a small pool) is kept; least recently used is evicted | `1000` |
+| `VALKEY_CLUSTER_MODE` | Use the Valkey cluster client. Set `false` for a standalone server such as the compose Valkey; otherwise the proxy falls back to an in-memory cache with only a warning | `true` |
+| `VALKEY_CACHE_NAME` | ElastiCache cluster name signed into the IAM token. Required when `VALKEY_IAM_AUTH=true` | - |
+| `VALKEY_IAM_USERNAME` / `VALKEY_AWS_REGION` | ElastiCache IAM user and region (region falls back to `AWS_REGION`, then `eu-west-1`) | - |
+| `VALKEY_ASSUME_ROLE_ARN` / `_EXTERNAL_ID` / `_SESSION_NAME` / `_DURATION` | Cross-account role for Valkey IAM (duration 900-43200 s) | - / - / `pgproxy-valkey-<host>-<pid>` / `3600` |
+| `PG_ASSUME_ROLE_ARN` / `_EXTERNAL_ID` / `_SESSION_NAME` / `_DURATION` | Cross-account role for RDS IAM | - / - / - / `3600` |
+| `DATABASE_TYPE` | `postgresql` or `redshift` | `postgresql` |
+| `REDSHIFT_IAM_AUTH`, `REDSHIFT_IAM_USERNAME`, `REDSHIFT_AWS_REGION`, `REDSHIFT_CLUSTER_ID`, `REDSHIFT_DB_NAME`, `REDSHIFT_CREDENTIALS_DURATION`, `REDSHIFT_ASSUME_ROLE_*` | Redshift IAM credentials (see `.env.example`) | - |
+| `REQUIRE_BACKEND_TLS` | Refuse to start unless `PG_BACKEND_URL` uses `sslmode=verify-full` or `verify-ca` | `false` |
+| `BACKEND_AUTH_STRICT` | Refuse to send a cleartext or MD5 password to a backend or shunt node over TLS that does not verify the certificate, or MD5 without `ALLOW_MD5_AUTH` (otherwise a warning is logged once) | `false` |
+| `MAX_PREAUTH_CONNS` | Most connections that may be authenticating at once (0 = half the connection limit) | `0` |
+| `MAX_CONNS_PER_IP` | Most open connections per client IP (0 = no limit) | `0` |
+| `SHUTDOWN_DRAIN_TIMEOUT` | On SIGTERM, how long to wait for sessions to end before closing them | `25s` |
+| `REPORTER_TYPE` | `postgres`, `log` or `none`. Metrics (`query_metrics`) are only recorded with `postgres` | `log` |
+| `REPORTER_DB_URL` | Reporter database (migrations run automatically) | `PG_BACKEND_URL` |
+| `REPORTER_TABLE_NAME` | Issues table name | `query_issues` |
+| `QUERY_FILTER_PATTERNS` | Comma-separated regexes; matching queries skip LLM analysis | - |
+| `LOG_LEVEL` | `debug`, `info`, `warn` or `error`. **Debug logs raw SQL**, including the unmasked original of masked queries | `info` |
+| `LOG_FORMAT` | `text` or `json` | `text` |
 
 ### Valkey cache
 
@@ -245,8 +267,8 @@ PGProxy supports JWT/OIDC authentication via Keycloak (or any OIDC-compliant pro
 1. Client connects to the proxy and sends a startup message (with any username)
 2. Proxy requests a password (cleartext)
 3. Client sends the JWT token as the password
-4. Proxy validates the token against the OIDC provider (signature, expiry, audience, roles)
-5. If valid, proxy **replaces the client's username/database** with the service account credentials from `PG_BACKEND_URL`
+4. Proxy verifies the token locally against the provider's JWKS keys (signature, issuer, expiry, audience, roles); keys are fetched via the discovery URL and cached
+5. If valid, proxy **replaces the client's username** with the service account from `PG_BACKEND_URL`. The client's database is kept, limited by `OIDC_ALLOWED_DATABASES`
 6. Proxy authenticates to the backend using the service account credentials
 7. The JWT user's email is injected into `application_name` for audit visibility
 
@@ -272,8 +294,17 @@ OIDC_AUDIENCE=my-app
 # Required roles (comma-separated, leave empty to skip role check)
 OIDC_ALLOWED_ROLES=db_reader,analyst
 
+# Databases JWT users may connect to (unset = any, with a startup warning)
+OIDC_ALLOWED_DATABASES=analytics,reporting
+
 # Custom CA certificate (if using internal CA)
 OIDC_CERT_PATH=./certs/ca-bundle.pem
+
+# A JWT is a bearer credential: startup fails without client TLS
+# (or ALLOW_JWT_WITHOUT_TLS=true when TLS is terminated in front of the proxy)
+TLS_ENABLED=true
+TLS_CERT_PATH=./certs/server.crt
+TLS_KEY_PATH=./certs/server.key
 ```
 
 ### Connecting with JWT
@@ -288,7 +319,7 @@ PGPASSWORD="eyJhbGciOiJSUzI1NiIs..." psql -h localhost -p 5432 -U anyuser -d any
 psql "postgres://anyuser:eyJhbGciOiJSUzI1NiIs...@localhost:5432/anydb"
 ```
 
-**Important**: The username and database in the client connection are **ignored** when JWT auth is enabled. The proxy replaces them with the service account credentials from `PG_BACKEND_URL` (e.g., `postgres://pgproxy_service:secret@backend:5433/production`). The actual user identity comes from the JWT token's verified `email`, then `upn`, `preferred_username` and `sub`. A token with none of these is refused.
+**Important**: The username in the client connection is **ignored** when JWT auth is enabled; the proxy logs in as the service account from `PG_BACKEND_URL` (e.g., `postgres://pgproxy_service:secret@backend:5433/production`). The database the client asks for is used, if `OIDC_ALLOWED_DATABASES` allows it. The actual user identity comes from the JWT token's verified `email`, then `upn`, `preferred_username` and `sub`. A token with none of these is refused.
 
 ### Audit Trail (application_name)
 
@@ -368,32 +399,42 @@ The proxy handles backend authentication automatically using credentials from `P
 Create a `masking_config.yaml` file:
 
 ```yaml
-version: "1.0"
-default_schema: public
-unknown_table_behavior: passthrough  # or llm_inference
-
 tables:
   - schema: public
-    table: users
+    name: users
     columns:
       - name: email
+        sensitive: true
         mask_type: email
       - name: password_hash
+        sensitive: true
         mask_type: full
       - name: username
-        mask_type: partial
+        sensitive: true
+        mask_type: first_n_chars
         params:
-          visible_chars: 3
+          n: 3
+      - name: id
+        sensitive: false
+
+settings:
+  unknown_table_behavior: passthrough  # llm_inference (default), block or passthrough
 ```
+
+The loader ignores unknown keys, so a misspelled key (`table:` for `name:`, a
+missing `sensitive: true`) silently leaves the column unmasked. Compare your file
+with `examples/masking_config.yaml`.
 
 ### Mask Types
 
 | Type | Description | Example |
 |------|-------------|---------|
-| `full` | Complete redaction | `***MASKED***` |
-| `partial` | Show first N characters | `joh***` |
-| `email` | Mask email preserving domain | `j***@example.com` |
-| `hash` | SHA-256 hash (deterministic) | `a1b2c3...` |
+| `full` | Complete redaction | `***` |
+| `first_n_chars` | Show first `n` characters (`params: {n: 3}`, 1-4) | `joh***` |
+| `last_n_chars` | Show last `n` characters (`params: {n: 3}`, 1-4) | `***ith` |
+| `email` | First character of the local part and of the domain, plus the TLD | `j***@e***.com` |
+| `phone` | Digits only, all but the last `show_last` masked (`params: {show_last: 4}`, 1-4) | `******7890` (from `+1234567890`) |
+| `hash` | MD5, truncated to 8 hex characters (deterministic) | `5f4dcc3b` |
 
 ### Auto-Generate Config
 
@@ -461,7 +502,7 @@ make test-unit
 # Run only BDD integration tests
 make test-bdd
 
-# Run ALL tests including real AWS Bedrock tests (requires AWS creds, costs money)
+# Run ALL tests including live-LLM (@real-bedrock) tests (requires PORTKEY_* settings, costs money)
 make test-all
 
 # Generate combined test coverage report (unit + BDD)
@@ -495,15 +536,20 @@ make coverage
 pgproxy/
 ├── cmd/
 │   ├── pgproxy/       # Main proxy binary
-│   └── loadgen/       # Load testing tool
+│   ├── loadgen/       # Load testing tool
+│   └── valkey-token/  # ElastiCache IAM token generator
 ├── internal/
-│   ├── agent/         # AI/Bedrock client
-│   ├── auth/          # JWT/OIDC authentication (Keycloak)
+│   ├── agent/         # AI analysis agent (LLM via Portkey gateway)
+│   ├── auth/          # JWT/OIDC authentication (Keycloak, EntraID)
 │   ├── cache/         # Query approval cache
 │   ├── config/        # Configuration
+│   ├── db/            # Shared database helpers
+│   ├── logging/       # slog setup (LOG_LEVEL, LOG_FORMAT)
 │   ├── masking/       # Data masking logic
 │   ├── metadata/      # Database metadata cache
+│   ├── pgauth/        # Backend auth: RDS and Redshift IAM
 │   ├── proxy/         # PostgreSQL proxy
+│   ├── redact/        # Literal redaction for LLM prompts and logs
 │   └── reporter/      # Issue reporting (query_issues) + metrics (query_metrics)
 ├── docker-compose.yml # Local PostgreSQL
 ├── init.sql           # Test data
@@ -559,10 +605,10 @@ docker compose ps
 **2. Run the tests:**
 
 ```bash
-# Run all tests EXCEPT real Bedrock (no AWS costs)
+# Run all tests EXCEPT live-LLM ones (no LLM costs)
 INTEGRATION_TESTS=true GODOG_TAGS=~@real-bedrock go test ./tests/... -v
 
-# Run ALL tests including real Bedrock (requires AWS creds, costs money)
+# Run ALL tests including live-LLM ones (requires PORTKEY_* settings, costs money)
 INTEGRATION_TESTS=true go test ./tests/... -v
 ```
 
@@ -578,7 +624,7 @@ INTEGRATION_TESTS=true GODOG_TAGS=@shunt go test ./tests/... -v
 # Just masking tests
 INTEGRATION_TESTS=true GODOG_TAGS=@masking go test ./tests/... -v
 
-# Just real Bedrock tests (verifies AI analysis works)
+# Just live-LLM tests (verifies AI analysis works; the tag name is historical)
 INTEGRATION_TESTS=true GODOG_TAGS=@real-bedrock go test ./tests/... -v
 ```
 
@@ -607,15 +653,22 @@ tests/
 │   │   ├── blocking.feature      # Blocking mode scenarios
 │   │   ├── non_blocking.feature  # Non-blocking mode scenarios
 │   │   ├── shunt.feature         # Shunt mode scenarios
-│   │   └── real_bedrock.feature  # Real AWS Bedrock tests
+│   │   ├── cache_hits.feature    # Approval cache (live LLM)
+│   │   └── real_bedrock.feature  # Live LLM tests via Portkey
 │   ├── masking/
-│   │   └── masking.feature       # Data masking scenarios
-│   └── config_generation/
-│       └── config.feature        # Config validation
+│   │   ├── masking.feature       # Data masking scenarios
+│   │   └── masking_llm.feature   # LLM masking inference (live LLM)
+│   ├── config_generation/
+│   │   ├── config.feature        # Config validation
+│   │   └── generator.feature     # Config generator (live LLM)
+│   └── security/
+│       └── security.feature      # Wire-protocol and policy security cases
 ├── steps/
-│   └── common_steps.go           # Step definitions
+│   ├── common_steps.go           # Step definitions
+│   └── security_steps.go         # Security step definitions
 ├── support/
-│   └── context.go                # Test helpers & mock Bedrock
+│   ├── context.go                # Test helpers (starts the proxy; no LLM mock)
+│   └── rawproto.go               # Raw wire-protocol client for security tests
 └── integration_test.go           # Test runner
 ```
 
@@ -624,15 +677,17 @@ tests/
 Tests use Gherkin syntax. Example:
 
 ```gherkin
-@shunt @cartesian
-Scenario: Cartesian product goes to shunt node
+@shunt @write-blocked
+Scenario: INSERT queries are blocked in shunt mode
   Given the proxy is running in "shunt" mode
   And I am connected to the database through the proxy
-  And the AI will reject queries containing "users, orders" with reason "Cartesian product"
-  When I execute the query "SELECT * FROM users, orders"
-  Then the query should succeed
-  And the query should be routed to the shunt node
+  When I execute the query "INSERT INTO categories (name) VALUES ('Shunt Test')"
+  Then the query should fail with error containing "blocked"
 ```
+
+There is no LLM mock: scenarios that need an AI verdict are tagged
+`@real-bedrock` and call the live gateway. Step definitions are in
+`tests/steps/`.
 
 #### Mutation Testing
 
@@ -696,7 +751,7 @@ The unit tests and BDD tests provide complementary coverage:
 
 ### Environment Variables
 
-See `.env` for all available configuration options.
+See `.env.example` for all available configuration options.
 
 ## Architecture
 
@@ -706,7 +761,7 @@ See `.env` for all available configuration options.
 Client -> PGProxy (port 5432) -> PostgreSQL (port 5433)
               |
               ├── JWT Authentication (optional)
-              ├── Query Analysis (SELECT only)
+              ├── Query Analysis (reads and writes; session, transaction-control and catalog-only queries skipped)
               ├── Data Masking (optional)
               └── Query Blocking (blocking mode only)
 ```
@@ -719,8 +774,8 @@ Client                    PGProxy                         Backend
   |--- Startup Message ----->|                               |
   |<-- Password Request -----|                               |
   |--- JWT Token ----------->|                               |
-  |                          |-- Validate JWT (Keycloak) --> |
-  |                          |<- Token Valid ----------------|
+  |                          |-- Verify JWT locally          |
+  |                          |   (JWKS keys, cached)         |
   |                          |                               |
   |                          |-- Startup (user from URL) --->|
   |                          |   application_name=jwt:email  |
@@ -740,7 +795,7 @@ Client -> PGProxy (port 5432) --[good queries]--> Fast Node (port 5433)
               |                |
               |                └-[bad queries]--> Shunt Node (port 5434)
               |
-              ├── Query Analysis (SELECT only)
+              ├── Query Analysis (SELECT; writes are refused)
               ├── Route decision cached
               └── Writes/transactions blocked
 ```
@@ -757,10 +812,9 @@ The proxy intercepts PostgreSQL wire protocol messages, analyzes/transforms quer
 
 ### Core Documentation
 - [ARCHITECTURE.md](ARCHITECTURE.md) - Detailed system architecture with diagrams
-- [CODE_REVIEW.md](CODE_REVIEW.md) - Code review and quality analysis
 
 ### Technical Guides
-- [docs/authentication.md](docs/authentication.md) - JWT/OIDC authentication setup
+- [docs/authentication.md](docs/authentication.md) - Password and JWT/OIDC authentication
 - [docs/masking-design.md](docs/masking-design.md) - Data masking architecture
 - [docs/tls-design.md](docs/tls-design.md) - TLS implementation details
 - [docs/metrics-guide.md](docs/metrics-guide.md) - **Query performance metrics and monitoring**

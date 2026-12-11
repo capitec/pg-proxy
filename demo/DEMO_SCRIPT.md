@@ -242,7 +242,7 @@ LIMIT 10;
 │        │              │                             │
 │        ▼              ▼                             │
 │  ┌──────────┐  ┌───────────┐                       │
-│  │  Config  │  │  Bedrock  │ ← Unknown tables      │
+│  │  Config  │  │  Portkey  │ ← Unknown tables      │
 │  │  (YAML)  │  │   (LLM)   │                       │
 │  └──────────┘  └───────────┘                       │
 │        │              │                             │

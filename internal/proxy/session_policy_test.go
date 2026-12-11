@@ -113,7 +113,9 @@ func TestSessionPolicyRefusal(t *testing.T) {
 		{"ordinary query allowed", shared, q("SELECT * FROM orders"), false},
 		{"FunctionCall refused in JWT mode", shared, &pgproto3.FunctionCall{Function: 1}, true},
 		{"FunctionCall refused with masking", &Proxy{masker: stubMasker{}}, &pgproto3.FunctionCall{Function: 1}, true},
-		{"FunctionCall allowed otherwise", noJWT, &pgproto3.FunctionCall{Function: 1}, false},
+		{"FunctionCall refused with analysis", &Proxy{analyzer: rejectAgent{}}, &pgproto3.FunctionCall{Function: 1}, true},
+		{"FunctionCall refused in shunt mode", &Proxy{mode: config.ModeShunt}, &pgproto3.FunctionCall{Function: 1}, true},
+		{"FunctionCall allowed in passthrough", noJWT, &pgproto3.FunctionCall{Function: 1}, false},
 	}
 	for _, tt := range tests {
 		got := tt.p.sessionPolicyRefusal(tt.msg) != nil
@@ -388,15 +390,15 @@ func (failingAgent) Close() error                                 { return nil }
 
 func TestAnalysisFailureMode(t *testing.T) {
 	open := New(Config{Mode: config.ModeBlocking, Analyzer: failingAgent{}})
-	if ok, _, _, _, _ := open.analyzeQuery("db", "SELECT * FROM orders", "", "", ""); !ok {
+	if ok, _, _, _, _ := open.analyzeQueryUsing(open.cache, "db", "SELECT * FROM orders", "", "", ""); !ok {
 		t.Fatal("open mode must allow a query when analysis fails")
 	}
 	closed := New(Config{Mode: config.ModeBlocking, Analyzer: failingAgent{}, AnalysisFailClosed: true})
-	if ok, reason, _, _, _ := closed.analyzeQuery("db", "SELECT * FROM orders", "", "", ""); ok || reason != analysisUnavailableReason {
+	if ok, reason, _, _, _ := closed.analyzeQueryUsing(closed.cache, "db", "SELECT * FROM orders", "", "", ""); ok || reason != analysisUnavailableReason {
 		t.Fatalf("closed mode: ok=%v reason=%q", ok, reason)
 	}
 	shunt := New(Config{Mode: config.ModeShunt, Analyzer: failingAgent{}, AnalysisFailClosed: true})
-	if ok, shunted, _ := shunt.analyzeQueryShunt("db", "SELECT * FROM orders", "", "", ""); ok || shunted {
+	if ok, shunted, _ := shunt.analyzeQueryShuntUsing(shunt.cache, "db", "SELECT * FROM orders", "", "", ""); ok || shunted {
 		t.Fatalf("closed mode (shunt): approved=%v shunted=%v", ok, shunted)
 	}
 }

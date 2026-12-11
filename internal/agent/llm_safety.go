@@ -141,6 +141,24 @@ func toolErrorText(err error, redacting bool) string {
 
 var quotedInError = regexp.MustCompile(`"[^"]*"`)
 
+// storableVerdict removes the query's values from the verdict when the LLM
+// saw them (LLM_SEND_RAW_QUERY) and they may not be stored (STORE_RAW_QUERY
+// off). The verdict is logged, cached and written to the audit trail, and
+// the proxy redacts only quoted literals and numbers from the details and the
+// fix, nothing from the reason; an LLM that saw the raw query echoes its
+// values in all three, often unquoted. Each string constant of the query is
+// replaced wherever it appears, and the reason also gets Literals.
+func storableVerdict(d *QueryDecision, err error, query string, sentRaw, storeRaw bool) (*QueryDecision, error) {
+	if err != nil || d == nil || !sentRaw || storeRaw {
+		return d, err
+	}
+	values := redact.QueryValues(query)
+	d.Reason = redact.Literals(redact.Values(d.Reason, values))
+	d.Details = redact.Values(d.Details, values)
+	d.SuggestedFix = redact.Values(d.SuggestedFix, values)
+	return d, nil
+}
+
 // parseVerdict extracts the decision from the LLM's final answer. The answer
 // must contain exactly one JSON object with a boolean "approved"; anything
 // else (no object, malformed JSON, a non-boolean verdict, or two verdicts)

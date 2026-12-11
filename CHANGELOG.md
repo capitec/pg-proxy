@@ -10,6 +10,67 @@ Docker image tags take the form `VERSION-BUILDNUMBER` (e.g. `1.3.0-42`).
 
 ---
 
+## [1.7.0] - 2026-12-11
+
+### Security
+- Shunt mode: a later Parse (even a refused write such as `DELETE`) could replace the SQL a kept prepared statement ran on the shunt node. The statement is now copied.
+- Shunted queries run as the client: on the client's database, with `SET ROLE <client user>` and its session `SET`s replayed. `RESET ROLE`, `DISCARD ALL` and role `set_config` are refused on the shunt node. `SHUNT_RUN_AS_SERVICE_ACCOUNT=true` keeps the old behaviour.
+- Queries that looked like system queries but are expensive (`generate_series`, `pg_sleep`, user functions, recursive CTEs, cross joins, user tables named `pg_*`) are analysed instead of skipped. FunctionCall messages are refused whenever analysis is on.
+- A re-Parse the backend rejected, or SQL `PREPARE` followed by a protocol Bind, no longer escapes bind-time analysis. Reusing a held statement name is refused (42P05).
+- EXPLAIN in the analysis tools no longer runs functions, operators, views or types a client could have created, as the service account. EXPLAIN needs table-level SELECT.
+- `EXPLAIN ANALYZE` is masked according to the statement it runs.
+- Startup parameter names are lower-cased and de-duplicated, so a case variant of `application_name` cannot spoof the audit identity.
+- Query values are stripped from the LLM's verdict when raw storage is off.
+- New strict options and startup warnings for permissive defaults: `BACKEND_AUTH_STRICT`, `OIDC_REQUIRE_ALLOWLISTS` (and `*` as explicit allow-all), warnings for unverified backend/shunt TLS.
+- Unauthenticated connections are limited (`MAX_PREAUTH_CONNS`, 10s to start up, optional `MAX_CONNS_PER_IP`). The JWT session cache is bounded.
+
+### Fixed
+- SCRAM logins over client TLS failed for libpq's default `channel_binding=prefer`; the channel-binding flag is rewritten only when PLUS was filtered.
+- A session could hang forever at teardown on a blocked backend write.
+- A refused Parse or Bind followed by Flush (no Sync) hung the client; refusals are answered at once.
+- CancelRequest is forwarded in JWT and `REQUIRE_CLIENT_TLS` modes, and reaches the shunt node.
+- The shunt node login supports SCRAM; a short MD5 request no longer waits for the startup deadline.
+- EXPLAIN tool: no more 60s deadlock of the 2-connection metadata pool; parameterised queries get a generic plan; mixed-case table sizes no longer read as 0.
+- A custom `REPORTER_TABLE_NAME` is created (or startup fails clearly).
+- SQL `PREPARE` lost bind-time analysis under pg_query_go 6.2.5 (deparse needs the tree version).
+
+### Changed
+- `PORTKEY_CA_CERT_PATH` no longer defaults to `asgard.capi.pem` (which is not in the image, so analysis was silently switched off). Unset means the system CA pool; a path that is set must exist or startup fails. **Deployments that relied on `asgard.capi.pem` in the working directory must now set `PORTKEY_CA_CERT_PATH=asgard.capi.pem`**; a startup warning flags it.
+
+### Performance and resources
+- Audit and metrics writes are queued and batched off the query path; the reporter pool is capped. Full queues drop and count.
+- Per-session statement records are capped by count and size, and failed Parses leave no record.
+- Failed metadata loads back off (30s doubling to 10 min). Evicted metadata pools close after 2 minutes. Column stats use a per-table index.
+- SIGTERM drains sessions (`SHUTDOWN_DRAIN_TIMEOUT`) and flushes queued reports.
+- Each client query is parsed once and its parse tree, fingerprint and classification shared by every check: a simple Query now costs 2 libpg_query calls instead of 7 to 10, and about a quarter of the CPU. Decisions, fingerprints and approval cache keys are unchanged.
+
+### Documentation
+- Corrected about 90 statements in CLAUDE.md, README, `.env.example`, ARCHITECTURE and `docs/` that did not match the code. Among them:
+  - Default max message size is 4 MiB, and the analysis timeout is 60s.
+  - `ANALYSIS_ENABLED` defaults to `true`.
+  - Blocked queries return SQLState `P0001`.
+  - Analysis goes through the Portkey gateway; there are no `BEDROCK_*` variables. The model is `PORTKEY_MODEL_ID`, the attribution user is `PORTKEY_USER` (default `pgproxy`), and examples use `claude-sonnet-5-5`.
+  - The masking YAML examples now use the keys the loader reads (`name:`, `sensitive: true`, `first_n_chars` with `params: {n: ...}`, `settings.unknown_table_behavior`) and show the real outputs (`full` is `'***'`, `email` is `j***@e***.com`, `hash` is MD5 truncated to 8 characters).
+  - JWT examples include the required `TLS_ENABLED` and recommend `OIDC_ALLOWED_DATABASES`.
+  - TLS docs recommend `sslmode=verify-full`, never `require`.
+- Documented settings that were missing: `PORTKEY_CA_CERT_PATH` (a missing file switches analysis off with only a warning), `LOG_FORMAT`, `VALKEY_CACHE_NAME` (required with `VALKEY_IAM_AUTH`), `REPORTER_RETENTION_DAYS`, and that metrics need `REPORTER_TYPE=postgres`.
+- `docs/authentication.md` rewritten to describe the implemented password and Keycloak/OIDC JWT authentication. CONTRIBUTING.md rewritten for this Go repository.
+- `.env.example` sets `VALKEY_CLUSTER_MODE=false` for the standalone compose Valkey. Before, the proxy fell back to an in-memory cache.
+- Removed references to files that do not exist (`CODE_REVIEW.md`, `test_queries*.sh`, `.env.test`).
+- Corrections to earlier entries:
+  - 1.3.0: TCP keepalives are now 10 s idle, 10 s interval, 9 probes.
+  - 1.3.0: the BDD suite has no mock LLM. Scenarios not tagged `@real-bedrock` run with analysis off.
+  - 1.4.0: the model ID is read from `PORTKEY_MODEL_ID`, not `BEDROCK_MODEL_ID`.
+
+### Changed
+- `VERSION` is 1.7.0 (it still said 1.5.0 after the 1.6.0 release).
+- CI actions updated and still pinned by commit SHA: `actions/checkout` v7.0.1, `actions/setup-go` v7.1.0, `actions/upload-artifact` v7.0.2, `codecov/codecov-action` v7.1.1.
+- The golangci-lint `.deb` download in CI is checked against a pinned SHA-256.
+- docker-compose and CI service images pinned to patch versions with digests: `postgres:16.16-alpine3.25` and `valkey/valkey:8.1.13-alpine3.25`. CI used `postgres:16` and `valkey/valkey:7`.
+- Go dependencies updated: pgx 5.13.0, pg_query_go 6.2.5, go-redis 9.24.1, golang-jwt 5.4.0, godog 0.16.0, migrate 4.20.1, miniredis 2.41.0, AWS SDK v2 1.49.1, x/time 0.16.0 and protobuf 1.36.12. govulncheck reports nothing.
+
+---
+
 ## [1.6.0] - 2026-12-10
 
 ### Security

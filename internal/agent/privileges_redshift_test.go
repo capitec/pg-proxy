@@ -28,6 +28,9 @@ func (f *fakeGrants) ask(_ context.Context, q string) (bool, error) {
 		return false, err
 	}
 	v, ok := f.answers[q]
+	if !ok && strings.HasPrefix(q, redshiftUntrustedCodeSQL[:30]) {
+		return false, nil // no untrusted functions or views unless a test says so
+	}
 	if !ok {
 		return false, &pgconn.PgError{Code: "42P01", Message: "relation does not exist"}
 	}

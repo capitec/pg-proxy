@@ -38,6 +38,7 @@ func redshiftLiveDB(t *testing.T) *sql.DB {
 	teardown := func() {
 		for _, s := range []string{
 			`DROP SCHEMA IF EXISTS pgproxy_it CASCADE`,
+			`DROP FUNCTION pgproxy_it_f(int)`,
 			`DROP USER IF EXISTS ` + rsAnalyst,
 		} {
 			_, _ = db.ExecContext(context.Background(), s)
@@ -98,6 +99,50 @@ func TestRedshiftLive_Access(t *testing.T) {
 	q := newRedshiftAccess(db, "x' OR 'a'='a")
 	if v, err := q.tableLevel(ctx, `"pgproxy_it"."t_hidden"`); v {
 		t.Errorf("quoted role name saw t_hidden (err %v)", err)
+	}
+}
+
+// codeTrusted refuses EXPLAIN of a statement naming a function or view owned
+// by a non-superuser other than the service account, and allows one the
+// service account (a superuser here) owns.
+func TestRedshiftLive_CodeTrusted(t *testing.T) {
+	db := redshiftLiveDB(t)
+	ctx := t.Context()
+	for _, s := range []string{
+		`CREATE FUNCTION pgproxy_it_f(int) RETURNS int IMMUTABLE AS 'SELECT $1 + 1' LANGUAGE sql`,
+		`CREATE VIEW pgproxy_it.v_open AS SELECT id FROM pgproxy_it.t_open`,
+	} {
+		if _, err := db.ExecContext(ctx, s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), `DROP FUNCTION pgproxy_it_f(int)`) })
+	a := newRedshiftAccess(db, rsAnalyst)
+	queries := []string{
+		"SELECT pgproxy_it_f(id) FROM pgproxy_it.t_open",
+		"SELECT * FROM pgproxy_it.v_open",
+		"SELECT APPROXIMATE COUNT(DISTINCT id) FROM pgproxy_it.v_open",
+	}
+	for _, q := range queries {
+		if err := a.codeTrusted(ctx, q); err != nil {
+			t.Errorf("owned by the service account: %s: %v", q, err)
+		}
+	}
+	for _, s := range []string{
+		`ALTER FUNCTION pgproxy_it_f(int) OWNER TO ` + rsAnalyst,
+		`ALTER TABLE pgproxy_it.v_open OWNER TO ` + rsAnalyst,
+	} {
+		if _, err := db.ExecContext(ctx, s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	for _, q := range queries {
+		if err := a.codeTrusted(ctx, q); !errors.Is(err, errUntrustedCode) {
+			t.Errorf("owned by %s: %s: err = %v, want refused", rsAnalyst, q, err)
+		}
+	}
+	if err := a.codeTrusted(ctx, "SELECT count(*) FROM pgproxy_it.t_open"); err != nil {
+		t.Errorf("built-in function: %v", err)
 	}
 }
 

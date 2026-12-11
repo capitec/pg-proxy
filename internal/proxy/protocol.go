@@ -13,7 +13,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgproto3"
-	pg_query "github.com/pganalyze/pg_query_go/v6"
 )
 
 // PostgreSQL protocol constants
@@ -48,7 +47,12 @@ func sanitizeAppNameValue(s string) string {
 // string check here is exactly what used to let "SELECT ... -- pg_catalog" or
 // "SET x=1; SELECT ..." skip analysis.
 func shouldSkipAnalysis(query string) bool {
-	qc, ok := classifyQuery(query)
+	return newParsedQuery(query).skipAnalysis()
+}
+
+// skipAnalysis is shouldSkipAnalysis for pq.
+func (pq *parsedQuery) skipAnalysis() bool {
+	qc, ok := pq.classify()
 	if !ok {
 		return false
 	}
@@ -59,18 +63,28 @@ func shouldSkipAnalysis(query string) bool {
 // data-modifying CTEs, multi-statement strings, MERGE, CALL and DO. Functions
 // with side effects called from a SELECT are not detectable here.
 func isWriteQuery(query string) bool {
-	if qc, ok := classifyQuery(query); ok {
+	return newParsedQuery(query).isWrite()
+}
+
+// isWrite is isWriteQuery for pq.
+func (pq *parsedQuery) isWrite() bool {
+	if qc, ok := pq.classify(); ok {
 		return qc.write
 	}
-	return isWriteQueryPrefix(query)
+	return isWriteQueryPrefix(pq.sql)
 }
 
 // isTransactionQuery returns true if any statement is transaction control.
 func isTransactionQuery(query string) bool {
-	if qc, ok := classifyQuery(query); ok {
+	return newParsedQuery(query).isTransaction()
+}
+
+// isTransaction is isTransactionQuery for pq.
+func (pq *parsedQuery) isTransaction() bool {
+	if qc, ok := pq.classify(); ok {
 		return qc.transaction
 	}
-	return isTransactionQueryPrefix(query)
+	return isTransactionQueryPrefix(pq.sql)
 }
 
 // isWriteQueryPrefix is the keyword check used only when the query cannot be parsed.
@@ -101,13 +115,21 @@ func isTransactionQueryPrefix(query string) bool {
 // constants with placeholders so structurally identical queries match regardless
 // of whitespace differences or different literal values.
 func fingerprintQuery(query string) string {
+	return newParsedQuery(query).fingerprint()
+}
+
+// fingerprint is fingerprintQuery for pq.
+func (pq *parsedQuery) fingerprint() string {
+	if pq.fp != "" {
+		return pq.fp
+	}
 	// Try to normalize using pg_query_go for proper SQL parsing
-	normalized, err := pg_query.Normalize(query)
+	normalized, err := pq.normalized()
 	if err != nil {
 		// Fallback to simple regex-based normalization if parsing fails
 		// This handles cases where the query might be invalid SQL but still executable
 		slog.Debug("pg_query normalization failed, using fallback", "error", err)
-		normalized = fallbackFingerprintQuery(query)
+		normalized = fallbackFingerprintQuery(pq.sql)
 	} else {
 		// pg_query.Normalize() preserves whitespace and case, so we need additional normalization
 		// Collapse all whitespace (spaces, tabs, newlines) into single spaces
@@ -125,7 +147,8 @@ func fingerprintQuery(query string) string {
 
 	// Hash the normalized query
 	hash := sha256.Sum256([]byte(normalized))
-	return hex.EncodeToString(hash[:16]) // Use first 16 bytes (32 hex chars)
+	pq.fp = hex.EncodeToString(hash[:16]) // Use first 16 bytes (32 hex chars)
+	return pq.fp
 }
 
 // approvalCacheKey is the key an approval is cached under. It is scoped to the
@@ -146,13 +169,18 @@ func fingerprintQuery(query string) string {
 // being read: "v2:" was keyed by the coarse fingerprint, and "v3:" left out
 // the arguments of functions in the select list.
 func approvalCacheKey(database, query string) string {
-	material := strings.TrimSpace(query)
-	if normalized, err := pg_query.Normalize(query); err == nil {
+	return newParsedQuery(query).approvalCacheKey(database)
+}
+
+// approvalCacheKey is approvalCacheKey for pq.
+func (pq *parsedQuery) approvalCacheKey(database string) string {
+	material := strings.TrimSpace(pq.sql)
+	if normalized, err := pq.normalized(); err == nil {
 		material = normalizeInClauses(strings.TrimSpace(normalized))
-		if lits, err := approvalKeyLiterals(query); err == nil {
-			material += "\x00" + strings.Join(lits, "\x00")
+		if w, err := pq.keyWalk(); err == nil {
+			material += "\x00" + strings.Join(w.literals, "\x00")
 		} else {
-			material = strings.TrimSpace(query)
+			material = strings.TrimSpace(pq.sql)
 		}
 	}
 	h := sha256.Sum256([]byte("v4\x00" + database + "\x00" + material))
@@ -168,7 +196,7 @@ func approvalCacheKey(database, query string) string {
 // Parameters ($1) are not values here: a prepared statement's LIMIT $1 is
 // bound later. approvalKeyParams finds those, so they can be analysed at Bind.
 func approvalKeyLiterals(query string) ([]string, error) {
-	w, err := walkApprovalKey(query)
+	w, err := newParsedQuery(query).keyWalk()
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +218,12 @@ type keyParam struct {
 // approvalKeyLiterals records constants from. A query that does not parse
 // has none.
 func approvalKeyParams(query string) []keyParam {
-	w, err := walkApprovalKey(query)
+	return newParsedQuery(query).keyParams()
+}
+
+// keyParams is approvalKeyParams for pq.
+func (pq *parsedQuery) keyParams() []keyParam {
+	w, err := pq.keyWalk()
 	if err != nil {
 		return nil
 	}
@@ -202,20 +235,20 @@ type keyWalk struct {
 	params   []keyParam
 }
 
-func walkApprovalKey(query string) (*keyWalk, error) {
-	tree, err := pg_query.ParseToJSON(query)
-	if err != nil {
-		return nil, err
+// keyWalk walks pq's JSON tree for approvalKeyLiterals and
+// approvalKeyParams. The result is shared: callers must not modify it.
+func (pq *parsedQuery) keyWalk() (*keyWalk, error) {
+	if !pq.keyDone {
+		pq.keyDone = true
+		root, err := pq.json()
+		if err != nil {
+			pq.keyErr = err
+		} else {
+			pq.key = &keyWalk{}
+			pq.key.walk(root, false, false)
+		}
 	}
-	dec := json.NewDecoder(strings.NewReader(tree))
-	dec.UseNumber()
-	var root any
-	if err := dec.Decode(&root); err != nil {
-		return nil, err
-	}
-	w := &keyWalk{}
-	w.walk(root, false, false)
-	return w, nil
+	return pq.key, pq.keyErr
 }
 
 // walk visits a pg_query JSON tree in sorted-key order and records every
@@ -681,6 +714,27 @@ var jwtForwardedStartupParams = map[string]bool{
 	"search_path":        true,
 }
 
+// sessionParams returns the ordinary session parameters among a client's
+// startup parameters (jwtForwardedStartupParams, without user and
+// database), keyed by lower-case name. Of two spellings of one name the
+// lexically first wins, so the choice does not depend on map order.
+func sessionParams(options map[string]string, dropSearchPath bool) map[string]string {
+	out := map[string]string{}
+	chosen := map[string]string{}
+	for key, val := range options {
+		lk := strings.ToLower(key)
+		if lk == "user" || lk == "database" || !jwtForwardedStartupParams[lk] || (dropSearchPath && lk == "search_path") {
+			continue
+		}
+		if prev, ok := chosen[lk]; ok && prev < key {
+			continue
+		}
+		chosen[lk] = key
+		out[lk] = val
+	}
+	return out
+}
+
 // replaceStartupCredentials replaces the user and database in a startup message with backend credentials.
 // Also injects the JWT user's email into application_name for audit visibility.
 // This is used with JWT auth where clients authenticate with tokens but the proxy connects to the backend with service account credentials.
@@ -728,16 +782,18 @@ func replaceStartupCredentials(body []byte, backendUser, backendDatabase, jwtEma
 		}
 	}
 
-	// Forward only ordinary session parameters. Everything else the client
-	// sends (replication, options="-c ...", protocol extensions) would run
-	// with the shared service account's rights, so it is dropped.
-	for key := range params.Options {
-		lk := strings.ToLower(key)
-		if !jwtForwardedStartupParams[lk] || (dropSearchPath && lk == "search_path") {
-			slog.Debug("dropping startup parameter in JWT mode", "param", key)
-			delete(params.Options, key)
-		}
+	// Forward only ordinary session parameters, under their lower-case
+	// names. Everything else the client sends (replication, options="-c
+	// ...", protocol extensions) would run with the shared service account's
+	// rights, so it is dropped. Postgres matches parameter names without
+	// case and the last one wins, so a client's APPLICATION_NAME must not
+	// travel next to the proxy's application_name.
+	forwarded := sessionParams(params.Options, dropSearchPath)
+	forwarded["user"] = params.Options["user"]
+	if db, ok := params.Options["database"]; ok {
+		forwarded["database"] = db
 	}
+	params.Options = forwarded
 
 	// Set application_name to JWT user (prefixed for audit trail)
 	appName := "jwt:" + sanitizeAppNameValue(jwtEmail)

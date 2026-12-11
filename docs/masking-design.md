@@ -323,14 +323,18 @@ The masking system is implemented in `internal/masking/`:
 
 | File | Purpose |
 |------|---------|
-| `config_v2.go` | Table-centric configuration loading and validation |
+| `config.go` | Table-centric configuration loading and validation |
 | `metadata.go` | MaskingMetadata builder that combines config + schema |
-| `rewriter_v2.go` | Deterministic query rewriter for known tables |
-| `agent_v2.go` | LLM agent for unknown tables (hybrid path) |
-| `service_v2.go` | Main service orchestrating fast/hybrid paths |
+| `rewriter.go`, `rewriter_ast.go` | Deterministic query rewriter (AST-based) for known tables |
+| `sensitivity.go` | Name resolution and sensitivity analysis used by the AST rewriter |
+| `agent.go` | LLM agent for unknown tables (hybrid path) |
+| `service.go` | Main service orchestrating fast/hybrid paths |
 | `expressions.go` | PostgreSQL masking expression generators |
 | `parser.go` | SQL parser using pg_query_go |
-| `cache.go` | Rewrite result caching (Redis/memory) |
+| `cache.go` | Rewrite result cache (in memory only) |
+| `metadata_cache.go` | Table column metadata cache (Valkey or memory) |
+| `inference_cache.go` | LLM inference result cache (Valkey or memory) |
+| `generator.go`, `generator_writer.go` | Config generator mode |
 
 ## Quick Start
 

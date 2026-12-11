@@ -51,81 +51,60 @@ A vulnerability is a security-related risk associated with *any part* of the pro
 
 <h3 id="branches">🌱 Branches</h3>
 
-- `develop` - Default branch for all feature development and Pull Requests.
-- `main` - Stable branch for all periodic releases.
+- `main` - Stable branch for releases. Pull Requests target `main`.
+- Work on a topic branch (`fix/...`, `feat/...`) created from `main`.
 
 <h3 id="dependencies">🔒 Dependencies</h3>
 
-* Python (>= 3.8)
-* `pip` for package management. Use `pip install -r requirements/all.txt` to install dependencies.
-* Optional: Set up your environment using `conda`, `virtualenv`, or another method. Refer to [Python virtual environments](https://docs.python.org/3/tutorial/venv.html) for guidance.
+* Go, at the version in `go.mod` (`go 1.26.0`, toolchain `go1.27.5`; CI uses 1.27.5).
+* A C compiler: `pg_query_go` uses cgo, and so does `go test -race`.
+* Docker with Compose, for the PostgreSQL and Valkey containers the BDD tests use.
+* [golangci-lint](https://golangci-lint.run/) 2.16.0 (the version CI pins).
 
 <h3 id="project-setup">📦 Project Setup</h3>
 
-1. [Fork](https://github.com/capitec/pg-proxy/fork) the repository and create a branch from `develop`.
-2. Clone the forked repo, checkout your branch, and install the dependencies with `pip install -r requirements/all.txt`.
-3. Run tests using `pytest` to ensure everything is working correctly.
+1. [Fork](https://github.com/capitec/pg-proxy/fork) the repository and create a branch from `main`.
+2. `cp .env.example .env` and adjust it if you want to run the proxy locally.
+3. `make build` builds `pgproxy`, `loadgen` and `valkey-token`.
+4. `make test` starts the test containers and runs the unit and BDD tests.
 
 <h3 id="directory-structure">📂 Directory Structure</h3>
 
-When contributing, please note the following key files and directories:
-├── docker
-│ ├── Dockerfile
-├── docs
-│ ├── index.rst
-│ ├── ...
-├── requirements
-│ ├── all.txt
-│ ├── ...
-├── spockflow
-│ ├── components
-│ │ ├── scorecard
-│ │ ├── tree
-│ │ ├── dtable
-│ ├── inference
-│ ├── ...
-├── core.py
-├── exceptions.py
-├── nodes.py
-├── tests
-│ ├── test_example.py
-│ ├── ...
-
-
-* `docker` - Contains all files related to Docker images.
-* `docs` - Documentation files.
-* `requirements` - Directory containing `.txt` files for different optional requirements.
-* `spockflow/components` - Contains all components for the Hamilton DAG, including:
-  * `scorecard` - For scorecards.
-  * `tree` - For decision trees.
-  * `dtable` - For decision tables.
-* `spockflow/inference` - Files needed to serve the module as a live endpoint.
-* `core.py` - Contains code to inject components into the Hamilton DAG.
-* `exceptions.py` - Base for exceptions produced by various components.
-* `nodes.py` - Core module for all components.
-* `tests` - Contains unit tests for the project.
-
-<h3 id="naming-conventions">🏷 Naming Conventions</h3>
-
-- ✅ **Do** follow PEP 8 for naming conventions.
-- ✅ **Do** use descriptive names for files and modules.
-- ✅ **Do** name Python classes in `CamelCase` and functions in `snake_case`.
+* `cmd/pgproxy` - The proxy binary.
+* `cmd/loadgen`, `cmd/valkey-token` - Load generator and ElastiCache IAM token tool.
+* `internal/proxy` - Wire protocol handling, query interception and the three modes.
+* `internal/agent` - The AI analysis agent and its tools (LLM via the Portkey gateway).
+* `internal/auth` - JWT/OIDC verification.
+* `internal/masking` - AST-based data masking.
+* `internal/cache`, `internal/metadata` - Approval and catalog caches (Valkey or in memory).
+* `internal/reporter` - `query_issues` and `query_metrics` reporting.
+* `internal/config` - Environment variable parsing and validation.
+* `migrations` - Reporter database migrations (applied automatically).
+* `tests` - godog (Cucumber) BDD tests: `features/`, `steps/`, `support/`.
+* `docs` - Design and operations documents.
 
 <h3 id="code-quality">🔍 Code Quality</h3>
 
-- ✅ **Do** adhere to PEP 8 style guidelines.
-- ✅ **Do** use `black` for automatic code formatting.
+- ✅ **Do** format with `gofmt`/`goimports` (enforced by golangci-lint).
+- ✅ **Do** run `golangci-lint run` with the repo's `.golangci.yml`. Fix findings, or suppress one at the line with `//nolint:<linter> // reason`; do not disable linters.
+- ✅ **Do** run `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...` after changing dependencies.
+- ✅ **Do** update the docs and `.env.example` when you add or change a setting, and add a line under `[Unreleased]` in `CHANGELOG.md`.
 
 <h3 id="testing">🧪 Testing</h3>
 
-- ✅ **Do** write tests using `pytest`.
-- ✅ **Do** ensure all tests pass before submitting a Pull Request.
+- `make test-unit` - unit tests with `-race` (no containers needed).
+- `make test-bdd` - BDD tests, excluding `@real-bedrock` (starts the containers).
+- `make test` - both of the above.
+- `make test-all` - also the live-LLM `@real-bedrock` scenarios (needs `PORTKEY_*` settings; costs money).
+- Some agent tests also run against PostgreSQL when `PGPROXY_TEST_PG_URL` is set, e.g. `postgres://testuser:testpass@127.0.0.1:5433/testdb?sslmode=disable`.
+
+- ✅ **Do** add a unit test, and a BDD scenario for behaviour visible on the wire.
+- ✅ **Do** ensure all tests and the linter pass before submitting a Pull Request.
 
 ## 5. Pull Requests
 
-- ✅ **Do** ensure your branch is up to date with the `develop` branch.
-- ✅ **Do** ensure there are no conflicts with the `develop` branch.
-- ✅ **Do** make sure all tests pass and code is formatted using `black`.
+- ✅ **Do** ensure your branch is up to date with `main` and has no conflicts.
+- ✅ **Do** make sure CI passes: lint, unit tests, govulncheck, integration tests and builds.
 - ✅ **Do** provide a clear description of the changes and the purpose of the Pull Request.
 
 > **TIP:** Make sure to review the existing codebase and follow the conventions used throughout the project.

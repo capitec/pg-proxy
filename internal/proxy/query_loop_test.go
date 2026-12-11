@@ -57,6 +57,11 @@ func serveRecordingBackend(conn net.Conn, status byte, tag string) *recordingBac
 				b.add("E")
 			case *pgproto3.FunctionCall:
 				b.add("F")
+			case *pgproto3.Describe:
+				// A sentinel (see replyOrder) is answered, not recorded.
+				if r := sentinelReply(v); r != nil {
+					_, _ = conn.Write(r)
+				}
 			case *pgproto3.Sync:
 				b.add("S")
 				_, _ = conn.Write(regMsg(&pgproto3.ReadyForQuery{TxStatus: status}))
@@ -70,12 +75,12 @@ func serveRecordingBackend(conn net.Conn, status byte, tag string) *recordingBac
 
 // pgClient reads backend messages on the client side of a session.
 type pgClient struct {
-	t    *testing.T
+	t    testing.TB
 	conn net.Conn
 	fe   *pgproto3.Frontend
 }
 
-func newPGClient(t *testing.T, conn net.Conn) *pgClient {
+func newPGClient(t testing.TB, conn net.Conn) *pgClient {
 	return &pgClient{t: t, conn: conn, fe: pgproto3.NewFrontend(conn, conn)}
 }
 
@@ -127,7 +132,7 @@ type session struct {
 
 // startQueryPhase runs the query phase (blocking or shunt, per p.mode)
 // between a test client and a recording fast backend.
-func startQueryPhase(t *testing.T, p *Proxy, status byte) *session {
+func startQueryPhase(t testing.TB, p *Proxy, status byte) *session {
 	t.Helper()
 	proxyClient, peerClient := regTCPPair(t)
 	proxyServer, peerServer := regTCPPair(t)
@@ -147,7 +152,7 @@ func startQueryPhase(t *testing.T, p *Proxy, status byte) *session {
 	return s
 }
 
-func (s *session) terminate(t *testing.T) {
+func (s *session) terminate(t testing.TB) {
 	t.Helper()
 	s.client.send(&pgproto3.Terminate{})
 	select {
@@ -326,7 +331,7 @@ func TestShuntQueryPhase_MaskingFailureAndFailClosed(t *testing.T) {
 
 // shuntNode is a fake shunt Postgres: it authenticates with auth, then
 // answers SET ROLE and queries, recording them.
-func startShuntNode(t *testing.T, auth []byte) (string, *recordingBackend) {
+func startShuntNode(t testing.TB, auth []byte) (string, *recordingBackend) {
 	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -362,6 +367,10 @@ func startShuntNode(t *testing.T, auth []byte) (string, *recordingBackend) {
 					m, err := be.Receive()
 					if err != nil {
 						return
+					}
+					if _, ok := m.(*pgproto3.Sync); ok {
+						_, _ = c.Write(regMsg(&pgproto3.ReadyForQuery{TxStatus: 'I'}))
+						continue
 					}
 					q, ok := m.(*pgproto3.Query)
 					if !ok {

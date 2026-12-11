@@ -26,6 +26,27 @@ const DefaultMaxCachedDatabases = 1000
 // from the caller that started them, because other callers share the result.
 const metadataLoadTimeout = 30 * time.Second
 
+// After a database's metadata fails to load, further loads are refused for
+// a backoff that starts at loadBackoffMin and doubles up to loadBackoffMax.
+// Without it a catalog too large to load in metadataLoadTimeout was scanned
+// again by every analysis and every new connection's prewarm.
+const (
+	loadBackoffMin = 30 * time.Second
+	loadBackoffMax = 10 * time.Minute
+)
+
+// retireDelay is how long an evicted database's connection pool stays open
+// before it is closed. Analyses that started before the eviction hold the
+// cache and use its pool for tool calls; it outlasts the analysis timeout.
+const retireDelay = 2 * time.Minute
+
+// loadFailure is a database whose metadata load failed recently.
+type loadFailure struct {
+	until   time.Time
+	backoff time.Duration
+	err     error
+}
+
 // CachePool manages metadata caches for multiple databases
 // Each database gets its own cache and database connection
 type CachePool struct {
@@ -47,6 +68,15 @@ type CachePool struct {
 
 	// load creates a database's cache; tests replace it.
 	load func(ctx context.Context, dbName string) (*Cache, error)
+
+	// failures holds databases whose load failed, under mu.
+	failures               map[string]*loadFailure
+	backoffMin, backoffMax time.Duration
+
+	// retiring holds evicted connection pools until they are closed, under
+	// mu; retireAfter is retireDelay (tests shorten it).
+	retiring    map[*sql.DB]*time.Timer
+	retireAfter time.Duration
 }
 
 // PoolOptions holds configuration for the cache pool
@@ -69,6 +99,11 @@ func NewCachePool(baseConnString string, opts *PoolOptions) *CachePool {
 		baseConnString: baseConnString,
 		cacheTTL:       config.DefaultMetadataCacheTTL,
 		maxDatabases:   DefaultMaxCachedDatabases,
+		failures:       make(map[string]*loadFailure),
+		backoffMin:     loadBackoffMin,
+		backoffMax:     loadBackoffMax,
+		retiring:       make(map[*sql.DB]*time.Timer),
+		retireAfter:    retireDelay,
 	}
 	pool.load = pool.loadCache
 
@@ -120,6 +155,10 @@ func (p *CachePool) GetCacheForDatabase(ctx context.Context, dbName string) (*Ca
 		return cache, nil
 	}
 
+	if err := p.backingOff(dbName); err != nil {
+		return nil, err
+	}
+
 	// Slow path: load once per database, without holding p.mu, so a slow or
 	// unreachable database never blocks lookups for the others.
 	ch := p.loads.DoChan(dbName, func() (any, error) {
@@ -133,6 +172,7 @@ func (p *CachePool) GetCacheForDatabase(ctx context.Context, dbName string) (*Ca
 		defer cancel()
 		c, err := p.load(loadCtx, dbName)
 		if err != nil {
+			p.loadFailed(dbName, err)
 			return nil, err
 		}
 		p.store(dbName, c)
@@ -151,6 +191,53 @@ func (p *CachePool) GetCacheForDatabase(ctx context.Context, dbName string) (*Ca
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// backingOff returns an error while dbName is in its backoff after a failed
+// load.
+func (p *CachePool) backingOff(dbName string) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	f, ok := p.failures[dbName]
+	if !ok || !time.Now().Before(f.until) {
+		return nil
+	}
+	return fmt.Errorf("metadata for database %s is not loaded: last load failed, next attempt in %s: %w",
+		dbName, time.Until(f.until).Round(time.Second), f.err)
+}
+
+// loadFailed starts or lengthens dbName's backoff, and retires the
+// connection pool opened for the load: no cache refers to it.
+func (p *CachePool) loadFailed(dbName string, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	backoff := p.backoffMin
+	if f, ok := p.failures[dbName]; ok {
+		backoff = min(f.backoff*2, p.backoffMax)
+	}
+	p.failures[dbName] = &loadFailure{until: time.Now().Add(backoff), backoff: backoff, err: err}
+	if _, cached := p.caches[dbName]; !cached {
+		if conn, ok := p.connections[dbName]; ok {
+			delete(p.connections, dbName)
+			p.retireLocked(conn)
+		}
+	}
+	slog.Warn("metadata load failed; not retrying during backoff",
+		"database", dbName, "backoff", backoff, "error", err)
+}
+
+// retireLocked closes conn after retireAfter, so analyses still using it can
+// finish. p.mu must be held.
+func (p *CachePool) retireLocked(conn *sql.DB) {
+	if _, ok := p.retiring[conn]; ok {
+		return
+	}
+	p.retiring[conn] = time.AfterFunc(p.retireAfter, func() {
+		p.mu.Lock()
+		delete(p.retiring, conn)
+		p.mu.Unlock()
+		_ = conn.Close()
+	})
 }
 
 // refreshShared runs one synchronous refresh per database at a time and
@@ -175,7 +262,7 @@ func (p *CachePool) store(dbName string, cache *Cache) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	var toClose []*sql.DB
+	delete(p.failures, dbName)
 	for len(p.caches) >= p.maxDatabases {
 		oldest, oldestAt := "", int64(0)
 		for name, at := range p.lastUsed {
@@ -189,7 +276,8 @@ func (p *CachePool) store(dbName string, cache *Cache) {
 		delete(p.caches, oldest)
 		delete(p.lastUsed, oldest)
 		if conn, ok := p.connections[oldest]; ok {
-			toClose = append(toClose, conn)
+			// Analyses that hold the evicted cache still use its pool.
+			p.retireLocked(conn)
 			delete(p.connections, oldest)
 		}
 		slog.Info("evicted least recently used metadata cache", "database", oldest, "max_databases", p.maxDatabases)
@@ -206,11 +294,6 @@ func (p *CachePool) store(dbName string, cache *Cache) {
 		"indexes", cache.countIndexes(),
 		"total_cached_databases", len(p.caches),
 	)
-
-	// sql.DB.Close waits for queries already running; do it off the lock.
-	for _, conn := range toClose {
-		go func(c *sql.DB) { _ = c.Close() }(conn)
-	}
 }
 
 // loadCache connects to dbName and loads its metadata (from Valkey when cached).
@@ -264,13 +347,14 @@ func (p *CachePool) getConnectionForDatabase(ctx context.Context, dbName string)
 		if err := conn.PingContext(ctx); err == nil {
 			return conn, nil
 		}
-		// Connection is dead, remove it
+		// Connection is dead, remove it. It is closed later, not now: an
+		// analysis holding the current cache may still be using it.
 		slog.Warn("database connection died, recreating", "database", dbName)
-		_ = conn.Close()
 		p.mu.Lock()
 		if p.connections[dbName] == conn {
 			delete(p.connections, dbName)
 		}
+		p.retireLocked(conn)
 		p.mu.Unlock()
 	}
 
@@ -410,7 +494,15 @@ func (p *CachePool) Close() error {
 		}
 	}
 
+	for conn, timer := range p.retiring {
+		if timer.Stop() {
+			_ = conn.Close()
+		}
+	}
+
 	// Clear maps
+	p.retiring = make(map[*sql.DB]*time.Timer)
+	p.failures = make(map[string]*loadFailure)
 	p.caches = make(map[string]*Cache)
 	p.lastUsed = make(map[string]*atomic.Int64)
 	p.connections = make(map[string]*sql.DB)

@@ -9,10 +9,10 @@ PGProxy tracks comprehensive performance metrics for all queries in a separate `
 - **LLM Analysis Latency** - Time spent in Claude AI analysis
 - **Backend Latency** - Time for PostgreSQL to start responding
 - **Total End-to-End Latency** - Complete request-to-response time
-- **Query Outcomes** - Success, errors, timeouts, blocked queries
+- **Query Outcomes** - Success, errors, blocked queries
 
 The metrics system is **separate from issue reporting** (`query_issues` table), allowing:
-- Independent retention policies
+- Separate tables (note: the built-in `REPORTER_RETENTION_DAYS` applies one value to both)
 - Async metrics collection without blocking
 - Different access patterns optimized for time-series analysis
 
@@ -74,7 +74,7 @@ CREATE TABLE query_metrics (
 
     -- Query identification
     fingerprint VARCHAR(64) NOT NULL,      -- Normalized query hash (joins with query_issues)
-    query_text TEXT,                       -- Optional: full query for reference
+    query_text TEXT,                       -- Fingerprint by default; full text only with STORE_RAW_QUERY=true
 
     -- Context
     database_name VARCHAR(255),
@@ -88,7 +88,7 @@ CREATE TABLE query_metrics (
 
     -- Additional metrics
     rows_returned BIGINT,                  -- Number of rows returned (if available)
-    query_status VARCHAR(20),              -- success, error, timeout, blocked
+    query_status VARCHAR(20),              -- success, error, blocked ('timeout' is never written)
     error_message TEXT                     -- If query failed
 );
 ```
@@ -182,7 +182,21 @@ func main() {
 
 ### Environment Variables
 
-No additional environment variables needed - metrics use the same reporter database connection.
+Metrics are recorded **only with `REPORTER_TYPE=postgres`**. The default,
+`REPORTER_TYPE=log`, disables them (startup logs "metrics reporter disabled").
+They use the same database as issue reporting:
+
+```bash
+REPORTER_TYPE=postgres
+REPORTER_DB_URL=postgres://user:pass@reporter-host:5432/reports?sslmode=verify-full
+# Optional: show full query text instead of the fingerprint in query_text
+# STORE_RAW_QUERY=true
+# Optional: delete rows older than N days from both tables, checked hourly
+# REPORTER_RETENTION_DAYS=30
+```
+
+`query_text` previews in the examples below show the fingerprint (constants
+replaced) unless `STORE_RAW_QUERY=true`.
 
 ## Quick Reference: Which Table Should I Query?
 
@@ -639,7 +653,11 @@ ORDER BY execution_count DESC;
 
 ### 1. Retention Policies
 
-Set up automatic data retention:
+The proxy can do this itself: `REPORTER_RETENTION_DAYS=N` deletes rows older
+than N days from **both** `query_metrics` and `query_issues` (one value for
+both), at startup and then hourly. Default `0` keeps everything.
+
+For different periods per table, leave it at 0 and schedule your own deletes:
 
 ```sql
 -- Delete metrics older than 30 days
@@ -725,14 +743,14 @@ CREATE TABLE query_metrics_2025_02 PARTITION OF query_metrics_partitioned
 | **Purpose** | Performance tracking | Issue reporting & audit |
 | **Data Volume** | All queries | Only analyzed queries |
 | **Latency Fields** | ✅ Full (LLM, backend, total) | ❌ None - use join |
-| **Query Text** | Optional | Always included |
+| **Query Text** | Fingerprint (full text with `STORE_RAW_QUERY=true`) | Fingerprint (full text with `STORE_RAW_QUERY=true`) |
 | **AI Decision** | Via `query_status` | `approved`, `was_blocked` |
 | **Reason & Details** | ❌ | ✅ AI analysis reasoning |
 | **Suggested Fixes** | ❌ | ✅ |
 | **Severity** | ❌ | ✅ |
 | **Routing Info** | ❌ | ✅ `routed_to` (shunt mode) |
 | **Cache Hit** | ❌ | ✅ |
-| **Retention** | Short (7-30 days) | Long (90+ days) |
+| **Retention** | Suggested: short (7-30 days) | Suggested: long (90+ days); built-in `REPORTER_RETENTION_DAYS` is one value for both |
 | **Use Case** | Dashboards, time-series | Debugging, auditing |
 | **Join Key** | `fingerprint` | `fingerprint` |
 
@@ -828,8 +846,8 @@ This is expected behavior.
 If LLM latency is consistently high:
 
 1. Check cache hit rate
-2. Verify network connectivity to AWS Bedrock
-3. Consider increasing analysis timeout
+2. Verify network connectivity to the Portkey gateway (`PORTKEY_BASE_URL`)
+3. Note the analysis timeout is a fixed 60s constant, not configurable; on timeout the query follows `ANALYSIS_FAILURE_MODE` (default: allowed through)
 4. Review query complexity
 
 ```sql
