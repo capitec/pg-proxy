@@ -106,12 +106,22 @@ func (s *preparedSet) recordParse(name, query string) {
 	s.put(name, parsedStatement(query, nil))
 }
 
+// pgQueryTreeVersion is the parse-tree version of the linked libpg_query.
+// Deparse refuses a tree built here without it (pg_query_go 6.2.5 and later).
+var pgQueryTreeVersion = func() int32 {
+	r, err := pg_query.Parse("SELECT 1")
+	if err != nil {
+		return 0
+	}
+	return r.GetVersion()
+}()
+
 // sqlPrepared is the record of an SQL PREPARE. With analyseAtBind, a
 // statement whose LIMIT, OFFSET or function arguments are parameters is
 // analysed at each Bind of it, like one prepared with Parse.
 func sqlPrepared(ps *pg_query.PrepareStmt, analyseAtBind bool) *preparedSQL {
 	p := &preparedSQL{query: ps.GetQuery(), argTypes: ps.GetArgtypes()}
-	text, err := pg_query.Deparse(&pg_query.ParseResult{Stmts: []*pg_query.RawStmt{{Stmt: ps.GetQuery()}}})
+	text, err := pg_query.Deparse(&pg_query.ParseResult{Version: pgQueryTreeVersion, Stmts: []*pg_query.RawStmt{{Stmt: ps.GetQuery()}}})
 	if err != nil {
 		return p
 	}
