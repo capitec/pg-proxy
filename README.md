@@ -68,7 +68,8 @@ Key configuration options:
 | `LISTEN_ADDR` | Proxy listen address | `:5432` |
 | `HEALTH_CHECK_ADDR` | HTTP health check endpoint address | `:8080` |
 | `PG_BACKEND_URL` | Backend PostgreSQL URL | **required** |
-| `SHUNT_NODE_URL` | Slow node URL (required for shunt mode) | - |
+| `SHUNT_NODE_URL` | Slow node URL (required for shunt mode). The shunt session opens the client's database and runs `SET ROLE <client user>`, so the URL's role must be a member of each client role and the node must have the same database names | - |
+| `SHUNT_RUN_AS_SERVICE_ACCOUNT` | Run shunted queries as the `SHUNT_NODE_URL` role instead of the client's role (pre-1.7.0 behaviour; logs a warning) | `false` |
 | `PROXY_MODE` | `blocking`, `non-blocking`, or `shunt` | `blocking` |
 | `MASKING_ENABLED` | Enable data masking | `false` |
 | `MASKING_CONFIG_PATH` | Path to masking config. Empty = built-in defaults with no tables. Required by the config generator | - |
@@ -79,7 +80,8 @@ Key configuration options:
 | `OIDC_DISCOVERY_URL` | OIDC discovery endpoint URL | - |
 | `OIDC_ISSUER_OVERRIDE` | Override expected issuer claim (for EntraID) | - |
 | `OIDC_AUDIENCE` | Expected JWT audience (comma-separated). Required when `OIDC_AUTH=true` | - |
-| `OIDC_ALLOWED_ROLES` | Required roles (comma-separated, empty = no role check) | - |
+| `OIDC_ALLOWED_ROLES` | Required roles (comma-separated, empty = no role check, with a startup warning; `*` = any role) | - |
+| `OIDC_REQUIRE_ALLOWLISTS` | Refuse to start unless `OIDC_ALLOWED_ROLES` and `OIDC_ALLOWED_DATABASES` are set (use `*` to allow all explicitly) | `false` |
 | `OIDC_CERT_PATH` | Custom CA certificate for OIDC provider | - |
 | `TLS_ENABLED` | Enable TLS for client connections | `false` |
 | `TLS_CERT_PATH` | Path to TLS certificate | - |
@@ -135,6 +137,10 @@ Key configuration options:
 | `DATABASE_TYPE` | `postgresql` or `redshift` | `postgresql` |
 | `REDSHIFT_IAM_AUTH`, `REDSHIFT_IAM_USERNAME`, `REDSHIFT_AWS_REGION`, `REDSHIFT_CLUSTER_ID`, `REDSHIFT_DB_NAME`, `REDSHIFT_CREDENTIALS_DURATION`, `REDSHIFT_ASSUME_ROLE_*` | Redshift IAM credentials (see `.env.example`) | - |
 | `REQUIRE_BACKEND_TLS` | Refuse to start unless `PG_BACKEND_URL` uses `sslmode=verify-full` or `verify-ca` | `false` |
+| `BACKEND_AUTH_STRICT` | Refuse to send a cleartext or MD5 password to a backend or shunt node over TLS that does not verify the certificate, or MD5 without `ALLOW_MD5_AUTH` (otherwise a warning is logged once) | `false` |
+| `MAX_PREAUTH_CONNS` | Most connections that may be authenticating at once (0 = half the connection limit) | `0` |
+| `MAX_CONNS_PER_IP` | Most open connections per client IP (0 = no limit) | `0` |
+| `SHUTDOWN_DRAIN_TIMEOUT` | On SIGTERM, how long to wait for sessions to end before closing them | `25s` |
 | `REPORTER_TYPE` | `postgres`, `log` or `none`. Metrics (`query_metrics`) are only recorded with `postgres` | `log` |
 | `REPORTER_DB_URL` | Reporter database (migrations run automatically) | `PG_BACKEND_URL` |
 | `REPORTER_TABLE_NAME` | Issues table name | `query_issues` |

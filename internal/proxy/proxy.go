@@ -1279,7 +1279,7 @@ func (p *Proxy) authenticateClient(clientConn net.Conn) (AuthSession, []byte, []
 	// The token is a bearer credential: never ask for it over plaintext.
 	if !p.jwtTransportAllowed(clientConn) {
 		writeBestEffort(clientConn, createAuthErrorResponse("TLS is required for JWT authentication",
-			"Connect with sslmode=require (or stronger); the proxy will not accept a token over an unencrypted connection."))
+			"Connect with sslmode=verify-full; the proxy will not accept a token over an unencrypted connection."))
 		return nil, nil, nil, fmt.Errorf("refused JWT login over a non-TLS connection")
 	}
 

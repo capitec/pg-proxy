@@ -8,6 +8,38 @@ Docker image tags take the form `VERSION-BUILDNUMBER` (e.g. `1.3.0-42`).
 
 ## [Unreleased]
 
+---
+
+## [1.7.0] - 2026-12-11
+
+### Security
+- Shunt mode: a later Parse (even a refused write such as `DELETE`) could replace the SQL a kept prepared statement ran on the shunt node. The statement is now copied.
+- Shunted queries run as the client: on the client's database, with `SET ROLE <client user>` and its session `SET`s replayed. `RESET ROLE`, `DISCARD ALL` and role `set_config` are refused on the shunt node. `SHUNT_RUN_AS_SERVICE_ACCOUNT=true` keeps the old behaviour.
+- Queries that looked like system queries but are expensive (`generate_series`, `pg_sleep`, user functions, recursive CTEs, cross joins, user tables named `pg_*`) are analysed instead of skipped. FunctionCall messages are refused whenever analysis is on.
+- A re-Parse the backend rejected, or SQL `PREPARE` followed by a protocol Bind, no longer escapes bind-time analysis. Reusing a held statement name is refused (42P05).
+- EXPLAIN in the analysis tools no longer runs functions, operators, views or types a client could have created, as the service account. EXPLAIN needs table-level SELECT.
+- `EXPLAIN ANALYZE` is masked according to the statement it runs.
+- Startup parameter names are lower-cased and de-duplicated, so a case variant of `application_name` cannot spoof the audit identity.
+- Query values are stripped from the LLM's verdict when raw storage is off.
+- New strict options and startup warnings for permissive defaults: `BACKEND_AUTH_STRICT`, `OIDC_REQUIRE_ALLOWLISTS` (and `*` as explicit allow-all), warnings for unverified backend/shunt TLS.
+- Unauthenticated connections are limited (`MAX_PREAUTH_CONNS`, 10s to start up, optional `MAX_CONNS_PER_IP`). The JWT session cache is bounded.
+
+### Fixed
+- SCRAM logins over client TLS failed for libpq's default `channel_binding=prefer`; the channel-binding flag is rewritten only when PLUS was filtered.
+- A session could hang forever at teardown on a blocked backend write.
+- A refused Parse or Bind followed by Flush (no Sync) hung the client; refusals are answered at once.
+- CancelRequest is forwarded in JWT and `REQUIRE_CLIENT_TLS` modes, and reaches the shunt node.
+- The shunt node login supports SCRAM; a short MD5 request no longer waits for the startup deadline.
+- EXPLAIN tool: no more 60s deadlock of the 2-connection metadata pool; parameterised queries get a generic plan; mixed-case table sizes no longer read as 0.
+- A custom `REPORTER_TABLE_NAME` is created (or startup fails clearly).
+- SQL `PREPARE` lost bind-time analysis under pg_query_go 6.2.5 (deparse needs the tree version).
+
+### Performance and resources
+- Audit and metrics writes are queued and batched off the query path; the reporter pool is capped. Full queues drop and count.
+- Per-session statement records are capped by count and size, and failed Parses leave no record.
+- Failed metadata loads back off (30s doubling to 10 min). Evicted metadata pools close after 2 minutes. Column stats use a per-table index.
+- SIGTERM drains sessions (`SHUTDOWN_DRAIN_TIMEOUT`) and flushes queued reports.
+
 ### Documentation
 - Corrected about 90 statements in CLAUDE.md, README, `.env.example`, ARCHITECTURE and `docs/` that did not match the code. Among them:
   - Default max message size is 4 MiB, and the analysis timeout is 60s.

@@ -439,7 +439,7 @@ type Config struct {
 
 	// PortkeyModelID is the model identifier sent to the Portkey gateway.
 	// Use the Portkey virtual model alias format: "@<config-slug>/<model>"
-	// (e.g. "@plsear-prd/eu.anthropic.claude-sonnet-4-6")
+	// (e.g. "@plsear-prd/eu.anthropic.claude-sonnet-5-5")
 	PortkeyModelID string
 
 	// PortkeyCACertPath is the path to a custom CA certificate (PEM) used to verify
