@@ -8,6 +8,9 @@ Docker image tags take the form `VERSION-BUILDNUMBER` (e.g. `1.3.0-42`).
 
 ## [Unreleased]
 
+### Documentation
+- `docs/rollout-1.7.0.md`: how to upgrade a fleet from 1.6.0, with the settings to check first, canary order, what to watch and how to roll back.
+
 ---
 
 ## [1.7.0] - 2026-12-11
@@ -53,7 +56,7 @@ Docker image tags take the form `VERSION-BUILDNUMBER` (e.g. `1.3.0-42`).
   - The masking YAML examples now use the keys the loader reads (`name:`, `sensitive: true`, `first_n_chars` with `params: {n: ...}`, `settings.unknown_table_behavior`) and show the real outputs (`full` is `'***'`, `email` is `j***@e***.com`, `hash` is MD5 truncated to 8 characters).
   - JWT examples include the required `TLS_ENABLED` and recommend `OIDC_ALLOWED_DATABASES`.
   - TLS docs recommend `sslmode=verify-full`, never `require`.
-- Documented settings that were missing: `PORTKEY_CA_CERT_PATH` (a missing file switches analysis off with only a warning), `LOG_FORMAT`, `VALKEY_CACHE_NAME` (required with `VALKEY_IAM_AUTH`), `REPORTER_RETENTION_DAYS`, and that metrics need `REPORTER_TYPE=postgres`.
+- Documented settings that were missing: `PORTKEY_CA_CERT_PATH`, `LOG_FORMAT`, `VALKEY_CACHE_NAME` (required with `VALKEY_IAM_AUTH`), `REPORTER_RETENTION_DAYS`, and that metrics need `REPORTER_TYPE=postgres`.
 - `docs/authentication.md` rewritten to describe the implemented password and Keycloak/OIDC JWT authentication. CONTRIBUTING.md rewritten for this Go repository.
 - `.env.example` sets `VALKEY_CLUSTER_MODE=false` for the standalone compose Valkey. Before, the proxy fell back to an in-memory cache.
 - Removed references to files that do not exist (`CODE_REVIEW.md`, `test_queries*.sh`, `.env.test`).

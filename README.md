@@ -818,6 +818,7 @@ The proxy intercepts PostgreSQL wire protocol messages, analyzes/transforms quer
 - [docs/masking-design.md](docs/masking-design.md) - Data masking architecture
 - [docs/tls-design.md](docs/tls-design.md) - TLS implementation details
 - [docs/metrics-guide.md](docs/metrics-guide.md) - **Query performance metrics and monitoring**
+- [docs/rollout-1.7.0.md](docs/rollout-1.7.0.md) - Upgrading a fleet from 1.6.0 to 1.7.0
 
 ### Configuration Examples
 - [examples/masking_config.yaml](examples/masking_config.yaml) - Masking configuration
