@@ -69,11 +69,11 @@ func (p *Proxy) shuntRole(cc *connContext) string {
 // password mode, where the shunt session runs SET ROLE to the client's user:
 // the client would get the shunt account's privileges. On the fast node the
 // session is the client's own, so it may.
-func (p *Proxy) changesShuntRole(query string) bool {
+func (p *Proxy) changesShuntRole(pq *parsedQuery) bool {
 	if p.jwtMode() || p.shuntAsServiceAccount {
 		return false // JWT sessions: sessionPolicyRefusal
 	}
-	r, ok := classifySessionRisks(query)
+	r, ok := pq.sessionRisks()
 	return ok && r.changesRole
 }
 
@@ -254,6 +254,12 @@ func createSessionExpiredResponse() []byte {
 // sessionPolicyRefusal returns an ErrorResponse for a client message the
 // session policy forbids, or nil. It is checked before analysis and masking.
 func (p *Proxy) sessionPolicyRefusal(msg pgproto3.FrontendMessage) []byte {
+	return p.sessionPolicyRefusalParsed(msg, messageQuery(msg))
+}
+
+// sessionPolicyRefusalParsed is sessionPolicyRefusal with the message's
+// text already wrapped (messageQuery).
+func (p *Proxy) sessionPolicyRefusalParsed(msg pgproto3.FrontendMessage, pq *parsedQuery) []byte {
 	var query string
 	switch m := msg.(type) {
 	case *pgproto3.FunctionCall:
@@ -276,7 +282,7 @@ func (p *Proxy) sessionPolicyRefusal(msg pgproto3.FrontendMessage) []byte {
 	if !p.jwtMode() || query == "" {
 		return nil
 	}
-	r, ok := classifySessionRisks(query)
+	r, ok := pq.sessionRisks()
 	if !ok {
 		return nil // Postgres rejects what pg_query cannot parse
 	}

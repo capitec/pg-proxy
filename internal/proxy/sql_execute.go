@@ -93,9 +93,9 @@ func (s *preparedSet) clearNamed() {
 
 // parsedStatement is the record of a statement prepared with a Parse
 // message. bound is nil unless it is analysed at Bind.
-func parsedStatement(query string, bound *boundStatement) *preparedSQL {
-	p := &preparedSQL{bound: bound, size: len(query)}
-	if tree, err := pgParse(query); err == nil && len(tree.GetStmts()) == 1 {
+func parsedStatement(pq *parsedQuery, bound *boundStatement) *preparedSQL {
+	p := &preparedSQL{bound: bound, size: len(pq.sql)}
+	if tree, err := pq.protoTree(); err == nil && len(tree.GetStmts()) == 1 {
 		p.query = tree.GetStmts()[0].GetStmt()
 	}
 	return p
@@ -103,7 +103,7 @@ func parsedStatement(query string, bound *boundStatement) *preparedSQL {
 
 // recordParse keeps a statement prepared with a Parse message.
 func (s *preparedSet) recordParse(name, query string) {
-	s.put(name, parsedStatement(query, nil))
+	s.put(name, parsedStatement(newParsedQuery(query), nil))
 }
 
 // pgQueryTreeVersion is the parse-tree version of the linked libpg_query.
@@ -166,8 +166,15 @@ type preparedChange struct {
 
 // queryChanges returns one change per statement of query, in order; none
 // when query does not parse (Postgres then rejects it).
-func queryChanges(query string, analyseAtBind bool) []preparedChange {
-	tree, err := pgParse(query)
+//
+// A query with no PREPARE, DEALLOCATE or DISCARD gets none either, without
+// being parsed: one empty change per statement changes nothing, and every
+// caller treats it as it does none.
+func queryChanges(pq *parsedQuery, analyseAtBind bool) []preparedChange {
+	if !mayNameStatements(pq.sql) {
+		return nil
+	}
+	tree, err := pq.protoTree()
 	if err != nil {
 		return nil
 	}
@@ -207,7 +214,7 @@ func (s *preparedSet) applyChange(c preparedChange) {
 // applyQuery records what a Query sent to the server does to prepared
 // statements: PREPARE, DEALLOCATE, DEALLOCATE ALL and DISCARD ALL, in order.
 func (s *preparedSet) applyQuery(query string) {
-	changes := queryChanges(query, false)
+	changes := queryChanges(newParsedQuery(query), false)
 	for _, c := range changes {
 		s.applyChange(c)
 	}
@@ -238,8 +245,23 @@ func (s *preparedSet) apply(n *pg_query.Node) {
 // this session does not know. A statement prepared or deallocated earlier in
 // the same query counts from there on.
 func (s *preparedSet) expand(query string) (text string, expanded, complete bool) {
-	tree, err := pgParse(query)
+	return s.expandParsed(newParsedQuery(query))
+}
+
+// expandParsed is expand for pq. A query that cannot contain an EXECUTE is
+// returned as it is without being parsed, as expand would return it after
+// parsing. The rewrite is made on a copy of pq's shared tree.
+func (s *preparedSet) expandParsed(pq *parsedQuery) (text string, expanded, complete bool) {
+	query := pq.sql
+	if !mayNameStatements(query) {
+		return query, false, true
+	}
+	shared, err := pq.protoTree()
 	if err != nil {
+		return query, false, true
+	}
+	tree, ok := proto.Clone(shared).(*pg_query.ParseResult)
+	if !ok {
 		return query, false, true
 	}
 	cur := &preparedSet{m: make(map[string]*preparedSQL, len(s.m))}

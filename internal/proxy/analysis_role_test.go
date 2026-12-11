@@ -49,7 +49,7 @@ func TestAnalysisRoleCarriedAndCachedTextScoped(t *testing.T) {
 	mem := cache.NewMemoryApprovalCache()
 	p := New(Config{Mode: config.ModeBlocking, Analyzer: a, Cache: mem})
 
-	if ok, reason, _, _, _ := p.analyzeQuery("db", q, "", "alice", "alice"); ok || reason != "seq scan on orders_secret_idx" {
+	if ok, reason, _, _, _ := p.analyzeQueryUsing(p.cache, "db", q, "", "alice", "alice"); ok || reason != "seq scan on orders_secret_idx" {
 		t.Fatalf("first: ok=%v reason=%q", ok, reason)
 	}
 	if len(a.roles) != 1 || a.roles[0] != "alice" {
@@ -60,11 +60,11 @@ func TestAnalysisRoleCarriedAndCachedTextScoped(t *testing.T) {
 		t.Fatalf("cached entry not tagged: %+v", stored)
 	}
 
-	ok, reason, details, _, _ := p.analyzeQuery("db", q, "", "alice", "alice")
+	ok, reason, details, _, _ := p.analyzeQueryUsing(p.cache, "db", q, "", "alice", "alice")
 	if ok || reason != "seq scan on orders_secret_idx (cached)" || details == "" {
 		t.Errorf("same role: ok=%v reason=%q details=%q", ok, reason, details)
 	}
-	ok, reason, details, _, _ = p.analyzeQuery("db", q, "", "bob", "bob")
+	ok, reason, details, _, _ = p.analyzeQueryUsing(p.cache, "db", q, "", "bob", "bob")
 	if ok || strings.Contains(reason, "secret") || details != "" || reason != cachedVerdictText+" (cached)" {
 		t.Errorf("other role: ok=%v reason=%q details=%q", ok, reason, details)
 	}
@@ -74,7 +74,7 @@ func TestAnalysisRoleCarriedAndCachedTextScoped(t *testing.T) {
 
 	// Shunt mode scopes the text the same way.
 	s := New(Config{Mode: config.ModeShunt, Analyzer: a, Cache: mem})
-	if _, shunted, reason := s.analyzeQueryShunt("db", q, "", "bob", "bob"); shunted || strings.Contains(reason, "secret") {
+	if _, shunted, reason := s.analyzeQueryShuntUsing(s.cache, "db", q, "", "bob", "bob"); shunted || strings.Contains(reason, "secret") {
 		t.Errorf("shunt other role: shunted=%v reason=%q", shunted, reason)
 	}
 }

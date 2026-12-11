@@ -9,8 +9,9 @@ import (
 )
 
 // statementNames returns the statements whose records a client message is
-// checked or analysed against (see stmtLedger.settle).
-func statementNames(msg pgproto3.FrontendMessage) []string {
+// checked or analysed against (see stmtLedger.settle). pq is a Query's or
+// Parse's text (messageQuery).
+func statementNames(msg pgproto3.FrontendMessage, pq *parsedQuery) []string {
 	switch m := msg.(type) {
 	case *pgproto3.Parse:
 		return []string{m.Name}
@@ -21,7 +22,7 @@ func statementNames(msg pgproto3.FrontendMessage) []string {
 			return nil
 		}
 		var names []string
-		for _, op := range sqlStatementOps(m.String) {
+		for _, op := range pq.statementOps() {
 			if op.kind == sqlPrepare || op.kind == sqlExecute {
 				names = append(names, op.name)
 			}
@@ -99,8 +100,9 @@ func checkStatementChanges(msg pgproto3.FrontendMessage, prepared *preparedSet, 
 
 // recordStatements updates the statement records for a message about to be
 // forwarded, and enters it in the ledger with the undo of what it adds.
-// parsed is a Parse's statement to analyse at Bind, or nil.
-func recordStatements(msg pgproto3.FrontendMessage, prepared *preparedSet, ledger *stmtLedger, changes []preparedChange, parsed *boundStatement) {
+// pq is a Query's or Parse's text (messageQuery); parsed is a Parse's
+// statement to analyse at Bind, or nil.
+func recordStatements(msg pgproto3.FrontendMessage, pq *parsedQuery, prepared *preparedSet, ledger *stmtLedger, changes []preparedChange, parsed *boundStatement) {
 	switch m := msg.(type) {
 	case *pgproto3.Parse:
 		name := m.Name
@@ -108,7 +110,7 @@ func recordStatements(msg pgproto3.FrontendMessage, prepared *preparedSet, ledge
 		// later Execute, or never: what it adds is opaque (refused at Bind)
 		// and what it drops is dropped now.
 		if mayNameStatements(m.Query) {
-			for _, op := range sqlStatementOps(m.Query) {
+			for _, op := range pq.statementOps() {
 				switch op.kind {
 				case sqlPrepare:
 					if op.name != name && prepared.fits(op.name, 0) {
@@ -121,7 +123,7 @@ func recordStatements(msg pgproto3.FrontendMessage, prepared *preparedSet, ledge
 				}
 			}
 		}
-		entry := parsedStatement(m.Query, parsed)
+		entry := parsedStatement(pq, parsed)
 		prepared.put(name, entry)
 		ledger.enter(ledgerParse, name, func() { prepared.forgetIf(name, entry) })
 	case *pgproto3.Query:

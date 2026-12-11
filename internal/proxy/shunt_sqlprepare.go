@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"encoding/json"
 	"log/slog"
 	"slices"
 	"strings"
@@ -36,12 +35,21 @@ type sqlStmtOp struct {
 // sqlStatementOps lists, in order, the prepared-statement operations in
 // query. A query that does not parse has none and is routed as before.
 func sqlStatementOps(query string) []sqlStmtOp {
-	raw, err := pgParseToJSON(query)
-	if err != nil {
-		return nil
+	return newParsedQuery(query).statementOps()
+}
+
+// statementOps is sqlStatementOps for pq.
+func (pq *parsedQuery) statementOps() []sqlStmtOp {
+	if !pq.opsDone {
+		pq.opsDone = true
+		pq.ops = statementOpsOf(pq.json())
 	}
-	var tree any
-	if json.Unmarshal([]byte(raw), &tree) != nil {
+	return pq.ops
+}
+
+// statementOpsOf lists the operations in a decoded JSON parse tree.
+func statementOpsOf(tree any, err error) []sqlStmtOp {
+	if err != nil {
 		return nil
 	}
 	var ops []sqlStmtOp
@@ -255,12 +263,13 @@ const maxSessionSettings = 256
 // session SET or RESET (not SET LOCAL, which ends with its transaction, nor
 // SET ROLE, whose shunt-node role is the proxy's). It reports whether
 // anything changed.
-func (s *sessionSettings) note(query string) bool {
+func (s *sessionSettings) note(pq *parsedQuery) bool {
+	query := pq.sql
 	q := strings.ToLower(query)
 	if !strings.Contains(q, "set") {
 		return false
 	}
-	tree, err := pgParse(query)
+	tree, err := pq.protoTree()
 	if err != nil || len(tree.GetStmts()) == 0 {
 		return false
 	}
@@ -315,8 +324,8 @@ func (s *sessionSettings) text() string {
 
 // noteSettings records a forwarded query's session settings, to be
 // replayed on the shunt connection.
-func (r *shuntRouter) noteSettings(query string) {
-	if r.settings.note(query) {
+func (r *shuntRouter) noteSettings(pq *parsedQuery) {
+	if r.settings.note(pq) {
 		r.settingsStale = true
 	}
 }

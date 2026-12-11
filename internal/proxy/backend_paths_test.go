@@ -301,7 +301,7 @@ func TestAnalyzeQuery_CacheAndFilter(t *testing.T) {
 	mem := cache.NewMemoryApprovalCache()
 	p := New(Config{Mode: config.ModeBlocking, Analyzer: a, Cache: mem})
 
-	if ok, reason, _, _, _ := p.analyzeQuery("db", q, "", "", ""); ok || reason != "full table scan" {
+	if ok, reason, _, _, _ := p.analyzeQueryUsing(p.cache, "db", q, "", "", ""); ok || reason != "full table scan" {
 		t.Fatalf("first: ok=%v reason=%q", ok, reason)
 	}
 	stored, err := mem.Get(context.Background(), approvalCacheKey("db", q))
@@ -314,13 +314,13 @@ func TestAnalyzeQuery_CacheAndFilter(t *testing.T) {
 	if stored.Status != cache.StatusRejected {
 		t.Errorf("cached status %v", stored.Status)
 	}
-	if ok, reason, _, _, _ := p.analyzeQuery("db", q, "", "", ""); ok || !strings.HasSuffix(reason, "(cached)") || a.calls.Load() != 1 {
+	if ok, reason, _, _, _ := p.analyzeQueryUsing(p.cache, "db", q, "", "", ""); ok || !strings.HasSuffix(reason, "(cached)") || a.calls.Load() != 1 {
 		t.Fatalf("second: ok=%v reason=%q calls=%d; want a cached rejection", ok, reason, a.calls.Load())
 	}
 
 	fc := &failingCache{}
 	p = New(Config{Mode: config.ModeBlocking, Analyzer: a, Cache: fc})
-	if ok, _, _, _, _ := p.analyzeQuery("db", q, "", "", ""); ok || a.calls.Load() != 2 || fc.sets != 1 {
+	if ok, _, _, _, _ := p.analyzeQueryUsing(p.cache, "db", q, "", "", ""); ok || a.calls.Load() != 2 || fc.sets != 1 {
 		t.Fatalf("cache outage: ok=%v calls=%d sets=%d; want analysis to run", ok, a.calls.Load(), fc.sets)
 	}
 
@@ -329,7 +329,7 @@ func TestAnalyzeQuery_CacheAndFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	p = New(Config{Mode: config.ModeBlocking, Analyzer: panicAgent{}, QueryFilter: filter})
-	if ok, reason, _, _, _ := p.analyzeQuery("db", q, "", "", ""); !ok || reason != "matched filter pattern" {
+	if ok, reason, _, _, _ := p.analyzeQueryUsing(p.cache, "db", q, "", "", ""); !ok || reason != "matched filter pattern" {
 		t.Fatalf("filter: ok=%v reason=%q", ok, reason)
 	}
 }
@@ -340,20 +340,20 @@ func TestAnalyzeQueryShunt_CachesRoutingDecision(t *testing.T) {
 	mem := cache.NewMemoryApprovalCache()
 	p := New(Config{Mode: config.ModeShunt, Analyzer: a, Cache: mem})
 
-	if ok, shunted, _ := p.analyzeQueryShunt("db", q, "", "", ""); ok || !shunted {
+	if ok, shunted, _ := p.analyzeQueryShuntUsing(p.cache, "db", q, "", "", ""); ok || !shunted {
 		t.Fatalf("first: approved=%v shunted=%v", ok, shunted)
 	}
 	stored, _ := mem.Get(context.Background(), approvalCacheKey("db", q))
 	if stored == nil || !stored.Shunted || stored.Status != cache.StatusRejected {
 		t.Fatalf("cached entry = %+v, want a shunted rejection", stored)
 	}
-	if ok, shunted, reason := p.analyzeQueryShunt("db", q, "", "", ""); ok || !shunted || !strings.Contains(reason, "cached, shunted") || a.calls.Load() != 1 {
+	if ok, shunted, reason := p.analyzeQueryShuntUsing(p.cache, "db", q, "", "", ""); ok || !shunted || !strings.Contains(reason, "cached, shunted") || a.calls.Load() != 1 {
 		t.Fatalf("second: approved=%v shunted=%v reason=%q calls=%d", ok, shunted, reason, a.calls.Load())
 	}
 
 	fc := &failingCache{}
 	p = New(Config{Mode: config.ModeShunt, Analyzer: a, Cache: fc})
-	if _, shunted, _ := p.analyzeQueryShunt("db", q, "", "", ""); !shunted || fc.sets != 1 {
+	if _, shunted, _ := p.analyzeQueryShuntUsing(p.cache, "db", q, "", "", ""); !shunted || fc.sets != 1 {
 		t.Fatalf("cache outage: shunted=%v sets=%d", shunted, fc.sets)
 	}
 
@@ -364,7 +364,7 @@ func TestAnalyzeQueryShunt_CachesRoutingDecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	p = New(Config{Mode: config.ModeShunt, Analyzer: panicAgent{}, QueryFilter: filter})
-	if ok, shunted, reason := p.analyzeQueryShunt("db", q, "", "", ""); !ok || shunted || reason != "matched filter pattern" {
+	if ok, shunted, reason := p.analyzeQueryShuntUsing(p.cache, "db", q, "", "", ""); !ok || shunted || reason != "matched filter pattern" {
 		t.Fatalf("filter: approved=%v shunted=%v reason=%q", ok, shunted, reason)
 	}
 }

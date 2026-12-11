@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"encoding/json"
 	"strings"
 )
 
@@ -69,26 +68,31 @@ var systemSchemas = map[string]bool{
 // classifyQuery parses query and classifies it. ok is false when the query
 // cannot be parsed; callers then fall back to the conservative string checks.
 func classifyQuery(query string) (qc queryClass, ok bool) {
-	raw, err := pgParseToJSON(query)
+	return newParsedQuery(query).classify()
+}
+
+// classify is classifyQuery, kept with the query.
+func (pq *parsedQuery) classify() (queryClass, bool) {
+	if !pq.classDone {
+		pq.classDone = true
+		pq.class, pq.classOK = classifyTree(pq.json())
+	}
+	return pq.class, pq.classOK
+}
+
+// classifyTree classifies a decoded JSON parse tree.
+func classifyTree(tree any, err error) (qc queryClass, ok bool) {
 	if err != nil {
 		return queryClass{}, false
 	}
-	var tree struct {
-		Stmts []struct {
-			Stmt map[string]json.RawMessage `json:"stmt"`
-		} `json:"stmts"`
-	}
-	if err := json.Unmarshal([]byte(raw), &tree); err != nil || len(tree.Stmts) == 0 {
+	stmts := jsonArray(jsonObject(tree)["stmts"])
+	if len(stmts) == 0 {
 		return queryClass{}, false
 	}
 
 	qc.skipAnalysis = true
-	for _, s := range tree.Stmts {
-		for stmtType, body := range s.Stmt {
-			var node any
-			if err := json.Unmarshal(body, &node); err != nil {
-				return queryClass{}, false
-			}
+	for _, s := range stmts {
+		for stmtType, node := range jsonObject(jsonObject(s)["stmt"]) {
 			f := scanNode(node)
 
 			if stmtType == "TransactionStmt" {
@@ -237,12 +241,21 @@ func isServerActivityFunction(name string) bool {
 // carries. ok is false when the query cannot be parsed. Names are compared
 // after parsing, so schema qualification, quoting and case do not matter.
 func classifySessionRisks(query string) (r sessionRisks, ok bool) {
-	raw, err := pgParseToJSON(query)
-	if err != nil {
-		return sessionRisks{}, false
+	return newParsedQuery(query).sessionRisks()
+}
+
+// sessionRisks is classifySessionRisks, kept with the query.
+func (pq *parsedQuery) sessionRisks() (sessionRisks, bool) {
+	if !pq.risksDone {
+		pq.risksDone = true
+		pq.risks, pq.risksOK = sessionRisksOf(pq.json())
 	}
-	var tree any
-	if err := json.Unmarshal([]byte(raw), &tree); err != nil {
+	return pq.risks, pq.risksOK
+}
+
+// sessionRisksOf reports the session risks in a decoded JSON parse tree.
+func sessionRisksOf(tree any, err error) (r sessionRisks, ok bool) {
+	if err != nil {
 		return sessionRisks{}, false
 	}
 	setting := func(name string) {

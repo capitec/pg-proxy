@@ -2162,12 +2162,16 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				}
 			}
 
+			// A Query's or Parse's text, parsed at most once whatever looks
+			// at it below (see parsedQuery); nil for other messages.
+			pq := messageQuery(msg)
+
 			// Bring the statement records up to date before they are used.
-			if !ledger.settle(statementNames(msg), false, done) {
+			if !ledger.settle(statementNames(msg, pq), false, done) {
 				return
 			}
 
-			if errResp := p.sessionPolicyRefusal(msg); errResp != nil {
+			if errResp := p.sessionPolicyRefusalParsed(msg, pq); errResp != nil {
 				slog.Warn("refusing client message by session policy", "type", fmt.Sprintf("%T", msg))
 				if !refuse(msg, errResp) {
 					return
@@ -2176,8 +2180,8 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			}
 
 			var changes []preparedChange // a Query's PREPAREs and DEALLOCATEs
-			if q, ok := msg.(*pgproto3.Query); ok && tracking {
-				changes = queryChanges(q.String, true)
+			if _, ok := msg.(*pgproto3.Query); ok && tracking {
+				changes = queryChanges(pq, true)
 			}
 			if tracking {
 				if errResp := p.statementRefusal(msg, prepared, changes); errResp != nil {
@@ -2191,6 +2195,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			// Check if this is a query that needs analysis
 			blocked := false
 			var query string
+			qpq := pq // query's parsedQuery
 			var reason, details, hint string
 			var llmLatency *int
 			var parsed *boundStatement // a Parse to analyse at Bind instead
@@ -2200,11 +2205,11 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			case *pgproto3.Query:
 				slog.Debug("client query", "database", database, "query", m.String)
 				query = m.String
-				analysed := query
-				if text, expanded, _ := prepared.expand(query); expanded {
-					analysed = text
+				analysed := pq
+				if text, expanded, _ := prepared.expandParsed(pq); expanded {
+					analysed = newParsedQuery(text)
 				}
-				approved, r, d, h, llm := p.analyzeQuery(database, analysed, clientIP, username, analysisRole)
+				approved, r, d, h, llm := p.analyzeParsed(p.cache, database, analysed, clientIP, username, analysisRole)
 				llmLatency = llm
 				if !approved {
 					blocked = true
@@ -2216,13 +2221,13 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				slog.Debug("client parse", "database", database, "name", m.Name, "query", m.Query)
 				query = m.Query
 				if p.analyzer != nil {
-					if params := approvalKeyParams(query); len(params) > 0 {
+					if params := pq.keyParams(); len(params) > 0 {
 						// Analysed at each Bind, with the bound values.
 						parsed = &boundStatement{query: query, paramOIDs: slices.Clone(m.ParameterOIDs), params: params}
 						break
 					}
 				}
-				approved, r, d, h, llm := p.analyzeQuery(database, query, clientIP, username, analysisRole)
+				approved, r, d, h, llm := p.analyzeParsed(p.cache, database, pq, clientIP, username, analysisRole)
 				llmLatency = llm
 				if !approved {
 					blocked = true
@@ -2245,6 +2250,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 				if !approved {
 					blocked = true
 					query = st.bound.query // for the log and metrics; not forwarded
+					qpq = newParsedQuery(query)
 					reason = r
 					details = d
 					hint = h
@@ -2263,18 +2269,20 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 
 			if blocked {
 				logDetails, logHint := reporter.StorableLLMText(details, hint, p.storeRawQuery)
-				slog.Warn("blocking query", "fingerprint", fingerprintQuery(query), "reason", reason, "details", logDetails, "hint", logHint)
+				slog.Warn("blocking query", "fingerprint", qpq.fingerprint(), "reason", reason, "details", logDetails, "hint", logHint)
 				slog.Debug("blocked query text", "query", query)
 
 				// Report blocked query metrics
 				if p.metricsReporter != nil && query != "" {
-					q, llm, start := query, llmLatency, queryStart
+					// The fingerprint was computed above: a parsedQuery is not
+					// shared with the audit goroutine.
+					q, fp, llm, start := query, qpq.fingerprint(), llmLatency, queryStart
 					p.audit.submit(func(ctx context.Context) {
 						totalMs := int(time.Since(start).Milliseconds())
 						metrics := &reporter.QueryMetrics{
 							Timestamp:      start,
-							Fingerprint:    fingerprintQuery(q),
-							QueryText:      p.storableQuery(q, fingerprintQuery(q)),
+							Fingerprint:    fp,
+							QueryText:      p.storableQuery(q, fp),
 							Database:       database,
 							ClientIP:       clientIP,
 							Username:       username,
@@ -2298,7 +2306,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			}
 
 			// Apply masking if enabled and this is a query message
-			msgToForward, maskErr := p.maskMessage(msg, query)
+			msgToForward, maskErr := p.maskParsed(msg, qpq)
 			if maskErr != nil {
 				if !refuse(msg, maskingErrorResponse(maskErr)) {
 					return
@@ -2309,7 +2317,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			// Track query execution for metrics (only for actual queries, not other messages)
 			if query != "" && p.metricsReporter != nil {
 				currentQueryMu.Lock()
-				fp := fingerprintQuery(query)
+				fp := qpq.fingerprint()
 				currentQuery = &queryExecution{
 					fingerprint:  fp,
 					queryText:    p.storableQuery(query, fp),
@@ -2324,7 +2332,7 @@ func (p *Proxy) proxyQueryPhase(clientConn, serverConn net.Conn, database string
 			// Record what the message does to the statements, and enter it
 			// in the ledger, before it is written.
 			if tracking {
-				recordStatements(msg, prepared, ledger, changes, parsed)
+				recordStatements(msg, pq, prepared, ledger, changes, parsed)
 			} else {
 				ledger.enterMessage(msgToForward)
 			}
@@ -2431,17 +2439,24 @@ func sendToClient(clientWrites chan<- []byte, done <-chan struct{}, data []byte)
 // An error means masking failed and the query must not be forwarded:
 // masking is a privacy control, so a parser edge case must not bypass it.
 func (p *Proxy) maskMessage(msg pgproto3.FrontendMessage, query string) (pgproto3.FrontendMessage, error) {
-	if query == "" || p.masker == nil || !p.masker.IsEnabled() {
+	return p.maskParsed(msg, newParsedQuery(query))
+}
+
+// maskParsed is maskMessage for the query text pq (nil for none). The masker
+// parses the text itself, and its rewrite is new text.
+func (p *Proxy) maskParsed(msg pgproto3.FrontendMessage, pq *parsedQuery) (pgproto3.FrontendMessage, error) {
+	if pq == nil || pq.sql == "" || p.masker == nil || !p.masker.IsEnabled() {
 		return msg, nil
 	}
+	query := pq.sql
 	ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
 	rewrittenQuery, err := p.masker.RewriteQuery(ctx, query)
 	cancel()
 	if err != nil {
 		if errors.Is(err, masking.ErrUnverifiedQuery) {
-			slog.Warn("masking could not verify query, refusing (MASKING_UNSAFE_MODE=refuse)", "fingerprint", fingerprintQuery(query), "error", err)
+			slog.Warn("masking could not verify query, refusing (MASKING_UNSAFE_MODE=refuse)", "fingerprint", pq.fingerprint(), "error", err)
 		} else {
-			slog.Error("masking failed, blocking query to protect sensitive data", "fingerprint", fingerprintQuery(query), "error", err)
+			slog.Error("masking failed, blocking query to protect sensitive data", "fingerprint", pq.fingerprint(), "error", err)
 		}
 		return nil, err
 	}
@@ -2688,12 +2703,15 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				r.skipUntilSync = false
 			}
 
+			// See proxyQueryPhase: each Query's or Parse's text is parsed once.
+			pq := messageQuery(msg)
+
 			// Bring the statement records up to date before they are used.
-			if !r.settle(statementNames(msg)) {
+			if !r.settle(statementNames(msg, pq)) {
 				return
 			}
 
-			if errResp := p.sessionPolicyRefusal(msg); errResp != nil {
+			if errResp := p.sessionPolicyRefusalParsed(msg, pq); errResp != nil {
 				slog.Warn("refusing client message by session policy (shunt)", "type", fmt.Sprintf("%T", msg))
 				if !r.refuse(msg, errResp) {
 					return
@@ -2701,7 +2719,7 @@ func (p *Proxy) proxyQueryPhaseShunt(clientConn, fastConn net.Conn, database str
 				continue
 			}
 
-			if !r.handle(msg) {
+			if !r.handle(msg, pq) {
 				return
 			}
 		}
@@ -2872,23 +2890,24 @@ func cachedReasonFor(cached *cache.ApprovedQuery, analysisRole string) string {
 	return cachedVerdictText
 }
 
-// analyzeQueryShunt analyzes a query for shunt mode routing.
+// analyzeQueryShuntUsing analyzes a query for shunt mode routing, with the
+// approval cache to read and write; nil analyses without one.
 // Returns (approved, shunted, reason).
 // In shunt mode: approved queries go to fast node, rejected queries are shunted.
 // database is the client's connected database for accurate metadata lookup.
-func (p *Proxy) analyzeQueryShunt(database, query, clientIP, username, analysisRole string) (approved bool, shunted bool, reason string) {
-	return p.analyzeQueryShuntUsing(p.cache, database, query, clientIP, username, analysisRole)
+func (p *Proxy) analyzeQueryShuntUsing(approvals cache.ApprovalCache, database, query, clientIP, username, analysisRole string) (approved bool, shunted bool, reason string) {
+	return p.analyzeShuntParsed(approvals, database, newParsedQuery(query), clientIP, username, analysisRole)
 }
 
-// analyzeQueryShuntUsing is analyzeQueryShunt with the approval cache to read
-// and write; nil analyses without one.
-func (p *Proxy) analyzeQueryShuntUsing(approvals cache.ApprovalCache, database, query, clientIP, username, analysisRole string) (approved bool, shunted bool, reason string) {
+// analyzeShuntParsed is analyzeQueryShuntUsing for the query text pq.
+func (p *Proxy) analyzeShuntParsed(approvals cache.ApprovalCache, database string, pq *parsedQuery, clientIP, username, analysisRole string) (approved bool, shunted bool, reason string) {
+	query := pq.sql
 	if p.analyzer == nil {
 		// No agent configured - all queries go to fast node
 		return true, false, "passthrough mode"
 	}
 
-	if shouldSkipAnalysis(query) {
+	if pq.skipAnalysis() {
 		// System queries go to fast node
 		return true, false, "system query"
 	}
@@ -2901,8 +2920,8 @@ func (p *Proxy) analyzeQueryShuntUsing(approvals cache.ApprovalCache, database, 
 	ctx, cancel := context.WithTimeout(context.Background(), analysisTimeout)
 	defer cancel()
 
-	fingerprint := fingerprintQuery(query)
-	cacheKey := approvalCacheKey(database, query)
+	fingerprint := pq.fingerprint()
+	cacheKey := pq.approvalCacheKey(database)
 
 	// Check cache first
 	if approvals != nil {
@@ -2991,17 +3010,19 @@ func (p *Proxy) analyzeQueryShuntUsing(approvals cache.ApprovalCache, database, 
 	return false, true, decision.Reason
 }
 
-// analyzeQuery synchronously analyzes a query and returns whether it should be allowed.
+// analyzeQueryUsing synchronously analyzes a query and returns whether it
+// should be allowed, with the approval cache to read and write; nil analyses
+// without one.
 // Returns (approved, reason, details, suggestedFix, llmLatencyMs).
 // In non-blocking mode, issues are logged but queries are always approved.
 // database is the client's connected database for accurate metadata lookup.
-func (p *Proxy) analyzeQuery(database, query, clientIP, username, analysisRole string) (bool, string, string, string, *int) {
-	return p.analyzeQueryUsing(p.cache, database, query, clientIP, username, analysisRole)
+func (p *Proxy) analyzeQueryUsing(approvals cache.ApprovalCache, database, query, clientIP, username, analysisRole string) (bool, string, string, string, *int) {
+	return p.analyzeParsed(approvals, database, newParsedQuery(query), clientIP, username, analysisRole)
 }
 
-// analyzeQueryUsing is analyzeQuery with the approval cache to read and write;
-// nil analyses without one.
-func (p *Proxy) analyzeQueryUsing(approvals cache.ApprovalCache, database, query, clientIP, username, analysisRole string) (bool, string, string, string, *int) {
+// analyzeParsed is analyzeQueryUsing for the query text pq.
+func (p *Proxy) analyzeParsed(approvals cache.ApprovalCache, database string, pq *parsedQuery, clientIP, username, analysisRole string) (bool, string, string, string, *int) {
+	query := pq.sql
 	if p.analyzer == nil {
 		// No agent configured - allow query through
 		return true, "passthrough mode", "", "", nil
@@ -3012,7 +3033,7 @@ func (p *Proxy) analyzeQueryUsing(approvals cache.ApprovalCache, database, query
 		return true, "empty query", "", "", nil
 	}
 
-	if shouldSkipAnalysis(query) {
+	if pq.skipAnalysis() {
 		slog.Debug("query skipped (system/catalog query)",
 			"database", database,
 			"query_preview", truncateForLog(query, 80),
@@ -3034,8 +3055,8 @@ func (p *Proxy) analyzeQueryUsing(approvals cache.ApprovalCache, database, query
 	// Generate fingerprint for cache lookup. The cache key is scoped to the
 	// database: an approval decided against one database's tables and indexes
 	// says nothing about the same query text against another.
-	fingerprint := fingerprintQuery(query)
-	cacheKey := approvalCacheKey(database, query)
+	fingerprint := pq.fingerprint()
+	cacheKey := pq.approvalCacheKey(database)
 
 	// Check cache first
 	if approvals != nil {

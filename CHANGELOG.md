@@ -42,6 +42,7 @@ Docker image tags take the form `VERSION-BUILDNUMBER` (e.g. `1.3.0-42`).
 - Per-session statement records are capped by count and size, and failed Parses leave no record.
 - Failed metadata loads back off (30s doubling to 10 min). Evicted metadata pools close after 2 minutes. Column stats use a per-table index.
 - SIGTERM drains sessions (`SHUTDOWN_DRAIN_TIMEOUT`) and flushes queued reports.
+- Each client query is parsed once and its parse tree, fingerprint and classification shared by every check: a simple Query now costs 2 libpg_query calls instead of 7 to 10, and about a quarter of the CPU. Decisions, fingerprints and approval cache keys are unchanged.
 
 ### Documentation
 - Corrected about 90 statements in CLAUDE.md, README, `.env.example`, ARCHITECTURE and `docs/` that did not match the code. Among them:

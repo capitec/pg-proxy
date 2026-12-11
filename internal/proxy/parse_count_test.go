@@ -56,8 +56,17 @@ func pathCases() []pathCase {
 	simple := []pgproto3.FrontendMessage{&pgproto3.Query{String: pathQuery}}
 	prepare := []pgproto3.FrontendMessage{&pgproto3.Query{String: "PREPARE q1 AS " + pathParam}}
 	execute := []pgproto3.FrontendMessage{&pgproto3.Query{String: "EXECUTE q1(42)"}}
-	// The most libpg_query calls per round, as measured: each check parses
-	// the text again for itself.
+	// The most libpg_query calls per round. Before parsedQuery they were, in
+	// the same order: blocking 7 8 7 7, JWT 8 9 8 8, shunt (fast node)
+	// 9 10 8 8, shunt (shunt node) 10 11 9 9.
+	//
+	// What is left: a Query is parsed to JSON and normalized. An EXECUTE is
+	// also parsed to a protobuf tree to expand it, and its expansion is new
+	// text, parsed and normalized again; blocking mode also fingerprints the
+	// EXECUTE text itself for metrics. A Parse is parsed to JSON, normalized
+	// and parsed to a protobuf tree for the statement records; a statement
+	// analysed at Bind is analysed as new text (its bound values), so that
+	// text is parsed and normalized at Bind.
 	var cases []pathCase
 	for _, m := range []struct {
 		name                                    string
@@ -65,10 +74,11 @@ func pathCases() []pathCase {
 		jwt, shunt                              bool
 		query, execute, parseBind, parseBindLim int
 	}{
-		{"blocking", config.ModeBlocking, false, false, 7, 8, 7, 7},
-		{"blocking_jwt", config.ModeBlocking, true, false, 8, 9, 8, 8},
-		{"shunt_fast", config.ModeShunt, false, false, 9, 10, 8, 8},
-		{"shunt_slow", config.ModeShunt, false, true, 10, 11, 9, 9},
+		{"blocking", config.ModeBlocking, false, false, 2, 5, 3, 5},
+		{"blocking_jwt", config.ModeBlocking, true, false, 2, 5, 3, 5},
+		{"shunt_fast", config.ModeShunt, false, false, 2, 4, 3, 4},
+		// Routing a bound statement to the shunt node logs its fingerprint.
+		{"shunt_slow", config.ModeShunt, false, true, 2, 4, 3, 5},
 	} {
 		cases = append(cases,
 			pathCase{name: m.name + "/query", mode: m.mode, jwt: m.jwt, shunt: m.shunt, round: simple, parses: m.query},
