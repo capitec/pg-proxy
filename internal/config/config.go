@@ -722,7 +722,7 @@ func LoadFromEnv() (*Config, error) {
 	}
 
 	if cfg.PortkeyCACertPath != "" {
-		if _, err := os.Stat(cfg.PortkeyCACertPath); err != nil {
+		if _, err := os.Stat(cfg.PortkeyCACertPath); err != nil { //nolint:gosec // G703: the operator's own configured path, only checked for existence
 			return nil, fmt.Errorf("PORTKEY_CA_CERT_PATH: %w", err)
 		}
 	}

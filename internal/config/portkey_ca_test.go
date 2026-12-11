@@ -20,13 +20,13 @@ func TestPortkeyCACertPath(t *testing.T) {
 	}
 
 	t.Setenv("PORTKEY_CA_CERT_PATH", filepath.Join(t.TempDir(), "missing.pem"))
-	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "PORTKEY_CA_CERT_PATH") {
-		t.Fatalf("missing file: err = %v", err)
+	if _, missErr := LoadFromEnv(); missErr == nil || !strings.Contains(missErr.Error(), "PORTKEY_CA_CERT_PATH") {
+		t.Fatalf("missing file: err = %v", missErr)
 	}
 
 	ca := filepath.Join(t.TempDir(), "ca.pem")
-	if err := os.WriteFile(ca, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
+	if werr := os.WriteFile(ca, []byte("x"), 0o600); werr != nil {
+		t.Fatal(werr)
 	}
 	t.Setenv("PORTKEY_CA_CERT_PATH", ca)
 	if cfg, err = LoadFromEnv(); err != nil || cfg.PortkeyCACertPath != ca {
