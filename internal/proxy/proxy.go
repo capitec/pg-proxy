@@ -789,7 +789,7 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 		}
 		if !p.getIPLimiter(rateLimitKey(ip)).Allow() {
 			slog.Warn("connection rejected: per-IP rate limit exceeded", "client", clientAddr)
-			errMsg := createAuthErrorResponse("rate limit exceeded", "Too many connection attempts from your IP, please slow down")
+			errMsg := createConnLimitErrorResponse("rate limit exceeded", "Too many connection attempts from your IP, please slow down")
 			writeBestEffort(clientConn, errMsg)
 			return
 		}
@@ -803,7 +803,7 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 			"max", p.maxConns,
 		)
 		// Send error to client before closing
-		errMsg := createAuthErrorResponse("connection limit exceeded", "Too many active connections, please try again later")
+		errMsg := createConnLimitErrorResponse("connection limit exceeded", "Too many active connections, please try again later")
 		writeBestEffort(clientConn, errMsg) // Best effort write in error path
 		return
 	}
@@ -812,7 +812,7 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	ipKey, ok := p.acquireIPSlot(clientAddr)
 	if !ok {
 		slog.Warn("connection rejected: too many open connections from this address", "client", clientAddr, "max", p.maxConnsPerIP)
-		writeBestEffort(clientConn, createAuthErrorResponse("connection limit exceeded", "Too many open connections from your IP"))
+		writeBestEffort(clientConn, createConnLimitErrorResponse("connection limit exceeded", "Too many open connections from your IP"))
 		return
 	}
 	defer p.releaseIPSlot(ipKey)
@@ -821,7 +821,7 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 	// that never log in cannot lock everyone else out.
 	if !p.acquirePreAuth() {
 		slog.Warn("connection rejected: too many connections authenticating", "client", clientAddr, "max", p.preAuthLimit())
-		writeBestEffort(clientConn, createAuthErrorResponse("connection limit exceeded", "Too many connections are logging in, please try again later"))
+		writeBestEffort(clientConn, createConnLimitErrorResponse("connection limit exceeded", "Too many connections are logging in, please try again later"))
 		return
 	}
 	preAuth := true
@@ -849,6 +849,10 @@ func (p *Proxy) handleConnection(rawConn net.Conn) {
 		// Log at debug level to avoid flooding logs
 		if err.Error() == "failed to read message length: EOF" {
 			slog.Debug("connection closed during handshake (likely health check)", "client", clientAddr)
+		} else if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
+			// A client that opened a connection and never started up:
+			// scanners and some health checks. Not the proxy's fault.
+			slog.Warn("client did not start up in time", "client", clientAddr, "timeout", preStartupTimeout)
 		} else {
 			slog.Error("SSL negotiation failed", "client", clientAddr, "error", err)
 		}

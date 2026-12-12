@@ -62,7 +62,24 @@ Stop and roll back the batch if any of section 4's checks fails.
 | Shutdown | pods stop within the grace period, without `OOMKilled` or exit 137 | `shutdown drain timed out` on every restart: long-lived sessions; raise the grace period or lower `SHUTDOWN_DRAIN_TIMEOUT` |
 | CPU | equal or lower: a query costs about a quarter of the parse CPU it did | higher than 1.6.0 |
 
-## 5. Rolling back
+## 5. Load test (local, 1.7.0 against 1.6.0)
+
+One laptop (10 cores) running the proxy, Postgres 16, Valkey and the load tool together; blocking mode with analysis on and a stub LLM that approves (so after warm-up every query is an approval-cache hit); a mix of simple-protocol queries with literals and prepared statements; `REPORTER_TYPE=postgres`; 30 s per run.
+
+| Clients | Version | Queries/s | p50 | p99 | Proxy CPU per query |
+|---|---|---|---|---|---|
+| 50 | 1.6.0 | 2,000–2,930 | 12.9–18.6 ms | 62–105 ms | 260–300 µs |
+| 50 | 1.7.0 | 2,520–4,150 | 9.3–13.4 ms | 47–94 ms | 210–240 µs |
+| 10 | 1.6.0 | 3,090 | 2.9 ms | 7.8 ms | about 260 µs |
+| 10 | 1.7.0 | 3,790 | 2.5 ms | 7.8 ms | about 220 µs |
+
+- Direct to Postgres, 50 clients: 7,440 queries/s, p50 5.2 ms. Ranges are across repeated runs; the machine was saturated at 50 clients, so the single slowest query (0.4–3 s) varied with noise in both versions.
+- **Audit:** under 50 clients 1.6.0 failed 47,000 of about 54,000 metrics writes (one reporter connection per write overwhelmed the reporter database, and one client login failed with it). 1.7.0 wrote every row and dropped none.
+- **Memory:** 1.7.0 used 54–60 MB resident against 81–87 MB for 1.6.0.
+- **Limits** (`MAX_PREAUTH_CONNS=20`, 40 silent connections): 20 held, 20 refused at once, a real client refused while the slots were full, the 20 closed at 10 s, and a real client then connected.
+- **Drain** (`SHUTDOWN_DRAIN_TIMEOUT=8s`): new connections refused at once; a 5 s query finished and the proxy exited after it (3.9 s); a 15 s query was cut at 8 s and the proxy exited with code 0.
+
+## 6. Rolling back
 
 Roll the Helm release back (`helm rollback <release> <revision>`), or redeploy the 1.6.0 image with the 1.6.0 values. Nothing in the database or Valkey needs undoing.
 

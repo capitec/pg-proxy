@@ -895,6 +895,20 @@ func createAuthErrorResponse(message, detail string) []byte {
 	return encoded
 }
 
+// createConnLimitErrorResponse refuses a connection because a limit is
+// reached, with SQLSTATE 53300 (too_many_connections) as Postgres itself
+// uses, so clients and monitoring do not read it as a failed login.
+func createConnLimitErrorResponse(message, detail string) []byte {
+	return encodeMessage(&pgproto3.ErrorResponse{
+		Severity:            "FATAL",
+		SeverityUnlocalized: "FATAL",
+		Code:                "53300", // too_many_connections
+		Message:             message,
+		Detail:              detail,
+		Routine:             "connlimit",
+	})
+}
+
 // parseErrorFields parses PostgreSQL ErrorResponse fields from the message body.
 // Returns a formatted error string with severity, code, and message.
 // PostgreSQL error format: sequence of <field-type><null-terminated-string> ending with 0x00
