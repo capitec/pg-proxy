@@ -10,7 +10,8 @@ import (
 )
 
 // rejectedWith reads the proxy's answer on conn and reports whether it is
-// an ErrorResponse containing want.
+// an ErrorResponse containing want, with SQLSTATE 53300
+// (too_many_connections), not a login failure.
 func rejectedWith(t *testing.T, conn net.Conn, want string) bool {
 	t.Helper()
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -19,7 +20,7 @@ func rejectedWith(t *testing.T, conn net.Conn, want string) bool {
 		return false
 	}
 	e, ok := m.(*pgproto3.ErrorResponse)
-	return ok && strings.Contains(e.Message+" "+e.Detail+" "+e.Hint, want)
+	return ok && e.Code == "53300" && strings.Contains(e.Message+" "+e.Detail+" "+e.Hint, want)
 }
 
 // Silent clients that never log in can hold only the pre-auth share of the

@@ -8,8 +8,16 @@ Docker image tags take the form `VERSION-BUILDNUMBER` (e.g. `1.3.0-42`).
 
 ## [Unreleased]
 
+---
+
+## [1.7.1] - 2026-12-12
+
+### Fixed
+- Connections refused because a limit is reached (`MAX_PREAUTH_CONNS`, `MAX_CONNS_PER_IP`, `MAX_CONNS_PER_IP_PER_MIN`, the 1000-connection limit) now get SQLSTATE `53300` (too_many_connections), as Postgres uses. They got `28P01` (invalid_password), so clients and monitoring reported a failed login.
+- A client that opens a connection and never starts up is logged at WARN ("client did not start up in time"), not at ERROR as "SSL negotiation failed", so port scanners and health checks do not fill the error log.
+
 ### Documentation
-- `docs/rollout-1.7.0.md`: how to upgrade a fleet from 1.6.0, with the settings to check first, canary order, what to watch and how to roll back.
+- `docs/rollout-1.7.0.md`: how to upgrade a fleet from 1.6.0, with the settings to check first, canary order, what to watch and how to roll back, and the results of a local load test of 1.7.0 against 1.6.0.
 
 ---
 
