@@ -91,6 +91,9 @@ services:
       # ignores REPORTER_DB_URL and records no metrics.
       REPORTER_TYPE: ${REPORTER_TYPE:-postgres}
       REPORTER_DB_URL: ${REPORTER_DB_URL:-postgres://testuser:testpass@postgres-reporter:5432/testdb?sslmode=disable}
+      # The local databases have no TLS. REQUIRE_BACKEND_TLS is on by default
+      # and refuses any backend URL without sslmode=verify-full or verify-ca.
+      REQUIRE_BACKEND_TLS: ${REQUIRE_BACKEND_TLS:-false}
       # Valkey/Redis URL for approval cache (standalone, password protected)
       VALKEY_URL: ${VALKEY_URL:-redis://:${VALKEY_PASSWORD:-pgproxy-dev}@valkey:6379}
       VALKEY_CLUSTER_MODE: ${VALKEY_CLUSTER_MODE:-false}

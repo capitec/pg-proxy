@@ -5,16 +5,19 @@ import (
 	"testing"
 )
 
-// Empty OIDC allowlists still allow everything by default (existing
-// deployments keep working, with a startup warning); OIDC_REQUIRE_ALLOWLISTS
-// makes both mandatory, and "*" is the explicit allow-all.
+// Since 1.8.0 both OIDC allowlists are mandatory by default ("*" is the
+// explicit allow-all); OIDC_REQUIRE_ALLOWLISTS=false lets empty lists allow
+// everything, with a startup warning.
 func TestOIDCRequireAllowlists(t *testing.T) {
 	setJWTEnv(t)
+	t.Setenv("OIDC_ALLOWED_ROLES", "")
+	t.Setenv("OIDC_ALLOWED_DATABASES", "")
+	t.Setenv("OIDC_REQUIRE_ALLOWLISTS", "false")
 	if _, err := LoadFromEnv(); err != nil {
-		t.Fatalf("default: %v", err)
+		t.Fatalf("opted out: %v", err)
 	}
 
-	t.Setenv("OIDC_REQUIRE_ALLOWLISTS", "true")
+	t.Setenv("OIDC_REQUIRE_ALLOWLISTS", "")
 	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "OIDC_ALLOWED_ROLES") {
 		t.Fatalf("no roles: err = %v", err)
 	}

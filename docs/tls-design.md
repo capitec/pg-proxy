@@ -85,9 +85,10 @@ The proxy follows libpq semantics (`cmd/pgproxy/backend_tls.go`):
 - **Use `sslmode=verify-full`.** Set `PG_BACKEND_CA_PATH` to a PEM bundle
   (for example the AWS RDS CA bundle) when the backend's CA is not in the
   system roots. When it is unset, the system roots are used.
-- `REQUIRE_BACKEND_TLS=true` makes startup fail unless every backend URL
-  (`PG_BACKEND_URL`, `SHUNT_NODE_URL`, and `REPORTER_DB_URL` if different) uses
-  `verify-ca` or `verify-full`. Enable it in production.
+- `REQUIRE_BACKEND_TLS` (on by default since 1.8.0) makes startup fail unless
+  every backend URL (`PG_BACKEND_URL`, `SHUNT_NODE_URL`, and `REPORTER_DB_URL`
+  if different) uses `verify-ca` or `verify-full`. Set it to `false` only for
+  local databases without TLS.
 - IAM tokens (RDS, Redshift) are bearer credentials, so with IAM auth the
   proxy upgrades `sslmode` to `verify-full` unless it is already `verify-ca`
   or `verify-full`.

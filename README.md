@@ -80,8 +80,8 @@ Key configuration options:
 | `OIDC_DISCOVERY_URL` | OIDC discovery endpoint URL | - |
 | `OIDC_ISSUER_OVERRIDE` | Override expected issuer claim (for EntraID) | - |
 | `OIDC_AUDIENCE` | Expected JWT audience (comma-separated). Required when `OIDC_AUTH=true` | - |
-| `OIDC_ALLOWED_ROLES` | Required roles (comma-separated, empty = no role check, with a startup warning; `*` = any role) | - |
-| `OIDC_REQUIRE_ALLOWLISTS` | Refuse to start unless `OIDC_ALLOWED_ROLES` and `OIDC_ALLOWED_DATABASES` are set (use `*` to allow all explicitly) | `false` |
+| `OIDC_ALLOWED_ROLES` | Required roles (comma-separated; `*` = any role). Must be set with `OIDC_AUTH=true` unless `OIDC_REQUIRE_ALLOWLISTS=false` | - |
+| `OIDC_REQUIRE_ALLOWLISTS` | Refuse to start unless `OIDC_ALLOWED_ROLES` and `OIDC_ALLOWED_DATABASES` are set (use `*` to allow all explicitly). `false` lets an empty list allow everything, with a startup warning | `true` (since 1.8.0) |
 | `OIDC_CERT_PATH` | Custom CA certificate for OIDC provider | - |
 | `TLS_ENABLED` | Enable TLS for client connections | `false` |
 | `TLS_CERT_PATH` | Path to TLS certificate | - |
@@ -110,7 +110,7 @@ Key configuration options:
 | `ALLOW_MD5_AUTH` | Allow MD5 password authentication (deprecated since PostgreSQL 10) | `false` |
 | `STORE_RAW_QUERY` | Store raw SQL text in the reporter (otherwise the fingerprint). Debug-level logs contain raw SQL regardless | `false` |
 | `VALKEY_TLS_SKIP_VERIFY` | Disable Valkey TLS certificate verification (dev only) | `false` |
-| `OIDC_ALLOWED_DATABASES` | Comma-separated list of databases JWT users may access (empty = allow all — not recommended) | - |
+| `OIDC_ALLOWED_DATABASES` | Comma-separated list of databases JWT users may access (`*` = any). Must be set with `OIDC_AUTH=true` unless `OIDC_REQUIRE_ALLOWLISTS=false` | - |
 | `OIDC_CLIENT_ID` | This proxy's OIDC client ID. Client roles are read from `resource_access[OIDC_CLIENT_ID].roles`; a token's `azp`, when present, must match. When unset, client roles are read under the first `OIDC_AUDIENCE` and `azp` is not checked | first `OIDC_AUDIENCE` |
 | `OIDC_ALLOW_HTTP_DISCOVERY` | Accept an `http://` discovery URL (development only) | `false` |
 | `ALLOW_JWT_WITHOUT_TLS` | Accept a JWT over a client connection that is not TLS (only when TLS is terminated in front of the proxy) | `false` |
@@ -136,8 +136,8 @@ Key configuration options:
 | `PG_ASSUME_ROLE_ARN` / `_EXTERNAL_ID` / `_SESSION_NAME` / `_DURATION` | Cross-account role for RDS IAM | - / - / - / `3600` |
 | `DATABASE_TYPE` | `postgresql` or `redshift` | `postgresql` |
 | `REDSHIFT_IAM_AUTH`, `REDSHIFT_IAM_USERNAME`, `REDSHIFT_AWS_REGION`, `REDSHIFT_CLUSTER_ID`, `REDSHIFT_DB_NAME`, `REDSHIFT_CREDENTIALS_DURATION`, `REDSHIFT_ASSUME_ROLE_*` | Redshift IAM credentials (see `.env.example`) | - |
-| `REQUIRE_BACKEND_TLS` | Refuse to start unless `PG_BACKEND_URL` uses `sslmode=verify-full` or `verify-ca` | `false` |
-| `BACKEND_AUTH_STRICT` | Refuse to send a cleartext or MD5 password to a backend or shunt node over TLS that does not verify the certificate, or MD5 without `ALLOW_MD5_AUTH` (otherwise a warning is logged once) | `false` |
+| `REQUIRE_BACKEND_TLS` | Refuse to start unless `PG_BACKEND_URL`, `SHUNT_NODE_URL` and `REPORTER_DB_URL` use `sslmode=verify-full` or `verify-ca`. Set `false` only for local databases without TLS | `true` (since 1.8.0) |
+| `BACKEND_AUTH_STRICT` | Refuse to send a cleartext or MD5 password to a backend or shunt node over plaintext or TLS that does not verify the certificate, or MD5 without `ALLOW_MD5_AUTH`. `false` allows it with a warning logged once | `true` (since 1.8.0) |
 | `MAX_PREAUTH_CONNS` | Most connections that may be authenticating at once (0 = half the connection limit) | `0` |
 | `MAX_CONNS_PER_IP` | Most open connections per client IP (0 = no limit) | `0` |
 | `SHUTDOWN_DRAIN_TIMEOUT` | On SIGTERM, how long to wait for sessions to end before closing them | `25s` |
@@ -291,10 +291,12 @@ OIDC_ISSUER_OVERRIDE=
 # Expected audience in the JWT
 OIDC_AUDIENCE=my-app
 
-# Required roles (comma-separated, leave empty to skip role check)
+# Required roles (comma-separated; "*" = any role). Required unless
+# OIDC_REQUIRE_ALLOWLISTS=false
 OIDC_ALLOWED_ROLES=db_reader,analyst
 
-# Databases JWT users may connect to (unset = any, with a startup warning)
+# Databases JWT users may connect to ("*" = any). Required unless
+# OIDC_REQUIRE_ALLOWLISTS=false
 OIDC_ALLOWED_DATABASES=analytics,reporting
 
 # Custom CA certificate (if using internal CA)

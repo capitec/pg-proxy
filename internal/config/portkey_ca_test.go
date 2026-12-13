@@ -10,7 +10,7 @@ import (
 // An unset PORTKEY_CA_CERT_PATH means the system CA pool; a path that is set
 // must exist, so a missing file fails startup instead of switching analysis off.
 func TestPortkeyCACertPath(t *testing.T) {
-	t.Setenv("PG_BACKEND_URL", "postgres://u:p@localhost:5432/db?sslmode=disable")
+	t.Setenv("PG_BACKEND_URL", "postgres://u:p@localhost:5432/db?sslmode=verify-full")
 	cfg, err := LoadFromEnv()
 	if err != nil {
 		t.Fatal(err)

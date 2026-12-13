@@ -196,7 +196,7 @@ func TestLoadFromEnv_ShuntMode(t *testing.T) {
 		{
 			name:     "shunt mode with valid URL",
 			mode:     "shunt",
-			shuntURL: "postgres://user:pass@shunt-host:5432/db",
+			shuntURL: "postgres://user:pass@shunt-host:5432/db?sslmode=verify-full",
 			wantErr:  false,
 		},
 		{
@@ -222,7 +222,7 @@ func TestLoadFromEnv_ShuntMode(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("PG_BACKEND_URL", "postgres://testuser:testpass@localhost:5433/testdb?sslmode=disable")
+			t.Setenv("PG_BACKEND_URL", "postgres://testuser:testpass@localhost:5433/testdb?sslmode=verify-full")
 			t.Setenv("PROXY_MODE", tt.mode)
 			if tt.shuntURL != "" {
 				t.Setenv("SHUNT_NODE_URL", tt.shuntURL)
@@ -260,7 +260,7 @@ func TestLoadFromEnv_ShuntMode(t *testing.T) {
 }
 
 func TestLoadFromEnv_InvalidMode(t *testing.T) {
-	t.Setenv("PG_BACKEND_URL", "postgres://testuser:testpass@localhost:5433/testdb?sslmode=disable")
+	t.Setenv("PG_BACKEND_URL", "postgres://testuser:testpass@localhost:5433/testdb?sslmode=verify-full")
 	t.Setenv("PROXY_MODE", "invalid-mode")
 
 	_, err := LoadFromEnv()
@@ -305,7 +305,7 @@ func TestLoadFromEnv_RequireClientTLS(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("PG_BACKEND_URL", "postgres://testuser:testpass@localhost:5433/testdb?sslmode=disable")
+			t.Setenv("PG_BACKEND_URL", "postgres://testuser:testpass@localhost:5433/testdb?sslmode=verify-full")
 			t.Setenv("TLS_ENABLED", tt.tlsEnabled)
 			t.Setenv("REQUIRE_CLIENT_TLS", tt.requireTLS)
 			if tt.tlsEnabled == "true" {
@@ -574,7 +574,7 @@ func TestMaxMessageSizeMBRange(t *testing.T) {
 		wantErr bool
 	}{{"-1", true}, {"0", true}, {"4096", true}, {"1", false}, {"4", false}, {"1024", false}} {
 		t.Run(tc.val, func(t *testing.T) {
-			t.Setenv("PG_BACKEND_URL", "postgres://u:p@localhost:5432/db")
+			t.Setenv("PG_BACKEND_URL", "postgres://u:p@localhost:5432/db?sslmode=verify-full")
 			t.Setenv("MAX_MESSAGE_SIZE_MB", tc.val)
 			_, err := LoadFromEnv()
 			if (err != nil) != tc.wantErr {

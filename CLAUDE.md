@@ -327,6 +327,7 @@ Agent tools in `internal/agent/tools.go`:
 ### Required for Development
 ```bash
 PG_BACKEND_URL=postgres://testuser:testpass@localhost:5433/testdb?sslmode=disable
+REQUIRE_BACKEND_TLS=false   # on by default since 1.8.0; the local databases have no TLS
 PROXY_MODE=blocking
 ```
 
@@ -352,7 +353,8 @@ OIDC_ISSUER_OVERRIDE=https://sts.windows.net/{tenant-id}/
 
 OIDC_AUDIENCE=my-app
 OIDC_ALLOWED_ROLES=db_reader,analyst
-# Databases JWT clients may ask for (unset logs a startup warning and allows any)
+# Databases JWT clients may ask for ("*" = any). Both lists are required
+# unless OIDC_REQUIRE_ALLOWLISTS=false (since 1.8.0)
 OIDC_ALLOWED_DATABASES=civic_qa,reporting
 
 # A JWT is a bearer credential: startup fails without client TLS

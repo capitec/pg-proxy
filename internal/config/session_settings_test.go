@@ -13,6 +13,8 @@ func setJWTEnv(t *testing.T) {
 	t.Setenv("OIDC_DISCOVERY_URL", "https://idp.example/.well-known/openid-configuration")
 	t.Setenv("OIDC_AUDIENCE", "pgproxy")
 	t.Setenv("ALLOW_JWT_WITHOUT_TLS", "true")
+	t.Setenv("OIDC_ALLOWED_ROLES", "*")
+	t.Setenv("OIDC_ALLOWED_DATABASES", "*")
 }
 
 func TestJWTRequiresClientTLS(t *testing.T) {
