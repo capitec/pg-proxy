@@ -301,10 +301,10 @@ func logSecurityWarnings(cfg *config.Config, backendSSLMode string) {
 		slog.Warn("SECURITY: JWT/OIDC authentication is disabled — all clients are trusted")
 	}
 	if cfg.AuthEnabled && len(cfg.OIDCAllowedDatabases) == 0 {
-		slog.Warn("SECURITY: OIDC_ALLOWED_DATABASES not set (or \"*\") — JWT users can access any database the service account can reach (OIDC_REQUIRE_ALLOWLISTS=true makes the lists mandatory)")
+		slog.Warn("SECURITY: OIDC_ALLOWED_DATABASES not set (or \"*\") — JWT users can access any database the service account can reach (allowed only because OIDC_REQUIRE_ALLOWLISTS=false)")
 	}
 	if cfg.AuthEnabled && len(cfg.OIDCAllowedRoles) == 0 {
-		slog.Warn("SECURITY: OIDC_ALLOWED_ROLES not set (or \"*\") — any user with a valid token for the audience is admitted as the service account (OIDC_REQUIRE_ALLOWLISTS=true makes the lists mandatory)")
+		slog.Warn("SECURITY: OIDC_ALLOWED_ROLES not set (or \"*\") — any user with a valid token for the audience is admitted as the service account (allowed only because OIDC_REQUIRE_ALLOWLISTS=false)")
 	}
 	if cfg.AuthEnabled && cfg.AllowJWTWithoutTLS {
 		slog.Warn("SECURITY: ALLOW_JWT_WITHOUT_TLS=true — clients may send their JWT over an unencrypted connection")
@@ -340,9 +340,9 @@ func logSecurityWarnings(cfg *config.Config, backendSSLMode string) {
 func warnSSLMode(who, mode string, hasCA bool) {
 	switch {
 	case mode == "disable":
-		slog.Warn("SECURITY: " + who + " sslmode=disable (or no sslmode) — " + who + " connection is unencrypted (REQUIRE_BACKEND_TLS=true refuses it)")
+		slog.Warn("SECURITY: " + who + " sslmode=disable (or no sslmode) — " + who + " connection is unencrypted (allowed only because REQUIRE_BACKEND_TLS=false)")
 	case (mode == "allow" || mode == "prefer" || mode == "require") && !hasCA:
-		slog.Warn("SECURITY: " + who + " sslmode=" + mode + " — " + who + " certificate is NOT verified (use verify-full with PG_BACKEND_CA_PATH; REQUIRE_BACKEND_TLS=true refuses it)")
+		slog.Warn("SECURITY: " + who + " sslmode=" + mode + " — " + who + " certificate is NOT verified (use verify-full with PG_BACKEND_CA_PATH; allowed only because REQUIRE_BACKEND_TLS=false)")
 	}
 }
 

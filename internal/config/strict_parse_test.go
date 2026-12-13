@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const testBackendURL = "postgres://testuser:testpass@localhost:5433/testdb?sslmode=disable"
+const testBackendURL = "postgres://testuser:testpass@localhost:5433/testdb?sslmode=verify-full"
 
 func TestEnvParserDuration(t *testing.T) {
 	tests := []struct {
@@ -111,7 +111,7 @@ func TestEnvParserInteger(t *testing.T) {
 // false, so REQUIRE_BACKEND_TLS=1 turned the check off.
 func TestLoadFromEnv_BooleanAcceptsOneAndRejectsGarbage(t *testing.T) {
 	t.Run("REQUIRE_BACKEND_TLS=1 enables the check", func(t *testing.T) {
-		t.Setenv("PG_BACKEND_URL", testBackendURL)
+		t.Setenv("PG_BACKEND_URL", "postgres://u:p@localhost:5433/db?sslmode=disable")
 		t.Setenv("REQUIRE_BACKEND_TLS", "1")
 		_, err := LoadFromEnv()
 		if err == nil || !strings.Contains(err.Error(), "insecure TLS setting") {
@@ -166,9 +166,34 @@ func TestLoadFromEnv_DefaultsWhenUnset(t *testing.T) {
 	if cfg.MaxConnsPerIPPerMin != 60 || cfg.MaxMessageSizeMB != 4 || cfg.MetadataCacheTTL != time.Hour {
 		t.Errorf("unexpected defaults: %+v", cfg)
 	}
-	if !cfg.AnalysisEnabled || !cfg.ValkeyClusterMode || cfg.RequireBackendTLS {
-		t.Errorf("unexpected boolean defaults: analysis=%v cluster=%v requireBackendTLS=%v",
-			cfg.AnalysisEnabled, cfg.ValkeyClusterMode, cfg.RequireBackendTLS)
+	if !cfg.AnalysisEnabled || !cfg.ValkeyClusterMode || !cfg.RequireBackendTLS || !cfg.BackendAuthStrict || !cfg.OIDCRequireAllowlists {
+		t.Errorf("unexpected boolean defaults: analysis=%v cluster=%v requireBackendTLS=%v backendAuthStrict=%v oidcRequireAllowlists=%v",
+			cfg.AnalysisEnabled, cfg.ValkeyClusterMode, cfg.RequireBackendTLS, cfg.BackendAuthStrict, cfg.OIDCRequireAllowlists)
+	}
+	if cfg.MaskingUnsafeMode != MaskingUnsafeAllow {
+		t.Errorf("MASKING_UNSAFE_MODE default = %q, want allow (an LLM failure must not fail a read)", cfg.MaskingUnsafeMode)
+	}
+}
+
+// Since 1.8.0 the strict settings are the defaults; each can still be
+// turned off explicitly.
+func TestLoadFromEnv_StrictDefaultsCanBeTurnedOff(t *testing.T) {
+	t.Setenv("PG_BACKEND_URL", "postgres://u:p@localhost:5433/db")
+	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "REQUIRE_BACKEND_TLS=false") {
+		t.Fatalf("unverified backend by default: err = %v, want a refusal naming REQUIRE_BACKEND_TLS=false", err)
+	}
+	t.Setenv("PG_BACKEND_URL", "postgres://u:p@localhost:5433/db?sslmode=require")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("sslmode=require must be refused by default")
+	}
+	t.Setenv("REQUIRE_BACKEND_TLS", "false")
+	t.Setenv("BACKEND_AUTH_STRICT", "false")
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RequireBackendTLS || cfg.BackendAuthStrict {
+		t.Fatalf("opt-outs not read: requireBackendTLS=%v backendAuthStrict=%v", cfg.RequireBackendTLS, cfg.BackendAuthStrict)
 	}
 }
 

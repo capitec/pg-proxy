@@ -10,6 +10,30 @@ Docker image tags take the form `VERSION-BUILDNUMBER` (e.g. `1.3.0-42`).
 
 ---
 
+## [1.8.0] - 2026-12-13
+
+### Changed (breaking: check before upgrading)
+Three security settings that were opt-in are now on by default. Each can still be turned off.
+
+| Setting | New default | What it refuses | To keep the 1.7 behaviour |
+|---|---|---|---|
+| `REQUIRE_BACKEND_TLS` | `true` | Startup, unless `PG_BACKEND_URL`, `SHUNT_NODE_URL` and `REPORTER_DB_URL` use `sslmode=verify-full` or `verify-ca`. `disable`, `require`, `prefer` and a missing `sslmode` are refused. | `REQUIRE_BACKEND_TLS=false` |
+| `BACKEND_AUTH_STRICT` | `true` | Sending the service-account password in cleartext or MD5 over plaintext or unverified TLS (JWT-mode backend logins and the shunt node), and MD5 without `ALLOW_MD5_AUTH`. SCRAM-SHA-256 is unaffected. | `BACKEND_AUTH_STRICT=false` |
+| `OIDC_REQUIRE_ALLOWLISTS` | `true` | Startup with `OIDC_AUTH=true` unless `OIDC_ALLOWED_ROLES` and `OIDC_ALLOWED_DATABASES` are both set. `*` allows any explicitly. | `OIDC_REQUIRE_ALLOWLISTS=false` |
+
+`MASKING_UNSAFE_MODE` stays `allow`, and `ANALYSIS_FAILURE_MODE` stays `open`: an LLM failure still never fails a read.
+
+### Upgrading
+- 1.7.x already logs every case 1.8.0 refuses. Before upgrading a deployment, search its 1.7.x logs for these warnings:
+  - `sslmode=disable (or no sslmode)` or `certificate is NOT verified`: change the URL to `sslmode=verify-full`, and set `PG_BACKEND_CA_PATH` to the CA bundle when the CA is not a system root (the AWS RDS CA is not in the image), or set `REQUIRE_BACKEND_TLS=false`.
+  - `OIDC_ALLOWED_DATABASES not set` or `OIDC_ALLOWED_ROLES not set`: set both lists (`*` for any), or set `OIDC_REQUIRE_ALLOWLISTS=false`.
+  - `requested a cleartext password`, `requested an MD5 password` or `uses MD5 password authentication`: move the account to SCRAM-SHA-256 or verify the backend certificate, or set `BACKEND_AUTH_STRICT=false`.
+- The first two fail at startup with a message naming the setting, so a bad rollout shows as a pod that does not become ready, not as failed queries. The third fails at login to the backend or shunt node.
+- Startup errors and warnings now name the opt-out setting (for example `or set REQUIRE_BACKEND_TLS=false to allow it`).
+- Local development: `docker-compose.yml`, `.env.example` and the test harness set `REQUIRE_BACKEND_TLS=false`, because the local databases have no TLS.
+
+---
+
 ## [1.7.1] - 2026-12-12
 
 ### Fixed

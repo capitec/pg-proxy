@@ -51,13 +51,14 @@ SHUNT_NODE_URL=postgres://user:pass@shunt.example.com:5432/dbname?sslmode=verify
 PG_BACKEND_CA_PATH=/etc/pgproxy/rds-ca-bundle.pem
 
 # Refuse to start unless every backend URL uses verify-ca or verify-full
+# (the default since 1.8.0; false is only for local databases without TLS)
 REQUIRE_BACKEND_TLS=true
 ```
 
 #### SSL Modes
 
-- **`disable`** (or unset): No SSL. The proxy logs a startup warning that the backend connection is unencrypted.
-- **`allow`, `prefer`, `require`**: Encrypt, but don't verify the server certificate unless `PG_BACKEND_CA_PATH` is set. `require` logs a startup warning that the certificate is NOT verified, and fails startup when `REQUIRE_BACKEND_TLS=true`.
+- **`disable`** (or unset): No SSL. Startup fails unless `REQUIRE_BACKEND_TLS=false`, which logs a warning that the backend connection is unencrypted.
+- **`allow`, `prefer`, `require`**: Encrypt, but don't verify the server certificate unless `PG_BACKEND_CA_PATH` is set. Startup fails unless `REQUIRE_BACKEND_TLS=false`, which logs a warning that the certificate is NOT verified. With a CA bundle, write `verify-ca` instead.
 - **`verify-ca`**: Encrypt and verify the certificate chain (against `PG_BACKEND_CA_PATH`, or the system roots when that is unset).
 - **`verify-full`**: Encrypt, verify the chain, and verify that the hostname matches the certificate.
 
@@ -232,7 +233,7 @@ sudo chown pgproxy-user:pgproxy-group server.key server.crt
 4. **Rotate Certificates**: Renew certificates before expiration
 5. **Monitor Expiration**: Set up alerts for certificate expiration
 6. **Use Strong Ciphers**: PGProxy defaults are secure (TLS 1.2+)
-7. **Verify the Backend**: Use `sslmode=verify-full` in every backend URL (plus `PG_BACKEND_CA_PATH` if needed), and set `REQUIRE_BACKEND_TLS=true`
+7. **Verify the Backend**: Use `sslmode=verify-full` in every backend URL (plus `PG_BACKEND_CA_PATH` if needed), and leave `REQUIRE_BACKEND_TLS` at its default (`true`)
 8. **Behind an NLB**: Set `PROXY_PROTOCOL_TRUSTED_CIDRS` so rate limiting and audit logs see real client addresses
 
 ## Complete Example: End-to-End Encryption
@@ -253,7 +254,7 @@ PG_BACKEND_URL=postgres://dbuser:dbpass@production-db.example.com:5432/mydb?sslm
 # Shunt node with TLS (if using shunt mode)
 SHUNT_NODE_URL=postgres://dbuser:dbpass@shunt-db.example.com:5432/mydb?sslmode=verify-full
 
-# Enforce backend TLS in production
+# Enforce backend TLS (the default since 1.8.0)
 REQUIRE_BACKEND_TLS=true
 ```
 

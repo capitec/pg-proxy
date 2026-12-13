@@ -278,8 +278,9 @@ type Config struct {
 
 	// OIDCRequireAllowlists (OIDC_REQUIRE_ALLOWLISTS) refuses to start with
 	// OIDC_AUTH=true unless OIDC_ALLOWED_ROLES and OIDC_ALLOWED_DATABASES are
-	// both set; "*" in either explicitly allows everything. Off by default,
-	// where an empty list allows everything with a startup warning.
+	// both set; "*" in either explicitly allows everything. On by default
+	// since 1.8.0; false lets an empty list allow everything, with a startup
+	// warning.
 	OIDCRequireAllowlists bool
 
 	// OIDCAllowedDatabases is a list of databases JWT users can access (empty = allow all)
@@ -336,9 +337,10 @@ type Config struct {
 	// Requires TLSEnabled to be true
 	RequireClientTLS bool
 
-	// RequireBackendTLS enforces TLS for backend database connections in production.
-	// When true, the proxy will verify that BackendURL contains sslmode=verify-full or sslmode=verify-ca.
-	// Set to false in development to allow sslmode=disable.
+	// RequireBackendTLS (REQUIRE_BACKEND_TLS) refuses to start unless the
+	// backend, shunt node and reporter URLs use sslmode=verify-full or
+	// sslmode=verify-ca. On by default since 1.8.0; set false for local
+	// development against databases without TLS.
 	RequireBackendTLS bool
 
 	// BackendCAPath is the path to a PEM CA bundle used to verify the backend TLS certificate.
@@ -399,7 +401,8 @@ type Config struct {
 	// BackendAuthStrict (BACKEND_AUTH_STRICT) makes the proxy's own backend
 	// and shunt logins (JWT mode, shunt node) send a cleartext or MD5
 	// password only over TLS whose certificate is verified, and MD5 only with
-	// ALLOW_MD5_AUTH. Off by default: those cases are then logged as warnings.
+	// ALLOW_MD5_AUTH. On by default since 1.8.0; false allows those cases
+	// with a warning.
 	BackendAuthStrict bool
 
 	// ShutdownDrainTimeout (SHUTDOWN_DRAIN_TIMEOUT) is how long SIGTERM waits
@@ -564,7 +567,7 @@ func LoadFromEnv() (*Config, error) {
 		OIDCIssuerOverride:     os.Getenv("OIDC_ISSUER_OVERRIDE"),
 		OIDCAudiences:          splitAndTrim(os.Getenv("OIDC_AUDIENCE")),
 		OIDCAllowedRoles:       splitAndTrim(os.Getenv("OIDC_ALLOWED_ROLES")),
-		OIDCRequireAllowlists:  env.boolean("OIDC_REQUIRE_ALLOWLISTS", false),
+		OIDCRequireAllowlists:  env.boolean("OIDC_REQUIRE_ALLOWLISTS", true),
 		OIDCAllowedDatabases:   splitAndTrim(os.Getenv("OIDC_ALLOWED_DATABASES")),
 		OIDCCertPath:           os.Getenv("OIDC_CERT_PATH"),
 		OIDCClientID:           strings.TrimSpace(os.Getenv("OIDC_CLIENT_ID")),
@@ -578,7 +581,7 @@ func LoadFromEnv() (*Config, error) {
 		TLSCertPath:                  os.Getenv("TLS_CERT_PATH"),
 		TLSKeyPath:                   os.Getenv("TLS_KEY_PATH"),
 		RequireClientTLS:             env.boolean("REQUIRE_CLIENT_TLS", false),
-		RequireBackendTLS:            env.boolean("REQUIRE_BACKEND_TLS", false),
+		RequireBackendTLS:            env.boolean("REQUIRE_BACKEND_TLS", true),
 		BackendCAPath:                os.Getenv("PG_BACKEND_CA_PATH"),
 		MaxConnsPerIPPerMin:          env.integer("MAX_CONNS_PER_IP_PER_MIN", 60),
 		MaxPreAuthConns:              env.integer("MAX_PREAUTH_CONNS", 0),
@@ -591,7 +594,7 @@ func LoadFromEnv() (*Config, error) {
 		AllowMD5Auth:                 env.boolean("ALLOW_MD5_AUTH", false),
 		AllowInsecureBackendPassword: env.boolean("ALLOW_INSECURE_BACKEND_PASSWORD", false),
 		ShuntAsServiceAccount:        env.boolean("SHUNT_RUN_AS_SERVICE_ACCOUNT", false),
-		BackendAuthStrict:            env.boolean("BACKEND_AUTH_STRICT", false),
+		BackendAuthStrict:            env.boolean("BACKEND_AUTH_STRICT", true),
 		ShutdownDrainTimeout:         env.duration("SHUTDOWN_DRAIN_TIMEOUT", 25*time.Second),
 		ValkeyTLSSkipVerify:          env.boolean("VALKEY_TLS_SKIP_VERIFY", false),
 		RedshiftSSLMode:              strings.TrimSpace(os.Getenv("REDSHIFT_SSLMODE")),
@@ -729,10 +732,10 @@ func LoadFromEnv() (*Config, error) {
 
 	if cfg.AuthEnabled && cfg.OIDCRequireAllowlists {
 		if len(cfg.OIDCAllowedRoles) == 0 {
-			return nil, fmt.Errorf("OIDC_REQUIRE_ALLOWLISTS=true needs OIDC_ALLOWED_ROLES (use \"*\" to allow any role)")
+			return nil, fmt.Errorf("OIDC_REQUIRE_ALLOWLISTS=true needs OIDC_ALLOWED_ROLES (use \"*\" to allow any role, or set OIDC_REQUIRE_ALLOWLISTS=false)")
 		}
 		if len(cfg.OIDCAllowedDatabases) == 0 {
-			return nil, fmt.Errorf("OIDC_REQUIRE_ALLOWLISTS=true needs OIDC_ALLOWED_DATABASES (use \"*\" to allow any database)")
+			return nil, fmt.Errorf("OIDC_REQUIRE_ALLOWLISTS=true needs OIDC_ALLOWED_DATABASES (use \"*\" to allow any database, or set OIDC_REQUIRE_ALLOWLISTS=false)")
 		}
 	}
 	// "*" is the explicit form of the empty list: allow everything.
@@ -1056,9 +1059,9 @@ func validateBackendTLS(rawURL, envVar string) error {
 		return nil
 	case "":
 		// No sslmode specified - likely using library default which may be insecure
-		return fmt.Errorf("%s missing sslmode parameter (add sslmode=verify-full or sslmode=verify-ca when REQUIRE_BACKEND_TLS=true)", envVar)
+		return fmt.Errorf("%s missing sslmode parameter (add sslmode=verify-full or sslmode=verify-ca, or set REQUIRE_BACKEND_TLS=false to allow it)", envVar)
 	default:
-		return fmt.Errorf("%s has insecure TLS setting: sslmode=%s (use sslmode=verify-full or sslmode=verify-ca when REQUIRE_BACKEND_TLS=true)", envVar, mode)
+		return fmt.Errorf("%s has insecure TLS setting: sslmode=%s (use sslmode=verify-full or sslmode=verify-ca, or set REQUIRE_BACKEND_TLS=false to allow it)", envVar, mode)
 	}
 }
 

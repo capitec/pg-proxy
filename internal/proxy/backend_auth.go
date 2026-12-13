@@ -17,7 +17,8 @@ import (
 // SCRAM-SHA-256 never reveals the password. A cleartext password is sent
 // only over TLS (or with ALLOW_INSECURE_BACKEND_PASSWORD); an MD5 response,
 // which can be cracked offline from a salt the requester chose, is sent over
-// plaintext with a warning. With BACKEND_AUTH_STRICT both need TLS whose
+// plaintext only with BACKEND_AUTH_STRICT=false, with a warning. With
+// BACKEND_AUTH_STRICT (the default since 1.8.0) both need TLS whose
 // certificate is verified, and MD5 needs ALLOW_MD5_AUTH, as in password mode.
 func (p *Proxy) answerBackendAuth(conn net.Conn, tlsCfg *tls.Config, user, password string, body []byte, who string) error {
 	if len(body) < 4 {
@@ -39,7 +40,7 @@ func (p *Proxy) answerBackendAuth(conn net.Conn, tlsCfg *tls.Config, user, passw
 			if p.backendAuthStrict {
 				return fmt.Errorf("%s requested MD5 authentication; refusing (set ALLOW_MD5_AUTH=true, or move the account to SCRAM-SHA-256)", who)
 			}
-			p.warnOnce("md5:"+who, "SECURITY: "+who+" uses MD5 password authentication although ALLOW_MD5_AUTH is not set; move the account to SCRAM-SHA-256 (BACKEND_AUTH_STRICT=true refuses it)")
+			p.warnOnce("md5:"+who, "SECURITY: "+who+" uses MD5 password authentication although ALLOW_MD5_AUTH is not set; move the account to SCRAM-SHA-256 (allowed only because BACKEND_AUTH_STRICT=false)")
 		}
 		if err := p.passwordTransportAllowed(conn, tlsCfg, "an MD5 password", who, false); err != nil {
 			return err
@@ -72,7 +73,7 @@ func (p *Proxy) passwordTransportAllowed(conn net.Conn, tlsCfg *tls.Config, what
 		if plaintextRefused || p.backendAuthStrict {
 			return fmt.Errorf("%s requested %s over a non-TLS connection; refusing (enable %s TLS, or set ALLOW_INSECURE_BACKEND_PASSWORD=true)", who, what, who)
 		}
-		p.warnOnce("plain:"+who, "SECURITY: "+who+" requested "+what+" over a non-TLS connection; anyone on the path can read or crack it (BACKEND_AUTH_STRICT=true refuses it)")
+		p.warnOnce("plain:"+who, "SECURITY: "+who+" requested "+what+" over a non-TLS connection; anyone on the path can read or crack it (allowed only because BACKEND_AUTH_STRICT=false)")
 		return nil
 	}
 	if tlsVerified(tlsCfg) {
@@ -81,7 +82,7 @@ func (p *Proxy) passwordTransportAllowed(conn net.Conn, tlsCfg *tls.Config, what
 	if p.backendAuthStrict {
 		return fmt.Errorf("%s requested %s over TLS whose certificate is not verified; refusing (use sslmode=verify-full or a CA bundle, or move the account to SCRAM-SHA-256)", who, what)
 	}
-	p.warnOnce("unverified:"+who, "SECURITY: "+who+" requested "+what+" over TLS whose certificate is not verified; whoever can intercept the connection gets it (use sslmode=verify-full or a CA bundle; BACKEND_AUTH_STRICT=true refuses it)")
+	p.warnOnce("unverified:"+who, "SECURITY: "+who+" requested "+what+" over TLS whose certificate is not verified; whoever can intercept the connection gets it (use sslmode=verify-full or a CA bundle; allowed only because BACKEND_AUTH_STRICT=false)")
 	return nil
 }
 

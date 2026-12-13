@@ -71,7 +71,11 @@ Client ◄──AuthenticationOk────────────────
      `OIDC_ALLOW_HTTP_DISCOVERY=true` allows plain http, for development only.
      Redirects may not change host or drop to http.
    - An unknown `kid` triggers a JWKS refetch, at most once every 30 seconds.
-4. **Roles.** If `OIDC_ALLOWED_ROLES` is set, the token must hold at least one
+4. **Roles.** `OIDC_ALLOWED_ROLES` and `OIDC_ALLOWED_DATABASES` must both be
+   set (`*` allows any) or the proxy refuses to start; since 1.8.0
+   `OIDC_REQUIRE_ALLOWLISTS` is `true` by default. With
+   `OIDC_REQUIRE_ALLOWLISTS=false` an empty list allows everything, with a
+   startup warning. If `OIDC_ALLOWED_ROLES` lists roles, the token must hold at least one
    of these roles. Roles are read from `realm_access.roles`, the top-level
    `roles` claim (EntraID app roles), and
    `resource_access[OIDC_CLIENT_ID].roles`. When `OIDC_CLIENT_ID` is unset, the
@@ -81,9 +85,10 @@ Client ◄──AuthenticationOk────────────────
    none of these is refused.
 6. **Backend login.** The client's username is replaced with the service
    account from `PG_BACKEND_URL`, which also supplies the password. **The client's
-   database is kept.** It is checked against `OIDC_ALLOWED_DATABASES` when that
-   is set. When it is unset, a startup warning says JWT users can reach any
-   database the service account can. `application_name` is set to `jwt:<user>`
+   database is kept.** It is checked against `OIDC_ALLOWED_DATABASES` unless
+   that is `*` (or empty with `OIDC_REQUIRE_ALLOWLISTS=false`, which logs a
+   startup warning that JWT users can reach any database the service account
+   can). `application_name` is set to `jwt:<user>`
    (truncated to 63 bytes) for `pg_stat_activity` and audit logs. Only ordinary
    session parameters are forwarded (`application_name`, `client_encoding`,
    `DateStyle`, `TimeZone`, `IntervalStyle`, `extra_float_digits`,
@@ -126,7 +131,7 @@ OIDC_AUTH=true
 OIDC_DISCOVERY_URL=https://keycloak.example.com/realms/myrealm/.well-known/openid-configuration
 OIDC_AUDIENCE=pgproxy                  # required; comma-separated
 OIDC_CLIENT_ID=pgproxy                 # client-role lookup and azp check
-OIDC_ALLOWED_ROLES=db_reader,analyst   # optional
+OIDC_ALLOWED_ROLES=db_reader,analyst   # required ("*" = any role) unless OIDC_REQUIRE_ALLOWLISTS=false
 OIDC_ALLOWED_DATABASES=analytics,civic_qa
 # OIDC_ISSUER_OVERRIDE=https://sts.windows.net/<tenant-id>/   # EntraID
 # OIDC_CERT_PATH=/etc/pgproxy/idp-ca.pem                       # private IdP CA

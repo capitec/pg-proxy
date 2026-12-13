@@ -36,7 +36,7 @@ func TestDefaultValkeyKeyPrefix(t *testing.T) {
 
 func setValkeyTestEnv(t *testing.T) {
 	t.Helper()
-	t.Setenv("PG_BACKEND_URL", "postgres://u:p@db.example:5433/app")
+	t.Setenv("PG_BACKEND_URL", "postgres://u:p@db.example:5433/app?sslmode=verify-full")
 	for _, k := range []string{"VALKEY_KEY_PREFIX", "VALKEY_HMAC_KEY", "VALKEY_HMAC_KEY_FILE", "VALKEY_HMAC_PREVIOUS_KEYS", "VALKEY_HMAC_PREVIOUS_KEYS_FILE", "VALKEY_MAX_VALUE_BYTES", "REDSHIFT_SSLMODE"} {
 		t.Setenv(k, "")
 	}

@@ -336,6 +336,8 @@ var baseTestConfig = []struct{ key, value string }{
 	{"REPORTER_TYPE", "postgres"},
 	{"REPORTER_DB_URL", "postgres://testuser:testpass@localhost:5435/testdb?sslmode=disable"},
 	{"VALKEY_CLUSTER_MODE", "false"},
+	// The local databases have no TLS; REQUIRE_BACKEND_TLS is on by default.
+	{"REQUIRE_BACKEND_TLS", "false"},
 }
 
 // appendBaseTestConfig adds baseTestConfig entries to env for keys the
